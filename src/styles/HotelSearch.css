@@ -598,12 +598,31 @@
   padding: 14px 18px;
   margin-bottom: 16px;
   box-shadow: 0 2px 8px rgba(0,0,0,0.06);
+  /* As in the main project: a short fade-in when the bar appears, then a
+     slow glow while the search runs (hsProgressEnter / hsProgressGlow are
+     defined further down in this file). */
+  animation:
+    hsProgressEnter 0.32s cubic-bezier(0.16, 1, 0.3, 1) both,
+    hsProgressGlow 2.4s ease-in-out 0.4s infinite;
+  /* Stays pinned under the sticky TopBar while the results scroll, and
+     just below the collapsed summary bar when that is on screen
+     (.hs-progress--below-summary further down moves `top`). Transitions
+     are off because the app-wide `* { transition: all 0.3s }` rule would
+     otherwise animate that `top` change. */
+  position: sticky;
+  top: 64px;
+  z-index: 1015;
+  transition: none !important;
 }
 
 .search-progress-label {
   font-size: 0.82rem;
   font-weight: 500;
   color: #6b7280;
+  /* Keeps the pulsing dot, the text and the "..." on one line. */
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
 }
 
 .search-progress-percent {
@@ -622,6 +641,7 @@
   border-radius: 99px;
   overflow: hidden;
   margin-bottom: 12px;
+  position: relative;
 }
 
 /* Animated fill */
@@ -632,6 +652,13 @@
   background-size: 200% 100%;
   animation: progressShimmer 1.6s linear infinite;
   transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+  /* Keeps the white shine (.search-progress-fill::after further down,
+     placed with position:absolute and inset:0) inside the filled part of
+     the bar. Without these two lines the shine was sized against a much
+     larger box and swept a white band across the whole page every
+     ~0.75 s while a search ran. */
+  position: relative;
+  overflow: hidden;
 }
 
 @keyframes progressShimmer {
@@ -1534,6 +1561,8 @@
   .search-progress-ellipsis > span { opacity: 1; }
 }
 
+/* Needs .search-progress-fill to be position:relative + overflow:hidden
+   (set in its own rule above); without that this shine covers the page. */
 .search-progress-fill::after {
   content: "";
   position: absolute;
