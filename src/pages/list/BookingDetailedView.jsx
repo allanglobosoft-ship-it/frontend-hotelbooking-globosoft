@@ -18,11 +18,31 @@ import {
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
+import {
+  DEADLINE_TIME_EOD,
+  exactTimeLabel,
+  isDeadlinePassed,
+  isExactBookingDeadline,
+  isExactDeadlinePassed,
+} from "../../utils/rateDeadline";
+import {
+  REFUND_FLEXIBLE,
+  REFUND_NON_REFUNDABLE,
+  REFUND_PARTIAL,
+  refundLabelText,
+  statusText,
+} from "../../utils/refundLabel";
 import toast from "react-hot-toast";
 // Reuses the "Select Payment Gateway" card-style radio styles (.pg-option*)
 // defined for HotelBookingPage.jsx's CC Avenue picker, so this page's
 // reconfirm-flow picker matches it exactly.
 import "../../styles/HotelBookingPage.css";
+import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
 
 // Reverse-geocode browser coordinates to a readable address for the
 // Booking History audit trail. Tries OpenStreetMap Nominatim first
@@ -140,6 +160,40 @@ const voucherIndicatesDeferredCredit = (vg) => {
 // detail view and the list agree on wording for every persisted value
 // ("CREDITLIMIT" / "ONLINE" / "CASH" / "CARD" + legacy aliases). Boolean
 // fallbacks kept for rows that pre-date the paymentMode string column.
+/**
+ * Refund status to show for the booking as a whole.
+ *
+ * `booking.refundStatus` is a single value the create flow sets to
+ * "Non-Refundable" as soon as ANY room is (GrnHotelBookingService). On a GRN
+ * NON-BUNDLED booking each room carries its own cancellation policy, so that
+ * one label described the whole booking as non-refundable when only one room
+ * was — the refundable rooms looked unrefundable.
+ *
+ * When the rooms carry their own policies (GRN only today) they are the truth:
+ * show the shared status if they agree, and say "Mixed" if they do not, so the
+ * per-room cards below are read rather than the summary.
+ */
+const roomRefundWords = (room) => {
+  const category = String(room?.refundCategory || "");
+  if (category === "FULLY_REFUNDABLE") return refundLabelText(REFUND_FLEXIBLE);
+  if (category === "PARTIALLY_REFUNDABLE") return refundLabelText(REFUND_PARTIAL);
+  if (category === "NON_REFUNDABLE") return refundLabelText(REFUND_NON_REFUNDABLE);
+  return statusText(room?.refundStatus);
+};
+
+const getRefundStatusLabel = (booking) => {
+  const rooms = Array.isArray(booking?.rooms) ? booking.rooms : [];
+  const perRoom = rooms
+    .map(roomRefundWords)
+    .filter((v) => v != null && String(v).trim() !== "");
+  // The backend's answer for today, from the saved bands when there are any.
+  const whole = booking?.refundLabelText || statusText(booking?.refundStatus) || "-";
+  if (perRoom.length === 0) return whole;
+  const distinct = [...new Set(perRoom.map((v) => String(v).trim()))];
+  if (distinct.length === 1) return whole;
+  return `Mixed — ${distinct.join(" / ")} (see per-room policy)`;
+};
+
 const getPaymentModeLabel = (booking) => {
   const raw =
     booking?.paymentMode ||
@@ -282,7 +336,7 @@ export default function BookingDetailedView() {
 
   // Role gate for admin-only actions (currently: "Send Email" on the
   // PDF preview modal). Matches the convention used on HotelBookingPage.
-  const activeUserRole = localStorage.getItem("currentActiveRole");
+  const activeUserRole = sessionStorage.getItem("currentActiveRole");
   const isAdmin = String(activeUserRole || "").toUpperCase() === "ADMIN";
   const isSuperAdmin =
     String(activeUserRole || "").toUpperCase() === "SUPER_ADMIN";
@@ -301,7 +355,7 @@ export default function BookingDetailedView() {
   // changes visibility only; no API/flow/permission behaviour is affected.
   const activeRole = String(activeUserRole || "").trim().toUpperCase();
   const storedRoles = String(
-    localStorage.getItem("userRole") || "",
+    sessionStorage.getItem("userRole") || "",
   ).toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
@@ -312,6 +366,10 @@ export default function BookingDetailedView() {
   const [showCancelModal, setShowCancelModal] = useState(false);
   const [cancellingBooking, setCancellingBooking] = useState(false);
   const [cancellationReason, setCancellationReason] = useState("");
+  // Ticked by the operator when cancelling past the free-cancellation
+  // deadline; sent to the backend, which refuses that cancel without it.
+  const [acceptCancellationCharges, setAcceptCancellationCharges] =
+    useState(false);
 
   // Reconfirm (Confirm / Reject popup)
   const [showConfirmModal, setShowConfirmModal] = useState(false);
@@ -633,6 +691,20 @@ export default function BookingDetailedView() {
     priorStatus === "CONFIRMED" ||
     priorStatus === "RECONFIRMED" ||
     priorStatus === "COMPLETED";
+
+  // Mirrors the backend rule at HotelBookingController.resendMailToAgent:
+  //   useFinalVoucher = reconfirmed || completed || cancelled
+  // so the preview PDF the modal fetches (via /pdf?type=…) and the copy the
+  // modal shows are always the exact document that will actually be emailed.
+  // A CONFIRMED (still-tentative) booking resends the Proforma Voucher; once
+  // it has been ReConfirmed / Completed — or is Cancelled — it resends the
+  // real Voucher.
+  const resendUsesFinalDoc =
+    isCancelled || isReconfirmed || normalizedStatus === "COMPLETED";
+  const resendDocLabel = resendUsesFinalDoc
+    ? "Voucher"
+    : "Hotel Booking Proforma Voucher";
+  const resendDocType = resendUsesFinalDoc ? "VOUCHER" : "PROFORMA_VOUCHER";
   // const isCancellationAllowed =
   //   String(booking?.refundStatus || "").toLowerCase() !== "non-refundable";
 
@@ -654,8 +726,45 @@ export default function BookingDetailedView() {
   // Cancel
   const openCancelModal = () => {
     setCancellationReason("");
+    setAcceptCancellationCharges(false);
     setShowCancelModal(true);
   };
+
+  /**
+   * True when this booking is past its free-cancellation deadline. Credit is
+   * refunded only when a booking is cancelled BEFORE its deadline, so past it
+   * the operator must accept that nothing will be refunded. Mirrors the
+   * backend's own test (BookingCancellationServiceImpl): in-house and API
+   * bookings alike, but never for a non-refundable rate, whose deadline is
+   * stamped in the past at create time and which forfeits the full amount
+   * anyway.
+   */
+  const isPastCancellationDeadline = (() => {
+    if (!booking?.deadlineDate) return false;
+    if (String(booking.refundStatus || "").toLowerCase() === "non-refundable") {
+      return false;
+    }
+    // The deadline date is free until 11:59 PM UAE, the same day the refund
+    // check on the server uses. RateHawk's is its exact UAE time (converted
+    // from UTC, no buffer), checked to the minute like the server does.
+    return isExactBookingDeadline(booking.apiId, booking.deadlineDate)
+      ? isExactDeadlinePassed(booking.deadlineDate)
+      : isDeadlinePassed(booking.deadlineDate);
+  })();
+
+  /**
+   * Client rule: cancelling a non-refundable booking (any supplier or
+   * in-house) never puts money back on the agent's credit. Any refund is made
+   * by hand by the Finance team, not online. The cancel dialog says so and the
+   * operator has to accept it before the button unlocks. A "Mixed" booking
+   * (some rooms refundable, GRN only today) still gets the refundable rooms'
+   * share back, so its wording differs.
+   */
+  const isNonRefundableBooking =
+    String(booking?.refundStatus || "").toLowerCase() === "non-refundable";
+  const isMixedRefundBooking =
+    isNonRefundableBooking &&
+    String(getRefundStatusLabel(booking)).startsWith("Mixed");
 
   const cancelBooking = async () => {
     // Cancellation reason is now mandatory — the modal marks the field
@@ -674,6 +783,11 @@ export default function BookingDetailedView() {
       // fallback also failed; the BE treats null as "no capture" and the
       // "Booking Cancelled" history row renders "-".
       const params = { reason, bookingLocation: operatorLocation };
+      // Only sent when it actually applies, so nothing changes for a booking
+      // still inside its free-cancellation window.
+      if (isPastCancellationDeadline) {
+        params.acceptCancellationCharges = acceptCancellationCharges;
+      }
       const response = await axiosInstance.delete(
         `/api/hotel-booking/${id}/cancel`,
         { params },
@@ -685,6 +799,7 @@ export default function BookingDetailedView() {
       ) {
         setShowCancelModal(false);
         setCancellationReason("");
+        setAcceptCancellationCharges(false);
         // Atharva certification bug #3 (Case 3): once a booking has been
         // created AND cancelled, the ORIGINAL search's session artefacts
         // (tokenId / hKey / per-room rateKey) are stale — pricing and
@@ -758,6 +873,8 @@ export default function BookingDetailedView() {
   // and (b) the post-payment resume effect (after the operator pays
   // through the gateway picker).
   const runReconfirm = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     try {
       setConfirmingBooking(true);
       // RECONFIRM calls the same backend mutation that the existing
@@ -818,6 +935,8 @@ export default function BookingDetailedView() {
   // non-refundable, etc.) skips the pre-check entirely and hits
   // runReconfirm directly — preserves the existing flow unchanged.
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     // On Request step 2 (Reconfirm) — step 1 (Confirm, isOnRequestPending)
     // is deliberately NOT gated.
     const isOnRequestReconfirmStep = isOnRequestRoom && !isOnRequestPending;
@@ -921,26 +1040,21 @@ export default function BookingDetailedView() {
     navigate(location.pathname, { replace: true, state: {} });
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
       try {
         setConfirmingBooking(true);
         // Re-verify server-side before finalizing — never trust the
         // redirect's own query string alone.
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
+        // Waits out a "verifying" return (bank said paid, CC Avenue's
+        // status API not yet) instead of showing "Payment was not completed".
+        const outcome = await confirmCCAvenuePayment(
+          ccavenueOrderId,
+          ccavenueStatus,
         );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+        if (outcome !== CCAVENUE_OUTCOME.PAID) {
           return;
         }
         const response = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize-reconfirm/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize-reconfirm/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         await handleReconfirmResponse(response.data);
       } catch (err) {
@@ -1077,7 +1191,7 @@ export default function BookingDetailedView() {
   const saveConfirmationNo = async () => {
     const value = (confirmationNoInput || "").trim();
     if (!value) {
-      setConfirmationNoError("Confirmation Number is required");
+      setConfirmationNoError("Hotel Confirmation Number is required");
       return;
     }
     setConfirmationNoError("");
@@ -1127,7 +1241,6 @@ export default function BookingDetailedView() {
       // Same endpoint + payload shape the standalone /notes page uses; nothing
       // about how notes are stored/retrieved is changed.
       const createdBy =
-        localStorage.getItem("UserName") ||
         sessionStorage.getItem("UserName") ||
         "unknown";
       const res = await axiosInstance.post(
@@ -1212,7 +1325,7 @@ export default function BookingDetailedView() {
       const [docRes, agentRes] = await Promise.all([
         axiosInstance
           .get(`/api/bookings/${id}/pdf`, {
-            params: { type: "VOUCHER" },
+            params: { type: resendDocType },
           })
           .catch(() => null),
         agentId
@@ -1384,6 +1497,74 @@ export default function BookingDetailedView() {
   const currencyCode = isConvertedCurrency ? _dispCode : "AED";
   const currencyFactor = isConvertedCurrency ? _dispAmt / _aedTotal : 1;
   const toDisplayAmount = (aed) => (Number(aed) || 0) * currencyFactor;
+
+  // Supplier payable — what our company owes the supplier for this booking,
+  // shown to admin / super-admin on the "Payable to Supplier" row (with the
+  // Invoice Amount and Markup Adjusted rows under it). It is the booking's net total in the
+  // invoice (display) currency: markupBreakdown.supplierPayableAmount from the
+  // backend (totalRateWithoutMarkup, or the rooms' net rates when that total
+  // was never saved), else totalRateWithoutMarkup itself — the cost before our
+  // markup (for INHOUSE, the hotel's contract cost; the same "net price" the
+  // booking reports use). Never the selling total (totalRate): that includes
+  // our markup and is what the agent is invoiced.
+  // The supplier's own confirmed figure (supplierNativeAmount +
+  // supplierNativeCurrency, saved by IWTX / X3 / GRN / Atharva) is kept as a
+  // small note when it is in another currency (e.g. "supplier: USD 241.68"),
+  // and in red when it claims the invoice currency but is more than 5% off
+  // the net — the sign of a mislabelled currency (seen on an IWTX sandbox
+  // booking: USD 241.68 saved as "AED", net AED 886.97 = 241.68 × 3.67). The
+  // 5% slack absorbs exchange-rate drift for non-AED display currencies. A
+  // matching figure in the same currency adds nothing, so no note. Falls back
+  // to the supplier figure alone only when no net total is saved.
+  // `text` is null when no amount is known at all.
+  const supplierPayable = (() => {
+    const nativeCurr = booking?.supplierNativeCurrency;
+    const nativeAmt = Number(booking?.supplierNativeAmount);
+    const hasNative =
+      !!nativeCurr && Number.isFinite(nativeAmt) && nativeAmt > 0;
+    const netAmt = Number(
+      booking?.markupBreakdown?.supplierPayableAmount ??
+        booking?.totalRateWithoutMarkup,
+    );
+    const hasNet = Number.isFinite(netAmt) && netAmt > 0;
+    const netDisplay = toDisplayAmount(netAmt);
+    const nativeLabel = hasNative
+      ? `${nativeCurr} ${nativeAmt.toFixed(2)}`
+      : null;
+    const nativeInInvoiceCurrency =
+      hasNative &&
+      String(nativeCurr).trim().toUpperCase() ===
+        String(currencyCode).toUpperCase();
+    const nativeMismatch =
+      hasNet &&
+      nativeInInvoiceCurrency &&
+      Math.abs(nativeAmt - netDisplay) > Math.max(0.01, netDisplay * 0.05);
+    const showNativeNote =
+      hasNet && hasNative && (!nativeInInvoiceCurrency || nativeMismatch);
+    const note = showNativeNote ? (
+      <span
+        style={{
+          marginLeft: 6,
+          fontSize: "0.72rem",
+          color: nativeMismatch ? "#dc3545" : "#888",
+          fontWeight: nativeMismatch ? 600 : 400,
+        }}
+        title={
+          nativeMismatch
+            ? `The supplier confirmed ${nativeLabel}, which doesn't match our net cost of ${currencyCode} ${netDisplay.toFixed(2)}. The supplier's currency was probably saved wrongly (e.g. USD saved as AED) — check the supplier statement.`
+            : "Amount the supplier confirmed, in its own currency."
+        }
+      >
+        (supplier: {nativeLabel}
+        {nativeMismatch ? " — check currency" : ""})
+      </span>
+    ) : null;
+    return {
+      netAmt: hasNet ? netAmt : null,
+      text: hasNet ? `${currencyCode} ${netDisplay.toFixed(2)}` : nativeLabel,
+      note,
+    };
+  })();
 
   // Booking lifecycle events for the History modal. Only events that have
   // actually occurred are included — each row is gated on its timestamp being
@@ -1672,6 +1853,118 @@ export default function BookingDetailedView() {
                       </Col>
                       <Col md={6}>
                         <InfoRow label="Agent" value={booking.agentName} />
+                        {/* Supplier Name — which external API fulfilled
+                            this booking (INHOUSE / IWTX / GRN / X3 /
+                            GOGLOBAL / RATEHAWK / ATHARVA / DARINA /
+                            JUMEIRAH / JUNIPER). ADMIN-only so agents never
+                            see it — mirrors the "agent must never know the
+                            supplier" whitelabel invariant applied on the
+                            All Bookings list. Non-hotel-supplier rows fall
+                            back to "Inhouse" so the cell never renders
+                            blank. */}
+                        {(isAdmin || isSuperAdmin) && (
+                          <InfoRow
+                            label="Supplier Name"
+                            value={booking.apiId || "Inhouse"}
+                          />
+                        )}
+                        {/* Payable to Supplier — what our company owes
+                            the supplier for this booking (see
+                            supplierPayable above). Admin/super-admin only:
+                            mirrors the same whitelabel rule as the Supplier
+                            Name row above. Hidden entirely when no amount is
+                            known so we never render a "-" that could imply
+                            zero cost. */}
+                        {(isAdmin || isSuperAdmin) && supplierPayable.text && (
+                          <InfoRow
+                            label="Payable to Supplier"
+                            value={
+                              <span>
+                                {supplierPayable.text}
+                                {supplierPayable.note}
+                              </span>
+                            }
+                          />
+                        )}
+                        {/* Invoice Amount + Markup Adjusted — the client's
+                            "one more line below" Payable to Supplier, so the
+                            back-office team can check the supplier payable
+                            rate, the invoice amount and the markup against
+                            each other (e.g. Payable AED 1.03, Invoice Amount
+                            AED 1.08, Markup Adjusted 5%). Same admin-only
+                            rule as the rows above; the backend also strips
+                            these figures for agent logins.
+                              • Invoice Amount — the Supplier Payable Rate with
+                                the markup below applied, so it follows the
+                                markup whatever its value (200.00 + 3% =
+                                206.00): markupBreakdown.markupAdjustedAmount,
+                                worked out on the backend per room with
+                                AgentMarkupCalculator, the formula every
+                                supplier's pricing uses, and the markup read
+                                from the database each time the page loads.
+                                The Supplier Payable Rate itself is unchanged.
+                                Bookings priced before the markup was applied
+                                (e.g. GLBIN271, saved at cost on 08 Sept 2026)
+                                were billed their stored totalRate; the invoice
+                                PDF, credit and ledger keep that figure. Falls
+                                back to the stored selling total
+                                (markupBreakdown.invoiceAmount, else totalRate)
+                                when there is no supplier payable to apply the
+                                markup to, or the backend did not send the
+                                breakdown. A cancelled booking may be invoiced
+                                less, so the row says "before cancellation".
+                              • Markup Adjusted — the booking agent's markup
+                                setting (markupBreakdown.markupType / Value):
+                                every supplier, in-house and API, prices a
+                                room as its net rate plus the agent's markup.
+                                "5%" for a percentage markup, the amount for
+                                a fixed one, "0%" when the agent has none,
+                                "-" when the backend did not send it. */}
+                        {(isAdmin || isSuperAdmin) &&
+                          (() => {
+                            const mb = booking.markupBreakdown || null;
+                            const adjustedAmt = Number(
+                              mb?.markupAdjustedAmount,
+                            );
+                            const invoiceAmt =
+                              mb?.markupAdjustedAmount != null &&
+                              Number.isFinite(adjustedAmt) &&
+                              adjustedAmt > 0
+                                ? adjustedAmt
+                                : Number(mb?.invoiceAmount ?? booking.totalRate);
+                            const hasInvoice =
+                              Number.isFinite(invoiceAmt) && invoiceAmt > 0;
+                            const markupValue = Number(mb?.markupValue);
+                            let markupLabel = "-";
+                            if (mb && !mb.markupConfigured) {
+                              markupLabel = "0%";
+                            } else if (mb && Number.isFinite(markupValue)) {
+                              markupLabel =
+                                String(mb.markupType).toUpperCase() === "AMOUNT"
+                                  ? `${currencyCode} ${toDisplayAmount(
+                                      markupValue,
+                                    ).toFixed(2)}`
+                                  : `${Number(markupValue.toFixed(2))}%`;
+                            }
+                            return (
+                              <>
+                                {hasInvoice && (
+                                  <InfoRow
+                                    label="Invoice Amount"
+                                    value={`${currencyCode} ${toDisplayAmount(
+                                      invoiceAmt,
+                                    ).toFixed(2)}${
+                                      isCancelled ? " (before cancellation)" : ""
+                                    }`}
+                                  />
+                                )}
+                                <InfoRow
+                                  label="Markup Adjusted"
+                                  value={markupLabel}
+                                />
+                              </>
+                            );
+                          })()}
                         {/* Contact — "Booking done for" value entered on the
                             booking page, shown as "<value>/<agentName>". Only
                             rendered when a value was entered. */}
@@ -1705,10 +1998,30 @@ export default function BookingDetailedView() {
                             once entered (blank shows "-"). */}
                         <InfoRow
                           label="Agent Reference"
-                          value={booking.customer?.agentLpo}
+                          // `|| "-"`: an empty saved value ("") would
+                          // otherwise render as a blank cell, unlike the
+                          // "-" every other empty row shows.
+                          value={booking.customer?.agentLpo || "-"}
                         />
+                        {/* Hotel Confirmation No. — the hotel's own
+                            reservation number, the one the guest quotes at
+                            check-in. Same label for every login (admin and
+                            agent alike): agents need it for their guests,
+                            and it doesn't name the supplier.
+                            The value is only ever the number saved with the
+                            "CONFIRMATION NO." button (HotelCustomer
+                            .confirmationNumber — the same row the save
+                            writes). It never falls back to the supplier's
+                            booking reference (supplierReference: GRN bref,
+                            IWTX/X3 BookingNumber, Jumeirah confirmation_code,
+                            …): that is the supplier's number, not the
+                            hotel's, and it stays admin-only in the rooms
+                            table's "Supplier Ref." column. Shows "-" until
+                            the hotel's number is entered.
+                            "Hotel Confirmation No." rather than "…Number" so
+                            the label fits the 160px label column. */}
                         <InfoRow
-                          label="Confirmation No."
+                          label="Hotel Confirmation No."
                           value={
                             booking.confirmationNumber ||
                             booking.customer?.confirmationNumber
@@ -1719,7 +2032,11 @@ export default function BookingDetailedView() {
                           value={
                             booking.deadlineDate ? (
                               <span style={{ color: "#dc2626", fontWeight: 600 }}>
-                                {`${booking.deadlineDate.slice(0, 10)} 02:00 PM (UAE)`}
+                                {`${booking.deadlineDate.slice(0, 10)} ${
+                                  isExactBookingDeadline(booking.apiId, booking.deadlineDate)
+                                    ? exactTimeLabel(booking.deadlineDate)
+                                    : DEADLINE_TIME_EOD
+                                }`}
                               </span>
                             ) : (
                               "-"
@@ -1728,7 +2045,7 @@ export default function BookingDetailedView() {
                         />
                         <InfoRow
                           label="Refund Status"
-                          value={booking.refundStatus}
+                          value={getRefundStatusLabel(booking)}
                         />
                         {/* Payment Mode — same source of truth the Booking
                             List uses (booking.paymentMode). Label helper is
@@ -1895,7 +2212,7 @@ export default function BookingDetailedView() {
                           }}
                         >
                           <div style={{ fontWeight: 600, marginBottom: 2 }}>
-                            Cancellation policy: {room.refundStatus || "—"}
+                            Cancellation policy: {roomRefundWords(room) || "—"}
                             {room.freeCancellationUntil
                               ? ` · Free cancellation until ${room.freeCancellationUntil}`
                               : ""}
@@ -1938,7 +2255,13 @@ export default function BookingDetailedView() {
                               <tr>
                                 <th>Room Category</th>
                                 <th>Meal Type</th>
-                                <th>Supplier Ref.</th>
+                                {/* Supplier Ref. — same admin-only rule
+                                    as the Supplier Name row above. Hiding
+                                    both the header and cell keeps the
+                                    table shape consistent for each role. */}
+                                {(isAdmin || isSuperAdmin) && (
+                                  <th>Supplier Ref.</th>
+                                )}
                                 <th>Adults</th>
                                 <th>Children</th>
                                 <th>Rate</th>
@@ -1949,7 +2272,21 @@ export default function BookingDetailedView() {
                               <tr>
                                 <td>{room.roomCategory || "-"}</td>
                                 <td>{room.mealPlan || "-"}</td>
-                                <td>{booking.supplierReference || "-"}</td>
+                                {/* The unique booking reference the 3rd-party
+                                    supplier returned (IWTX/X3 BookingNumber,
+                                    GRN bref, GoGlobal GoBookingCode, Juniper
+                                    LocatorID, …). In-house bookings persist the
+                                    "0" placeholder — no supplier exists — so
+                                    that renders as "-" instead of a bare 0. */}
+                                {(isAdmin || isSuperAdmin) && (
+                                  <td>
+                                    {booking.supplierReference &&
+                                    String(booking.supplierReference).trim() !==
+                                      "0"
+                                      ? booking.supplierReference
+                                      : "-"}
+                                  </td>
+                                )}
                                 <td>{room.adults ?? "-"}</td>
                                 <td>{room.children ?? "0"}</td>
                                 <td>
@@ -2051,7 +2388,11 @@ export default function BookingDetailedView() {
                       // stays the visual anchor.
                       const nativeCurr = booking.supplierNativeCurrency;
                       const nativeAmt = Number(booking.supplierNativeAmount);
+                      // Admin/super-admin only: the label prefixes the
+                      // amount with "supplier:" which by itself hints at
+                      // the supplier chain, so agents must not see it.
                       const showNative =
+                        (isAdmin || isSuperAdmin) &&
                         !!nativeCurr &&
                         nativeCurr !== currencyCode &&
                         Number.isFinite(nativeAmt) &&
@@ -2095,7 +2436,7 @@ export default function BookingDetailedView() {
                     })()}
                     <span>
                       <span style={{ fontWeight: "600" }}>Refund Type: </span>
-                      {booking.refundStatus || "-"}
+                      {getRefundStatusLabel(booking)}
                     </span>
                     {/* Payable at Hotel — persisted from GRN's
                         price_details.hotel_charges[] with included:false at
@@ -2648,7 +2989,7 @@ export default function BookingDetailedView() {
                         onClick={() => {
                           if (!cancelledFromConfirmedOrLater) {
                             toast.error(
-                              "Confirmation Number can only be added once the booking is Confirmed or ReConfirmed.",
+                              "Hotel Confirmation Number can only be added once the booking is Confirmed or ReConfirmed.",
                             );
                             return;
                           }
@@ -2843,7 +3184,7 @@ export default function BookingDetailedView() {
                         onClick={() => {
                           if (!isConfirmedOrLater || isOnRequestPending) {
                             toast.error(
-                              "Confirmation Number can only be added once the booking is Confirmed or ReConfirmed.",
+                              "Hotel Confirmation Number can only be added once the booking is Confirmed or ReConfirmed.",
                             );
                             return;
                           }
@@ -3287,6 +3628,80 @@ export default function BookingDetailedView() {
                             </div>
                           );
                         })()}
+                      {/* Past the free-cancellation deadline the booking can
+                          still be cancelled, but the agent's credit is not
+                          refunded — the operator has to accept that before the
+                          button unlocks. */}
+                      {isPastCancellationDeadline && (
+                        <div
+                          className="mb-3 text-start"
+                          style={{
+                            border: "1px solid #f5c2c7",
+                            backgroundColor: "#fff5f5",
+                            color: "#842029",
+                            borderRadius: "4px",
+                            padding: "10px 12px",
+                            fontSize: "0.9rem",
+                          }}
+                        >
+                          <div className="fw-semibold mb-1">
+                            <FaExclamationCircle className="me-2" />
+                            The free-cancellation deadline has passed
+                          </div>
+                          <div className="mb-2">
+                            {booking?.cancellationChargeNow != null
+                              ? `You can still cancel this booking. ${booking.cancellationChargeNow} will be kept as the cancellation charge and the rest refunded to the agent's credit.`
+                              : "You can still cancel this booking, but the booking amount will not be refunded to the agent's credit."}
+                          </div>
+                          <Form.Check
+                            type="checkbox"
+                            id="acceptCancellationCharges"
+                            checked={acceptCancellationCharges}
+                            disabled={cancellingBooking}
+                            onChange={(e) =>
+                              setAcceptCancellationCharges(e.target.checked)
+                            }
+                            label={
+                              <span className="fw-semibold">
+                                I understand that the booking amount will not be refunded.
+                              </span>
+                            }
+                          />
+                        </div>
+                      )}
+                      {/* Non-refundable: nothing goes back to the agent's
+                          credit online — only Finance can refund it. */}
+                      {isNonRefundableBooking && (
+                        <div className="mb-3 text-start small border border-danger-subtle bg-danger-subtle text-danger-emphasis rounded px-3 py-2">
+                          <div className="fw-semibold mb-1">
+                            <FaExclamationCircle className="me-2" />
+                            Non-refundable booking
+                          </div>
+                          <div className="mb-2">
+                            {isMixedRefundBooking
+                              ? "The non-refundable room(s) will not be refunded to the agent's credit. Only the refundable rooms' share goes back."
+                              : "The booking amount will not be refunded to the agent's credit."}{" "}
+                            A refund of a non-refundable amount can only be made
+                            by the Finance team. It cannot be done online.
+                          </div>
+                          <Form.Check
+                            type="checkbox"
+                            id="acceptNonRefundableCancellation"
+                            checked={acceptCancellationCharges}
+                            disabled={cancellingBooking}
+                            onChange={(e) =>
+                              setAcceptCancellationCharges(e.target.checked)
+                            }
+                            label={
+                              <span className="fw-semibold">
+                                I understand that the non-refundable amount will
+                                not be refunded online.
+                              </span>
+                            }
+                          />
+                        </div>
+                      )}
+
                       <Form.Group controlId="cancellationReason" className="text-start">
                         <Form.Label className="fw-semibold">
                           Cancellation Reason{" "}
@@ -3321,6 +3736,7 @@ export default function BookingDetailedView() {
                       onClick={() => {
                         setShowCancelModal(false);
                         setCancellationReason("");
+                        setAcceptCancellationCharges(false);
                       }}
                       disabled={cancellingBooking}
                     >
@@ -3329,7 +3745,12 @@ export default function BookingDetailedView() {
                     <Button
                       variant="danger"
                       onClick={cancelBooking}
-                      disabled={cancellingBooking || !cancellationReason.trim()}
+                      disabled={
+                        cancellingBooking ||
+                        !cancellationReason.trim() ||
+                        ((isPastCancellationDeadline || isNonRefundableBooking) &&
+                          !acceptCancellationCharges)
+                      }
                     >
                       {cancellingBooking ? (
                         <>
@@ -3746,7 +4167,7 @@ export default function BookingDetailedView() {
                     }}
                   >
                     <Modal.Title className="fw-bold">
-                      Confirmation Number
+                      Hotel Confirmation Number
                     </Modal.Title>
                   </Modal.Header>
                   <Modal.Body style={{ padding: "1.5rem" }}>
@@ -3763,7 +4184,7 @@ export default function BookingDetailedView() {
                     </div>
                     <Form.Group controlId="confirmationNoInput">
                       <Form.Label className="fw-semibold mb-1">
-                        Confirmation Number{" "}
+                        Hotel Confirmation Number{" "}
                         <span className="text-danger">*</span>
                       </Form.Label>
                       <Form.Control
@@ -4279,7 +4700,7 @@ export default function BookingDetailedView() {
       >
         <Modal.Header closeButton={!resendingMail}>
           <Modal.Title style={{ fontSize: "1rem", fontWeight: 700 }}>
-            Resend Voucher to Agent
+            Resend {resendDocLabel} to Agent
             {booking?.bookingCode ? ` — ${booking.bookingCode}` : ""}
           </Modal.Title>
         </Modal.Header>
@@ -4288,14 +4709,14 @@ export default function BookingDetailedView() {
             <div className="d-flex align-items-center justify-content-center h-100">
               <Spinner animation="border" variant="primary" />
               <span className="ms-2 text-muted">
-                Preparing voucher attachment…
+                Preparing {resendDocLabel.toLowerCase()} attachment…
               </span>
             </div>
           ) : resendMailPdfUrl ? (
             <iframe
               key={resendMailPdfUrl}
               src={resendMailPdfUrl}
-              title="Voucher preview"
+              title={`${resendDocLabel} preview`}
               style={{
                 width: "100%",
                 height: "100%",

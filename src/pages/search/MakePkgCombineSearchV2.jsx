@@ -32,6 +32,14 @@ import {
   FaChevronDown,
   FaMapMarkerAlt,
   FaConciergeBell,
+  FaSuitcase,
+  FaCheck,
+  FaTimes,
+  FaFilter,
+  FaCalendarAlt,
+  FaUsers,
+  FaArrowLeft,
+  FaArrowRight,
 } from "react-icons/fa";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
@@ -45,8 +53,36 @@ import {
 import AgentBalanceDisplay from "../../components/AgentBalanceDisplay";
 import { useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import axiosInstance from "../../components/AxiosInstance";
+import { SUPPLIER_SEARCH_TIMEOUT_MS } from "../../config/apiTimeouts";
+import { logAgentSearch } from "../../utils/agentSearchLog";
 import { toast } from "react-hot-toast";
+import { isAgentLogin } from "../../utils/supplierDisplay";
+import { isSupplierLogin, SUPPLIER_CART_ID } from "../../utils/supplierBookingAccess";
+import RefundBadge from "../../components/RefundBadge";
+import { apiIdForApiType } from "../../utils/lastMinuteApiHotels";
+import {
+  PACKAGE_HOTEL_SEARCH_FRESH_MS,
+  channelRowsFor,
+  fetchRegisteredSuppliers,
+  fetchPackageHotels,
+  packageCheckOut,
+  packageHotelLegs,
+  packageRateTotals,
+  startPackageHotelSearches,
+} from "../../utils/packageHotelSearch";
+import {
+  TRANSFER_CHANNELS,
+  fetchSupplierLocations,
+  searchSupplierTransfers,
+  transferChannelOf,
+} from "../../utils/packageTransferSearch";
+import MyopV2JourneyStepper from "../../components/myopv2/MyopV2JourneyStepper";
+// The "Recommended Existing Packages" section itself lives on the criteria
+// form (MakeUrOwnPackageV2); only its cache key is needed here, for the
+// refresh reset below.
+import { PACKAGE_SUGGESTIONS_STORAGE_KEY } from "../../components/myopv2/MyopV2PackageSuggestions";
 import "../../styles/RoomList.css";
+import "../../styles/MakeYourOwnPackageV2.css";
 
 // ─────────────────────────────────────────────
 // Search Progress Bar (same as HotelSearch)
@@ -105,13 +141,13 @@ function SkeletonHotelCard() {
         }}
       >
         <Row className="g-0">
-          <Col md={4} lg={3}>
+          <Col md={4}>
             <div
               className="skeleton w-100"
               style={{ minHeight: "180px", borderRadius: "0" }}
             />
           </Col>
-          <Col md={8} lg={9}>
+          <Col md={8}>
             <div className="p-3">
               <div
                 className="skeleton mb-2"
@@ -209,6 +245,17 @@ function LazyImage({ src, alt, className }) {
         />
       )}
     </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+// "In package" pill — shown on result cards already in the cart
+// ─────────────────────────────────────────────
+function AddedPill() {
+  return (
+    <span className="myop-v2-added-pill small">
+      <FaCheck size={10} /> In package
+    </span>
   );
 }
 
@@ -407,6 +454,9 @@ const MYPKG_V2_RESET_KEYS = [
   // Add-on service selections (Visa enable + Visa type/number, etc.) so a
   // refresh also clears every service's Yes/No choice and filled details.
   ADDON_SERVICES_STORAGE_KEY,
+  // Cached "Recommended Existing Packages" result — keyed by the criteria it
+  // was fetched for, so it must go whenever the criteria go.
+  PACKAGE_SUGGESTIONS_STORAGE_KEY,
 ];
 
 const clearMyPkgV2SearchState = () => {
@@ -568,43 +618,6 @@ export default function MakePkgCombineSearchV2() {
     }
   }, [dynamicAddonCatalog]);
 
-  // Wizard steps — Step 0 is the new "Select Services" picker; every
-  // following step is gated by the corresponding flag, so disabled
-  // services never get a detail page and never trigger validation.
-  // Order: selection → addons (catalogue order) → hotel → cab → tours.
-  // Hotel must come before Cab and Activities because the existing
-  // hasHotelInCart gate disables the "Add to cart" buttons on Cab and
-  // Activity rows until a hotel is in the cart — so the operator needs
-  // to land on the Hotel step first.
-  const wizardSteps = useMemo(() => {
-    const steps = [
-      {
-        key: "service-select",
-        label: "Select Services",
-        Icon: FaConciergeBell,
-        type: "select",
-      },
-      ...dynamicAddonCatalog
-        .filter((svc) => addonFlags[svc.key])
-        .map((svc) => ({
-          key: `addon-${svc.key}`,
-          label: svc.label,
-          Icon: FaConciergeBell,
-          type: "addon",
-          serviceKey: svc.key,
-        })),
-    ];
-    if (v2Services.hotel) {
-      steps.push({ key: "accommodation", label: "Hotel", Icon: FaHotel, type: "search" });
-    }
-    if (v2Services.transfer) {
-      steps.push({ key: "transfer", label: "Transfer", Icon: FaCar, type: "search" });
-    }
-    if (v2Services.tour) {
-      steps.push({ key: "tours", label: "Activities", Icon: FaTicketAlt, type: "search" });
-    }
-    return steps;
-  }, [v2Services, addonFlags, dynamicAddonCatalog]);
   const location = useLocation();
   // Pull search criteria from location.state first; fall back to the
   // sessionStorage snapshot written by MakeUrOwnPackageV2 / addons page
@@ -649,6 +662,10 @@ const [activeAccordion, setActiveAccordion] = useState({});
       : destination?.label || ""
   );
   const [agentId, setAgentId] = useState(agent || "");
+  // A Supplier login has no agent: searches run without one instead of as
+  // agent 1, and its cart is kept under its own login.
+  const isSupplier = isSupplierLogin();
+  const defaultAgentId = isSupplier ? "" : 1;
 
   // ── City-wise filtering (multi-city searches only) ──────────────
   // Derive the distinct list of cities the operator searched from the
@@ -678,6 +695,67 @@ const [activeAccordion, setActiveAccordion] = useState({});
   }, [itineraryData]);
   const isMultiCity = searchedCities.length > 1;
   const [cityFilter, setCityFilter] = useState("ALL");
+
+  // Wizard steps — Step 0 is the new "Select Services" picker; every
+  // following step is gated by the corresponding flag, so disabled
+  // services never get a detail page and never trigger validation.
+  // Order: selection → addons (catalogue order) → hotel → cab → tours.
+  // Hotel must come before Cab and Activities because the existing
+  // hasHotelInCart gate disables the "Add to cart" buttons on Cab and
+  // Activity rows until a hotel is in the cart — so the operator needs
+  // to land on the Hotel step first.
+  //
+  // With several destinations there is one Hotel step per city, in the
+  // order the operator entered them, then one Transfer step per city
+  // ("Hotel – Dubai", "Hotel – Muroran", "Transfer – Dubai", …). Each
+  // carries its cityId and shows only that city; Activities stays one step.
+  const wizardSteps = useMemo(() => {
+    const steps = [
+      {
+        key: "service-select",
+        label: "Select Services",
+        Icon: FaConciergeBell,
+        type: "select",
+      },
+      ...dynamicAddonCatalog
+        .filter((svc) => addonFlags[svc.key])
+        .map((svc) => ({
+          key: `addon-${svc.key}`,
+          label: svc.label,
+          Icon: FaConciergeBell,
+          type: "addon",
+          serviceKey: svc.key,
+        })),
+    ];
+    const perCity = isMultiCity ? searchedCities : [null];
+    const labelFor = (base, city) => (city ? `${base} – ${city.label}` : base);
+    if (v2Services.hotel) {
+      perCity.forEach((city) =>
+        steps.push({
+          key: "accommodation",
+          label: labelFor("Hotel", city),
+          Icon: FaHotel,
+          type: "search",
+          cityId: city ? city.id : null,
+        })
+      );
+    }
+    if (v2Services.transfer) {
+      perCity.forEach((city) =>
+        steps.push({
+          key: "transfer",
+          label: labelFor("Transfer", city),
+          Icon: FaCar,
+          type: "search",
+          cityId: city ? city.id : null,
+        })
+      );
+    }
+    if (v2Services.tour) {
+      steps.push({ key: "tours", label: "Activities", Icon: FaTicketAlt, type: "search" });
+    }
+    return steps;
+  }, [v2Services, addonFlags, dynamicAddonCatalog, isMultiCity, searchedCities]);
   const matchesCity = useCallback(
     (cid) =>
       !isMultiCity || cityFilter === "ALL" || String(cid) === cityFilter,
@@ -687,6 +765,31 @@ const [activeAccordion, setActiveAccordion] = useState({});
   // v2: wizard step index — 0 = the new "Select Services" picker.
   const [currentStepIdx, setCurrentStepIdx] = useState(0);
 
+  // A per-city Hotel / Transfer step scopes the page to its city (the hotel
+  // list, transfer locations and pickup/drop-off all read cityFilter); any
+  // other step starts on "All".
+  const stepCityId = wizardSteps[currentStepIdx]?.cityId || null;
+  useEffect(() => {
+    if (!isMultiCity) return;
+    setCityFilter(stepCityId || "ALL");
+  }, [stepCityId, isMultiCity]);
+
+  // A city tab on a per-city step opens that city's step of the same kind
+  // (Hotel – Muroran from Hotel – Dubai); elsewhere it filters as before.
+  const selectCity = (cityId) => {
+    const current = wizardSteps[currentStepIdx];
+    if (current?.cityId) {
+      const target = wizardSteps.findIndex(
+        (s) => s.key === current.key && s.cityId === cityId
+      );
+      if (target >= 0) {
+        setCurrentStepIdx(target);
+        return;
+      }
+    }
+    setCityFilter(cityId);
+  };
+
   // If the operator went Back and disabled a service whose detail step
   // was at the current index, clamp so we don't render a missing step.
   useEffect(() => {
@@ -694,6 +797,19 @@ const [activeAccordion, setActiveAccordion] = useState({});
       setCurrentStepIdx(Math.max(0, wizardSteps.length - 1));
     }
   }, [wizardSteps.length, currentStepIdx]);
+
+  // Open every step from the top of the page. Next / Back sit in the sticky
+  // bar at the bottom, so without this a new step opened wherever the
+  // previous one had been scrolled to. Runs after the new step has
+  // rendered; comparing with the last index (rather than skipping the
+  // first run) keeps the initial mount — including StrictMode's double
+  // effect run — from scrolling.
+  const lastScrolledStepIdxRef = useRef(currentStepIdx);
+  useEffect(() => {
+    if (lastScrolledStepIdxRef.current === currentStepIdx) return;
+    lastScrolledStepIdxRef.current = currentStepIdx;
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, [currentStepIdx]);
 
   // <SingleAddOnService/> can flip an addon's gate from inside its own
   // step (the Yes/No radio writes to mypkg_addon_services). When the
@@ -743,11 +859,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
   const [isLoading, setIsLoading] = useState(false);
   const [pageIndex, setPageIndex] = useState(0);
   const [pageSize] = useState(10);
-  const [totalElements, setTotalElements] = useState(0);
-  const [totalPages, setTotalPages] = useState(1);
   const [pollStatus, setPollStatus] = useState("IDLE");
-  const [completedChannels, setCompletedChannels] = useState(new Set());
-  const [searchId, setSearchId] = useState(null);
   const resultsRef = useRef(null);
   const [hasSearched, setHasSearched] = useState(false);
   const [sortBy, setSortBy] = useState("priceAsc");
@@ -794,6 +906,35 @@ const [activeAccordion, setActiveAccordion] = useState({});
   // each cab DTO before sending the booking save payload.
   const [cabLookupOptions, setCabLookupOptions] = useState([]);
   const [cabLookupLoading, setCabLookupLoading] = useState(false);
+
+  // ── Supplier transfers (iWay) ──
+  // Supplier locations matching what the operator types in Pickup / Dropoff
+  // (the IWAY LOCATIONS group of /new-booking/cab), the supplier rows found
+  // for each city's route (key = city id, "" for a single-city search),
+  // whether a supplier search is running, the suppliers the backend
+  // searched, the Channel boxes ticked, and the registered suppliers
+  // (null = unrestricted) the Channel rows are built from.
+  const [supplierPickupOptions, setSupplierPickupOptions] = useState([]);
+  const [supplierDropoffOptions, setSupplierDropoffOptions] = useState([]);
+  const [supplierTransfersByCity, setSupplierTransfersByCity] = useState({});
+  const [supplierTransferSearching, setSupplierTransferSearching] = useState(false);
+  const [transferSearchChannels, setTransferSearchChannels] = useState([]);
+  const [selectedTransferChannels, setSelectedTransferChannels] = useState([]);
+  const [transferRegistered, setTransferRegistered] = useState(null);
+  // Why a city's supplier search came back empty, shown under Pickup /
+  // Dropoff: { pickup, dropoff } = which end was one of our own locations
+  // (those reach iWay only through Transfer Location Mapping), or
+  // { noOffers: true } when both ends were iWay locations.
+  const [supplierTransferNotices, setSupplierTransferNotices] = useState({});
+  const supplierSearchGenRef = useRef(0);
+  const supplierLookupTimersRef = useRef({});
+  useEffect(
+    () => () => {
+      supplierSearchGenRef.current += 1;
+      Object.values(supplierLookupTimersRef.current).forEach(clearTimeout);
+    },
+    []
+  );
   const [transferPickupZone, setTransferPickupZone] = useState(() => {
     try {
       const raw = sessionStorage.getItem("makePkgV2TransferPickup");
@@ -854,6 +995,80 @@ const [activeAccordion, setActiveAccordion] = useState({});
   // Redis-refresh logic still runs and just overwrites it harmlessly.
   const [hasHotelInCart, setHasHotelInCart] = useState(!v2Services.hotel);
 
+  // ── In-page "Your package" panel ────────────────────────────────
+  // Display-only copy of the cart array that checkHotelInCart already
+  // receives from /cart/fetch, so the operator can see what has been
+  // added without opening the TopBar cart modal. Refreshed by the same
+  // "cartUpdated" listener — no extra requests.
+  const [packageItems, setPackageItems] = useState([]);
+  const [removingCartKey, setRemovingCartKey] = useState(null);
+  // Below lg the panel collapses behind a toggle bar above the wizard.
+  const [packagePanelOpen, setPackagePanelOpen] = useState(false);
+  // Below lg the hotel filter column collapses behind a toggle button.
+  const [hotelFiltersOpen, setHotelFiltersOpen] = useState(false);
+
+  // Same cart-key resolution the TopBar cart modal uses (cartKey is
+  // injected on the inner payload by /cart/fetch).
+  const getPackageItemKey = (item) => {
+    if (!item) return "";
+    return (
+      item.cartKey ||
+      item.id ||
+      item.key ||
+      item.activity?.cartKey ||
+      item.activity?.id ||
+      item.activity?.activityId ||
+      item.hotel?.cartKey ||
+      item.cab?.cartKey ||
+      ""
+    );
+  };
+
+  // Remove one line from the package. Mirrors TopBar.handleRemoveFromCart
+  // for the v2 flow exactly (same endpoint, same params, same success
+  // handling) and then broadcasts "cartUpdated" so the TopBar badge, this
+  // panel and the hasHotelInCart gate all refresh together.
+  const handleRemovePackageItem = async (item) => {
+    const cartAgentId =
+      sessionStorage.getItem("makeYourOwnPackageAgentId") ||
+      localStorage.getItem("makeYourOwnPackageAgentId") ||
+      "";
+    if (!cartAgentId) {
+      toast.error("Select an agent before modifying the cart.");
+      return;
+    }
+    const cartKey = getPackageItemKey(item);
+    if (!cartKey) {
+      toast.error("Unable to identify the selected cart item.");
+      return;
+    }
+    setRemovingCartKey(cartKey);
+    try {
+      const response = await axiosInstance.post(
+        "/api/makeYourOwnPackageV2/cart/remove",
+        null,
+        { params: { userId: cartAgentId, cartItemId: cartKey } }
+      );
+      const v2Status = response.data?.status;
+      const ok =
+        response.data === 1 ||
+        response.data === "1" ||
+        v2Status === "SUCCESS" ||
+        v2Status === "NOT_FOUND";
+      if (ok) {
+        toast.success("Item removed from your package.");
+        window.dispatchEvent(new Event("cartUpdated"));
+      } else {
+        toast.error("Failed to remove item from cart.");
+      }
+    } catch (err) {
+      console.error("Error removing from cart:", err);
+      toast.error("Failed to remove item from cart. Please try again.");
+    } finally {
+      setRemovingCartKey(null);
+    }
+  };
+
   const checkHotelInCart = useCallback(async () => {
     const currentAgentId =
       sessionStorage.getItem("makeYourOwnPackageAgentId") ||
@@ -865,6 +1080,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
     if (!currentAgentId) {
       // v2: when this booking doesn't include a hotel, the gate stays open.
       setHasHotelInCart(!v2Services.hotel);
+      setPackageItems([]);
       return;
     }
 
@@ -878,14 +1094,17 @@ const [activeAccordion, setActiveAccordion] = useState({});
         const hotelExists = response.data.some((item) => !!item.hotel);
         // v2: if the booking doesn't include a hotel, the gate is always open.
         setHasHotelInCart(hotelExists || !v2Services.hotel);
+        setPackageItems(response.data);
       } else {
         // v2: when this booking doesn't include a hotel, the gate stays open.
       setHasHotelInCart(!v2Services.hotel);
+        setPackageItems([]);
       }
     } catch (err) {
       console.error("Error checking hotel in cart:", err);
       // v2: when this booking doesn't include a hotel, the gate stays open.
       setHasHotelInCart(!v2Services.hotel);
+      setPackageItems([]);
     }
   }, [agent, agentId]);
 
@@ -897,6 +1116,195 @@ const [activeAccordion, setActiveAccordion] = useState({});
     };
   }, [checkHotelInCart]);
 
+  // ── Hotel search: every active supplier ─────────────────────────
+  // One supplier search per destination city (utils/packageHotelSearch),
+  // the same search /new-booking/hotel runs — so in-house AND every
+  // supplier switched on for this agent/company is listed, each rate
+  // already carrying the selected agent's markup. hotelSearchGenRef ends a
+  // running poll when a newer search starts or the page unmounts;
+  // hotelFetchSeqRef keeps a slower, older reply from overwriting a newer
+  // one (polls and Channel-filter changes both refetch).
+  const hotelSearchGenRef = useRef(0);
+  const hotelFetchSeqRef = useRef(0);
+  const hotelSearchRef = useRef(null); // { startedAt, agentId, searches }
+  const channelParamRef = useRef("");
+  // Same rule as /new-booking/hotel: agent-side logins never see which
+  // supplier a hotel comes from, so they get no Channel filter.
+  const showChannelFilter = !isAgentLogin();
+  // Channel filter rows, built exactly as /new-booking/hotel builds them
+  // (channelRowsFor), and the suppliers that have hotels in the
+  // current search — what each row's LIVE/OFF badge reads.
+  const [channelRows, setChannelRows] = useState([]);
+  const [channelsWithResults, setChannelsWithResults] = useState(new Set());
+
+  useEffect(() => {
+    if (!showChannelFilter) return undefined;
+    let cancelled = false;
+    // One call feeds both Channel filters: the hotel rows and the
+    // transfer rows (Inhouse / IWay, as on /new-booking/cab).
+    fetchRegisteredSuppliers().then((registered) => {
+      if (cancelled) return;
+      setChannelRows(channelRowsFor(registered));
+      setTransferRegistered(registered);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(
+    () => () => {
+      hotelSearchGenRef.current += 1;
+    },
+    []
+  );
+
+  const applyHotelRows = (rows) => {
+    setAllResults(rows);
+    setHasSearchResult(true);
+    setIsInitialResultsLoaded(true);
+  };
+
+  // Read the current results (narrowed by the Channel filter, if any).
+  const refreshHotelRows = async (gen) => {
+    const handle = hotelSearchRef.current;
+    if (!handle || handle.searches.length === 0) return null;
+    const seq = ++hotelFetchSeqRef.current;
+    const reply = await fetchPackageHotels(handle.searches, {
+      agentId: handle.agentId,
+      apiType: channelParamRef.current,
+    });
+    if (gen !== hotelSearchGenRef.current) return null;
+    if (seq === hotelFetchSeqRef.current) {
+      applyHotelRows(reply.rows);
+      // Keep the LIVE/OFF badges in sync, as /new-booking/hotel does: the
+      // backend counts over the full set BEFORE the apiType filter, so
+      // ticking one channel never flips the others to OFF.
+      if (showChannelFilter) setChannelsWithResults(new Set(reply.liveCodes));
+    }
+    return reply;
+  };
+
+  // Poll a started search until every supplier has answered: the full list
+  // every 2 s for 30 s, then — slow suppliers routinely answer after 30 s —
+  // a cheap check every 4 s for up to 220 s more, refetching only when the
+  // hotel count moved or the search completed (the same two phases as
+  // /new-booking/hotel). A failed poll is retried and never clears the list,
+  // so one supplier failing never takes the others' hotels off the page.
+  const pollHotelSearch = async (handle) => {
+    const gen = ++hotelSearchGenRef.current;
+    hotelSearchRef.current = handle;
+    const cancelled = () => gen !== hotelSearchGenRef.current;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    setChannelsWithResults(new Set());
+    setPageIndex(0);
+    setHasSearched(true);
+    setIsLoading(true);
+    setPollStatus("IN_PROGRESS");
+
+    let completed = false;
+    let lastTotal = null;
+    const startedAt = Date.now();
+    while (!cancelled()) {
+      const reply = await refreshHotelRows(gen);
+      if (cancelled()) return;
+      if (reply) {
+        if (reply.rows.length > 0) setIsLoading(false);
+        lastTotal = reply.total;
+        if (reply.completed) {
+          completed = true;
+          break;
+        }
+      }
+      if (Date.now() - startedAt >= 30000) break;
+      await sleep(2000);
+    }
+    if (cancelled()) return;
+
+    const lateStartedAt = Date.now();
+    while (!completed && !cancelled() && Date.now() - lateStartedAt < 220000) {
+      await sleep(4000);
+      if (cancelled()) return;
+      const check = await fetchPackageHotels(handle.searches, {
+        agentId: handle.agentId,
+        apiType: channelParamRef.current,
+        size: 1,
+      });
+      if (cancelled()) return;
+      if (check.completed || check.total !== lastTotal) {
+        const reply = await refreshHotelRows(gen);
+        if (cancelled()) return;
+        if (reply) lastTotal = reply.total;
+      }
+      completed = check.completed;
+    }
+    if (cancelled()) return;
+    setIsLoading(false);
+    setPollStatus("COMPLETED");
+  };
+
+  // Start a fresh hotel search from this page's criteria.
+  const runHotelSearch = async () => {
+    const legs = packageHotelLegs({ itinerary, destination });
+    if (legs.length === 0) return;
+    const gen = ++hotelSearchGenRef.current; // ends any running poll
+    setHasSearched(true);
+    setIsLoading(true);
+    setPollStatus("IN_PROGRESS");
+    const handle = await startPackageHotelSearches({
+      legs,
+      nationalityId: nationality?.value != null ? String(nationality.value) : "",
+      nationalityCode: nationality?.code || "",
+      checkIn,
+      checkOut: packageCheckOut(checkIn, nightsCount),
+      rooms,
+      agentId: agentId || agent || defaultAgentId,
+    });
+    if (gen !== hotelSearchGenRef.current) return;
+    if (handle.searches.length === 0) {
+      applyHotelRows([]);
+      setIsLoading(false);
+      setPollStatus("ERROR");
+      toast.error("Hotel search could not be started. Please try again.");
+      return;
+    }
+    await pollHotelSearch(handle);
+  };
+
+  // Pick up the searches the criteria page started — or search again when
+  // they are old enough that their hotels may have left Redis.
+  const resumeHotelSearch = (handle) => {
+    const fresh =
+      handle &&
+      Array.isArray(handle.searches) &&
+      handle.searches.length > 0 &&
+      Date.now() - (Number(handle.startedAt) || 0) < PACKAGE_HOTEL_SEARCH_FRESH_MS;
+    if (fresh) pollHotelSearch(handle);
+    else runHotelSearch();
+  };
+
+  // Channel filter: the backend narrows to the ticked suppliers BEFORE it
+  // merges mapped hotels, so a hotel stays listed under every supplier that
+  // sells it, at that supplier's price. Clearing it reads the full list again.
+  useEffect(() => {
+    channelParamRef.current = channelType
+      .map((c) => String(c.value).toUpperCase())
+      .join(",");
+    const handle = hotelSearchRef.current;
+    if (!handle) return;
+    if (Date.now() - (Number(handle.startedAt) || 0) >= PACKAGE_HOTEL_SEARCH_FRESH_MS) {
+      runHotelSearch();
+      return;
+    }
+    const gen = hotelSearchGenRef.current;
+    setIsLoading(true);
+    refreshHotelRows(gen).finally(() => {
+      if (gen === hotelSearchGenRef.current) setIsLoading(false);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channelType]);
+
   // Hydrate from the v2 prefetch (started on the criteria form page) so
   // the operator doesn't have to hit Search a second time on each tab.
   // We compare a hash of the criteria so stale results from a previous
@@ -905,29 +1313,32 @@ const [activeAccordion, setActiveAccordion] = useState({});
   // as a manual fallback.
   useEffect(() => {
     const storedKey = sessionStorage.getItem(PREFETCH_KEYS.criteria);
-    if (!storedKey) return;
     const currentKey = computeCriteriaKey(searchCriteria);
-    if (storedKey !== currentKey) return;
+    if (!storedKey || storedKey !== currentKey) {
+      // Nothing was prefetched for these criteria — search hotels here so
+      // the Hotel step never waits on a prefetch that is not coming.
+      if (v2Services.hotel) runHotelSearch();
+      return;
+    }
 
     const done = { hotel: false, transfer: false, tour: false };
 
     const tryHydrate = () => {
       if (!done.hotel && v2Services.hotel) {
         try {
+          // The criteria page stores the started supplier searches
+          // ({ startedAt, agentId, searches }); their hotels are read here.
           const raw = sessionStorage.getItem(PREFETCH_KEYS.hotel);
-          if (raw) {
-            const arr = JSON.parse(raw);
-            if (Array.isArray(arr)) {
-              setAllResults(arr);
-              setTotalElements(arr.length);
-              setTotalPages(Math.max(1, Math.ceil(arr.length / pageSize)));
-              setHasSearchResult(true);
-              setIsInitialResultsLoaded(true);
-              setPollStatus("COMPLETED");
-              setHasSearched(true);
-              setSearchId(null);
-              done.hotel = true;
-            }
+          const handle = raw ? JSON.parse(raw) : null;
+          const prefetchStatus = JSON.parse(
+            sessionStorage.getItem(PREFETCH_KEYS.status) || "{}"
+          );
+          if (handle && Array.isArray(handle.searches)) {
+            done.hotel = true;
+            resumeHotelSearch(handle);
+          } else if (prefetchStatus.hotel === "error") {
+            done.hotel = true;
+            runHotelSearch();
           }
         } catch {
           /* ignore */
@@ -996,6 +1407,11 @@ const [activeAccordion, setActiveAccordion] = useState({});
       tryHydrate();
       if (!isPending() || allTerminal() || Date.now() - startedAt > 60_000) {
         clearInterval(interval);
+        // The hotel prefetch never reported back — search from here.
+        if (v2Services.hotel && !done.hotel) {
+          done.hotel = true;
+          runHotelSearch();
+        }
       }
     }, 300);
     return () => clearInterval(interval);
@@ -1027,13 +1443,18 @@ const [activeAccordion, setActiveAccordion] = useState({});
     { value: "apartment", label: "Apartment" },
   ];
 
-  const channelTypeOptions = [
-    { value: "inhouse", label: "Inhouse" },
-    // { value: "iwtx", label: "Iwtx" },
-    // { value: "x3", label: "x3" },
-    // { value: "ratehawk", label: "Ratehawk" },
-    // { value: "darina", label: "Darina" },
-  ];
+  // Channels with at least one hotel in the CURRENT search — the LIVE/OFF
+  // badge next to each Channel row, same rule as /new-booking/hotel: LIVE =
+  // the backend's channelCounts (whole result set, every city) has hotels
+  // for it, plus any channel on the cards now on screen.
+  const channelHasResults = useMemo(() => {
+    const set = new Set(channelsWithResults);
+    for (const h of allResults || []) {
+      const ct = String(h?.channelType || "").toLowerCase();
+      if (ct) set.add(ct);
+    }
+    return set;
+  }, [channelsWithResults, allResults]);
 
   useEffect(() => {
     if (checkIn && nightsCount) {
@@ -1264,71 +1685,6 @@ const [activeAccordion, setActiveAccordion] = useState({});
     setChildAges(updatedAges);
   };
 
-  const fetchHotels = async (page, sid, agtId) => {
-    try {
-      const params = {
-        agentId: agtId || agent || 1,
-        page,
-        pageSize,
-        sortBy:
-          sortBy === "priceAsc" || sortBy === "priceDesc" ? "baseRate" : sortBy,
-        sortOrder:
-          sortBy === "priceAsc" || sortBy === "ratingAsc" || sortBy === "nameAsc"
-            ? "asc"
-            : "desc",
-        // ── FIXED: single-select star ──
-        starRating: starRating ? starRating.value : undefined,
-        apiType:
-          channelType.map((c) => c.value.toUpperCase()).join(",") || undefined,
-      };
-
-      const res = await axiosInstance.get(`/hotel-search/results/${sid}`, { params });
-
-      const mappedResults = Array.isArray(res.data.result)
-        ? res.data.result.map((hotel, index) => ({
-            id: hotel.hotelCode
-              ? `${sid}-${hotel.hotelCode}`
-              : `${sid}-h${index + 1}`,
-            searchId: sid,
-            hotelCode: hotel.hotelCode || null,
-            name: hotel.hotelName || "Unknown Hotel",
-            address: hotel.hotelAddress || "",
-            cityId: hotel.cityId != null ? String(hotel.cityId) : "",
-            city:
-              hotel.cityName ||
-              (hotel.hotelAddress
-                ? hotel.hotelAddress.split(", ").pop() || "Unknown City"
-                : "Unknown City"),
-            price: hotel.baseRate || null,
-            badge: hotel.baseRate ? "Rate Available" : "Rate Unavailable",
-            image:
-              hotel.hotelImage ||
-              "https://b2b.choosenfly.com/assets/details/profilepic/hotel/hoteldefault.jpg",
-            rating: hotel.starRating || 0,
-            hotelType: "hotel",
-            channelType: hotel.apiType?.toLowerCase() || "inhouse",
-          }))
-        : [];
-
-      setAllResults(mappedResults);
-      setTotalElements(Number(res.data.totalResults) || mappedResults.length);
-      setTotalPages(
-        Math.max(
-          1,
-          Math.ceil(
-            (Number(res.data.totalResults) || mappedResults.length) / pageSize
-          )
-        )
-      );
-      setHasSearchResult(true);
-      return res.data;
-    } catch (err) {
-      console.error("Fetch hotels failed:", err);
-      setPollStatus("ERROR");
-      throw err;
-    }
-  };
-
   // Filtered results — FIXED: starRating is now single null | option
   const filteredResults = useMemo(() => {
     let results = allResults;
@@ -1363,28 +1719,97 @@ const [activeAccordion, setActiveAccordion] = useState({});
       results = results.filter((hotel) => selectedChannels.includes(hotel.channelType));
     }
 
+    // Sort By Price — the list merges every city's search, so it is sorted
+    // here. Hotels without a rate go last either way.
+    if (sortBy === "priceAsc" || sortBy === "priceDesc") {
+      const dir = sortBy === "priceAsc" ? 1 : -1;
+      results = [...results].sort((a, b) => {
+        if (a.price == null && b.price == null) return 0;
+        if (a.price == null) return 1;
+        if (b.price == null) return -1;
+        return (a.price - b.price) * dir;
+      });
+    }
+
     return results;
-  }, [allResults, hotelSearchTerm, starRating, hotelType, channelType, isMultiCity, cityFilter]);
+  }, [allResults, hotelSearchTerm, starRating, hotelType, channelType, sortBy, isMultiCity, cityFilter]);
 
   // City-filtered transfer / activity lists (multi-city searches only).
-  const filteredTransfers = useMemo(
-    () => transferResults.filter((cab) => matchesCity(cab.cityId)),
-    [transferResults, matchesCity]
+  // In-house transfers (every city) plus the supplier transfers found for
+  // each city's route.
+  const allTransfers = useMemo(
+    () => [...transferResults, ...Object.values(supplierTransfersByCity).flat()],
+    [transferResults, supplierTransfersByCity]
   );
+  // This city's transfers before the Channel filter — what LIVE/OFF reads.
+  const cityTransfers = useMemo(
+    () => allTransfers.filter((cab) => matchesCity(cab.cityId)),
+    [allTransfers, matchesCity]
+  );
+  const filteredTransfers = useMemo(
+    () =>
+      selectedTransferChannels.length === 0
+        ? cityTransfers
+        : cityTransfers.filter((cab) =>
+            selectedTransferChannels.includes(transferChannelOf(cab))
+          ),
+    [cityTransfers, selectedTransferChannels]
+  );
+  // Channel rows, built as /new-booking/cab builds them: in-house always,
+  // each transfer supplier registered for the company, plus any supplier the
+  // backend searched or that returned rows. LIVE = it has transfers here.
+  const transferChannelRows = useMemo(() => {
+    const live = new Set(cityTransfers.map(transferChannelOf));
+    const rows = TRANSFER_CHANNELS.filter(
+      (o) => o.value === "inhouse" || !transferRegistered || transferRegistered.has(o.value)
+    );
+    [...transferSearchChannels, ...live].forEach((c) => {
+      if (!rows.some((o) => o.value === c)) {
+        const known = TRANSFER_CHANNELS.find((o) => o.value === c);
+        rows.push(known || { value: c, label: c.charAt(0).toUpperCase() + c.slice(1) });
+      }
+    });
+    return { rows, live };
+  }, [cityTransfers, transferRegistered, transferSearchChannels]);
   const filteredTours = useMemo(
     () => tourResults.filter((activity) => matchesCity(activity.cityId)),
     [tourResults, matchesCity]
   );
 
-  const effectiveTotalPages = useMemo(() => Math.max(1, totalPages), [totalPages]);
+  // Hotel list paging: 10 hotels a page over the list exactly as it is
+  // filtered and sorted on screen, so every filter, the city tab and the
+  // price sort apply to all hotels, not just the page being shown. The page
+  // is clamped because a poll can bring a shorter list (e.g. once mapped
+  // hotels are merged) while a later page is open.
+  const totalElements = filteredResults.length;
+  const totalPages = Math.max(1, Math.ceil(totalElements / pageSize));
+  const currentPageIndex = Math.min(pageIndex, totalPages - 1);
+  const pagedResults = useMemo(
+    () =>
+      filteredResults.slice(
+        currentPageIndex * pageSize,
+        (currentPageIndex + 1) * pageSize
+      ),
+    [filteredResults, currentPageIndex, pageSize]
+  );
+
+  // A new filter, sort or city tab starts again from the first page.
+  useEffect(() => {
+    setPageIndex(0);
+  }, [hotelSearchTerm, starRating, hotelType, channelType, sortBy, cityFilter]);
+
+  const effectiveTotalPages = totalPages;
 
   const pageNumbers = useMemo(() => {
     const maxPagesToShow = 5;
-    const currentPage = pageIndex + 1;
-    const start = Math.max(1, currentPage - Math.floor(maxPagesToShow / 2));
+    const currentPage = currentPageIndex + 1;
+    const start = Math.max(
+      1,
+      Math.min(currentPage - Math.floor(maxPagesToShow / 2), totalPages - maxPagesToShow + 1)
+    );
     const end = Math.min(totalPages, start + maxPagesToShow - 1);
     return Array.from({ length: end - start + 1 }, (_, i) => start + i);
-  }, [pageIndex, totalPages]);
+  }, [currentPageIndex, totalPages]);
 
   const goToPage = (page) => {
     if (page >= 0 && page < totalPages) {
@@ -1396,12 +1821,6 @@ const [activeAccordion, setActiveAccordion] = useState({});
       }, 0);
     }
   };
-
-  useEffect(() => {
-    if (!searchId || !hasSearched) return;
-    setIsLoading(true);
-    fetchHotels(pageIndex, searchId, agent).finally(() => setIsLoading(false));
-  }, [pageIndex, sortBy, starRating, channelType, searchId, agent, hasSearched]);
 
   useEffect(() => {
     const style = document.createElement("style");
@@ -1416,145 +1835,34 @@ const [activeAccordion, setActiveAccordion] = useState({});
     return () => document.head.removeChild(style);
   }, []);
 
+  // Hotel step "Search" — the page currently has no hotel search form (the
+  // criteria page drives the search), but a re-search goes through the same
+  // supplier search as the prefetch so the result is identical.
   const handleHotelSearchSubmit = async (e) => {
-    e.preventDefault();
+    if (e && e.preventDefault) e.preventDefault();
     setErrors({});
-    setIsLoading(true);
-    setHasSearched(true);
-    setHasSearchResult(false);
-    setAllResults([]);
-    setPollStatus("IDLE");
     setPageIndex(0);
-    setTotalElements(0);
-    setTotalPages(1);
-    setCompletedChannels(new Set());
 
-    try {
-      // Fall back to itinerary[0] if `destination` somehow ended up null
-      // (e.g. came back from cart with a partially-populated state). This
-      // keeps the hotel-search payload populated.
-      const dest =
-        destination ||
-        (itinerary && itinerary.length > 0
-          ? itinerary[0]?.selectedDestination
-          : null) ||
-        {};
+    const dest =
+      destination ||
+      (itinerary && itinerary.length > 0
+        ? itinerary[0]?.selectedDestination
+        : null) ||
+      {};
+    // Agent search log (Unbooked Opportunities → Searches tab) —
+    // Build Your Own Package v2 hotel search.
+    logAgentSearch({
+      agentId: agentId || agent || defaultAgentId,
+      destinationId: dest?.value,
+      destinationLabel: dest?.label,
+      nationalityLabel: nationality?.label,
+      checkIn,
+      checkOut,
+      rooms,
+      source: "make-your-own-package",
+    });
 
-      const nationalityId = nationality?.value != null
-        ? String(nationality.value)
-        : "";
-      const nationalityCode = nationality?.code || "";
-      const destinationCityId = dest?.value != null ? String(dest.value) : "";
-      const destinationCountryId =
-        dest?.countryId != null ? String(dest.countryId) : "";
-
-      const destinationCityIds =
-        itinerary && itinerary.length > 0
-          ? itinerary
-              .map((item) => item.selectedDestination?.value)
-              .filter((id) => id != null && id !== "")
-              .map(String)
-          : destinationCityId
-            ? [destinationCityId]
-            : [];
-
-      const noOfRooms = String(rooms.length);
-
-      const roomConfigurations = rooms.map((room, index) => ({
-        roomNo: index + 1,
-        adultCount: String(room.adults || 1),
-        childCount: String(room.children || 0),
-        childAges:
-          room.childAges && room.childAges.length > 0
-            ? room.childAges.map((age) => parseInt(age) || 0)
-            : room.children > 0
-            ? Array(room.children).fill(0)
-            : [0],
-        adultAges: room.adultAges?.length ? room.adultAges : [25],
-      }));
-
-      const agentIdFinal = agentId || agent || 1;
-
-      const searchPayloadReq = {
-        nationalityId,
-        nationalityCode,
-        destinationCityId,
-        destinationCityIds,
-        destinationCountryId,
-        checkIn,
-        checkOut,
-        noOfRooms,
-        roomConfigurations,
-        agentId: agentIdFinal,
-        apiType: ["INHOUSE"],
-      };
-
-      const searchRes = await axiosInstance.post(
-        "/api/makeYourOwnPackageV2/hotel/search",
-        searchPayloadReq
-      );
-
-      const ensureHttpImage = (imageUrl) => {
-        if (!imageUrl) {
-          return "https://b2b.choosenfly.com/assets/details/profilepic/hotel/hoteldefault.jpg";
-        }
-        if (/^https?:\/\//i.test(imageUrl)) return imageUrl;
-        if (typeof imageUrl === "string") {
-          const fileName = imageUrl.split(/[/\\]/).pop();
-          if (fileName) {
-            return `https://b2b.choosenfly.com/assets/details/profilepic/hotel/${fileName}`;
-          }
-        }
-        return "https://b2b.choosenfly.com/assets/details/profilepic/hotel/hoteldefault.jpg";
-      };
-
-      const responseData = Array.isArray(searchRes.data) ? searchRes.data : [];
-
-      const mappedResults = responseData.map((hotel, index) => ({
-        id: hotel.hotelCode ? `local-${hotel.hotelCode}` : `local-h${index + 1}`,
-        searchId: "local",
-        hotelCode: hotel.hotelCode || null,
-        name: hotel.hotelName || "Unknown Hotel",
-        address: hotel.hotelAddress || "",
-        cityId: hotel.cityId != null ? String(hotel.cityId) : "",
-        city:
-          hotel.cityName ||
-          (hotel.hotelAddress
-            ? hotel.hotelAddress.split(", ").pop() || "Unknown City"
-            : "Unknown City"),
-        price: hotel.baseRate ?? null,
-        badge: hotel.baseRate ? "Rate Available" : "Rate Unavailable",
-        image: ensureHttpImage(hotel.hotelImage),
-        rating: hotel.starRating || 0,
-        hotelType: "hotel",
-        channelType: hotel.apiType?.toLowerCase() || "inhouse",
-      }));
-
-      setAllResults(mappedResults);
-      setTotalElements(mappedResults.length);
-      setTotalPages(Math.max(1, Math.ceil(mappedResults.length / pageSize)));
-      setHasSearchResult(true);
-      setIsInitialResultsLoaded(true);
-      setPollStatus("COMPLETED");
-      setSearchId(null);
-    } catch (err) {
-      console.error("Search failed:", err);
-      setHasSearched(false);
-      setPollStatus("ERROR");
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handlePageChange = async (page) => {
-    if (page < 0 || page >= totalPages) return;
-    setPageIndex(page);
-    setIsLoading(true);
-    try {
-      await fetchHotels(page, searchId, agentId);
-    } finally {
-      setIsLoading(false);
-    }
+    await runHotelSearch();
   };
 
   const handleTransferChildAgeChange = (index, value) => {
@@ -1594,7 +1902,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
           ? itinerary.map(item => String(item.selectedDestination?.value)).filter(id => id && id !== "undefined")
           : [String(destination?.value)].filter(id => id && id !== "undefined"),
         searchCorCtype: destination?.type || "State",
-        agentId: String(agentId || agent || 1),
+        agentId: String(agentId || agent || defaultAgentId),
         childAge:
           tourChildAges && tourChildAges.length > 0
             ? tourChildAges.map((age) => String(parseInt(age) || 0))
@@ -1658,7 +1966,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
 
     const nationalityCode =
       (nationality?.code || "").length === 2 ? nationality.code : " ";
-    const agentIdToUse = agentId || agent || 1;
+    const agentIdToUse = agentId || agent || defaultAgentId;
 
     const roomsPayload = rooms.map((r) => ({
       adults: r.adults || 1,
@@ -1667,21 +1975,14 @@ const [activeAccordion, setActiveAccordion] = useState({});
       adultAges: Array.from({ length: r.adults || 1 }, () => 30),
     }));
 
-    const apiIdMapping = {
-      jumeirah: 10,
-      iwtx: 12,
-      x3: 15,
-      inhouse: 1,
-      ratehawk: 14,
-      darina: 16,
-    };
-
-    const apiId = apiIdMapping[hotel.channelType?.toLowerCase()] || 0;
+    // The room-list API id the search gave this card (the supplier whose
+    // price it shows). apiIdForApiType is only a fallback for a row without it.
+    const apiId = Number(hotel.apiId) || apiIdForApiType(hotel.channelType) || 0;
 
     const payload = {
       checkInDate: checkIn,
       checkOutDate: checkOut,
-      hotelCode: hotel.hotelCode || hotel.id?.split("-").slice(1).join("-") || "",
+      hotelCode: hotel.hotelCode || "",
       nationality: nationalityCode,
       agentId: String(agentIdToUse),
       apiId,
@@ -1694,10 +1995,11 @@ const [activeAccordion, setActiveAccordion] = useState({});
       starRating: hotel.rating || 0,
       phone: "",
       hotelImage: hotel.image,
+      cityId: hotel.cityId || "",
     };
 
     try {
-      const res = await axiosInstance.post("/api/hotel-rooms/search", payload);
+      const res = await axiosInstance.post("/api/hotel-rooms/search", payload, { timeout: SUPPLIER_SEARCH_TIMEOUT_MS });
 
       if (!res.data || res.data.success === false) {
         toast.error(res.data?.message || "Failed to fetch rooms.");
@@ -1705,17 +2007,35 @@ const [activeAccordion, setActiveAccordion] = useState({});
         return;
       }
 
+      const roomCount = roomsPayload.length;
+      const hotels = (res.data.hotels || []).map((h) => ({
+        ...h,
+        roomCategories: (h.roomCategories || []).map((c) => ({
+          ...c,
+          availableRates: (c.availableRates || [])
+            .slice()
+            .sort(
+              (a, b) =>
+                packageRateTotals(a, roomCount).selling -
+                packageRateTotals(b, roomCount).selling
+            ),
+        })),
+      }));
+      // A hotel sold by several suppliers comes back as one block per
+      // supplier. List every block's room types so no supplier's rooms are
+      // hidden; each keeps its block index so the cart records the supplier
+      // the rate really comes from.
+      const categories = [];
+      hotels.forEach((block, blockIndex) => {
+        (block.roomCategories || []).forEach((category) => {
+          categories.push({ ...category, blockIndex });
+        });
+      });
+
       const enriched = {
         ...res.data,
-        hotels: (res.data.hotels || []).map((h) => ({
-          ...h,
-          roomCategories: (h.roomCategories || []).map((c) => ({
-            ...c,
-            availableRates: (c.availableRates || [])
-              .slice()
-              .sort((a, b) => (a.totalRate || 0) - (b.totalRate || 0)),
-          })),
-        })),
+        hotels,
+        categories,
         meta: meta || {},
         payload,
       };
@@ -1729,14 +2049,23 @@ const [activeAccordion, setActiveAccordion] = useState({});
     }
   };
 
-  const handleAddToCart = async (hotelId, rate) => {
+  const handleAddToCart = async (hotelId, rate, category) => {
     const roomData = hotelRooms[hotelId];
     if (!roomData) return;
 
-    const { payload, hotels } = roomData;
-    const hotelsdetail = hotels[0];
-
-    console.log("hotels rate::", rate);
+    const { payload, hotels, meta } = roomData;
+    // The supplier block this rate belongs to (one per supplier of a mapped hotel).
+    const hotelsdetail =
+      (hotels || [])[category?.blockIndex ?? 0] || (hotels || [])[0] || {};
+    const rateApiId =
+      Number(hotelsdetail.apiId || category?.apiId || rate.apiId) ||
+      Number(payload.apiId || payload.api || 0);
+    // Same figure the rate card shows: the agent's markup is already in it
+    // (applied by the supplier's room search), so nothing is added here.
+    const { selling, withoutMarkup } = packageRateTotals(
+      rate,
+      (payload.rooms || []).length
+    );
 
     try {
       const searchRoomDTOs = (payload.rooms || []).map((room) => ({
@@ -1776,8 +2105,18 @@ const [activeAccordion, setActiveAccordion] = useState({});
         roomCategory: rate.roomCategory || "",
         roomType: rate.mealPlan || "",
         available,
-        api: Number(payload.apiId || payload.api || 0),
-        destinationCityId: String(payload.destinationCityId || payload.cityId || ""),
+        api: rateApiId,
+        // The supplier's own hotel code; the save keeps it next to api so a
+        // supplier hotel line is never read as an in-house hotel id.
+        supplierHotelCode: String(
+          hotelsdetail.supplierHotelCode ||
+            category?.supplierHotelCode ||
+            hotelsdetail.hotelId ||
+            ""
+        ),
+        destinationCityId: String(
+          payload.destinationCityId || payload.cityId || meta?.cityId || ""
+        ),
         destinationCountryId: String(payload.destinationCountryId || payload.countryId || ""),
         checkIn: payload.checkInDate || payload.checkIn || "",
         checkOut: payload.checkOutDate || payload.checkOut || "",
@@ -1785,10 +2124,19 @@ const [activeAccordion, setActiveAccordion] = useState({});
         nationality: String(payload.nationality || ""),
         noOfRoom: String(hotelsdetail.numberOfRooms || payload.noOfRoom || "1"),
         refundstatus,
+        refundTerms: rate.refundTerms,
         searchRoomDTOs,
-        agentId: String(payload.agentId || ""),
-        totalRate: Number(rate.totalRate) || 0,
-        totalRateWithoutmrk: Number(rate.rateBeforeTax || rate.totalRate) || 0,
+        agentId: String(payload.agentId || (isSupplier ? SUPPLIER_CART_ID : "")),
+        // The agent's price: the supplier rate PLUS this agent's markup — the
+        // figure the rate card shows and the agent pays. The booking page reads
+        // totalRateWithoutmrk as that price (its "Total Price", the package
+        // total and the saved total_price); totalRate becomes the selling price
+        // only when the cart's "Additional Markup %" is added on top of it.
+        totalRate: selling,
+        totalRateWithoutmrk: selling,
+        // The supplier's own rate before the agent's markup, kept apart for the
+        // saved hotel line (total_rate_without_markup). Never shown as a price.
+        totalRateWithoutMarkup: withoutMarkup,
         cancellationPolicy: cancellationPolicyList,
       };
 
@@ -1802,7 +2150,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
         response.data === "1" ||
         response.data === 1
       ) {
-        toast.success("Room added to cart successfully!");
+        toast.success("Room added to your package.");
         window.dispatchEvent(new CustomEvent("cartUpdated"));
       } else {
         toast.error(response.data?.message || "Failed to add item to cart");
@@ -1824,18 +2172,6 @@ const [activeAccordion, setActiveAccordion] = useState({});
         return <FaUtensils className="text-success" />;
       default:
         return <FaUtensils className="text-primary" />;
-    }
-  };
-
-  const getRefundStatusBadge = (nonRefundable) => {
-    const value = String(nonRefundable).toLowerCase();
-    switch (value) {
-      case "false":
-        return <Badge bg="success">Flexible</Badge>;
-      case "true":
-        return <Badge bg="danger">Non-Refundable</Badge>;
-      default:
-        return <Badge bg="secondary">{String(nonRefundable)}</Badge>;
     }
   };
 
@@ -1866,7 +2202,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
   const handleAddActivityToCart = async (activity) => {
     if (!activity) return;
 
-    const agentValue = String(agentId || agent || 1);
+    const agentValue = String(agentId || agent || defaultAgentId);
     const activityDateValue =
       formatDateToDDMMYYYY(tourDate) ||
       formatDateToDDMMYYYY(travelDate) ||
@@ -1892,9 +2228,13 @@ const [activeAccordion, setActiveAccordion] = useState({});
       child: String(tourChildren || 0),
       activityId: String(activity.id || activity.activityId || ""),
       activityName: activity.activityName || "",
-      agentId: agentValue,
+      agentId: agentValue || SUPPLIER_CART_ID,
+      // The agent's price (with its markup) is what the booking page charges,
+      // as on hotel and transfer lines; our cost is kept apart for the save
+      // (total_rate_without_markup) and never shown as a price.
       totalRate: activity.totalRate || 0,
-      totalRateWithoutmrk: activity.totalRateWithoutMrk || 0,
+      totalRateWithoutmrk: activity.totalRate || activity.totalRateWithoutMrk || 0,
+      totalRateWithoutMarkup: activity.totalRateWithoutMrk || 0,
     };
 
     if (!payload.activityId) {
@@ -1917,7 +2257,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
         response.data === "1" ||
         response.data === 1
       ) {
-        toast.success("Activity added to cart successfully.");
+        toast.success("Activity added to your package.");
         window.dispatchEvent(new Event("cartUpdated"));
       } else {
         throw new Error("Unexpected response");
@@ -1952,7 +2292,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
           ? itinerary.map(item => String(item.selectedDestination?.value)).filter(id => id && id !== "undefined")
           : [String(destination?.value)].filter(id => id && id !== "undefined"),
         searchCorCtype: "city",
-        agentid: String(agentId || agent || 1),
+        agentid: String(agentId || agent || defaultAgentId),
         childAge:
           transferChildAges && transferChildAges.length > 0
             ? transferChildAges.map((age) => parseInt(age) || 0)
@@ -2001,6 +2341,89 @@ const [activeAccordion, setActiveAccordion] = useState({});
     } finally {
       setTransferLoading(false);
     }
+    runSupplierTransferSearch();
+  };
+
+  // Supplier locations for what the operator types in Pickup / Dropoff,
+  // 300 ms after the last key (same feed as the /new-booking/cab dropdown).
+  const lookupSupplierLocations = (field, term) => {
+    const timers = supplierLookupTimersRef.current;
+    clearTimeout(timers[field]);
+    const setOptions =
+      field === "pickup" ? setSupplierPickupOptions : setSupplierDropoffOptions;
+    if (!term || term.trim().length < 2) {
+      setOptions([]);
+      return;
+    }
+    timers[field] = setTimeout(async () => {
+      setOptions(await fetchSupplierLocations(term, agentId || agent));
+    }, 300);
+  };
+  // The city zones / hotels / airports, plus the supplier locations found.
+  const supplierLocationGroup = isAgentLogin() ? "OTHER LOCATIONS" : "IWAY LOCATIONS";
+  const withSupplierLocations = (supplierOptions) =>
+    supplierOptions.length > 0
+      ? [...cabLookupOptions, { label: supplierLocationGroup, options: supplierOptions }]
+      : cabLookupOptions;
+  // Supplier locations are already matches for the typed text, so they are
+  // always listed; the city's own locations match on name or subtitle.
+  const transferLocationFilter = (option, input) => {
+    if (option?.data?.raw?.externalId) return true;
+    const needle = String(input || "").trim().toLowerCase();
+    if (!needle) return true;
+    return `${option?.data?.label || ""} ${option?.data?.subtitle || ""}`
+      .toLowerCase()
+      .includes(needle);
+  };
+
+  // Supplier transfers (iWay) for the route picked for this city. Runs
+  // next to the in-house search; its rows join the list as they arrive.
+  const runSupplierTransferSearch = async () => {
+    if (isMultiCity && cityFilter === "ALL") return;
+    if (!transferPickupZone || !transferDropoffZone) return;
+    const key = isMultiCity ? cityFilter : "";
+    const city = isMultiCity
+      ? searchedCities.find((c) => c.id === cityFilter) || null
+      : searchedCities[0] || null;
+    const gen = ++supplierSearchGenRef.current;
+    setSupplierTransferSearching(true);
+    setSupplierTransfersByCity((prev) => ({ ...prev, [key]: [] }));
+    setSupplierTransferNotices((prev) => ({ ...prev, [key]: null }));
+    // A pick from the IWAY LOCATIONS list carries i'way's own id; any other
+    // pick is one of our own locations.
+    const pickupIsSupplier = !!transferPickupZone?.raw?.externalId;
+    const dropoffIsSupplier = !!transferDropoffZone?.raw?.externalId;
+    const { rows, suppliers } = await searchSupplierTransfers({
+      pickup: transferPickupZone,
+      dropoff: transferDropoffZone,
+      date: transferPickupDate || travelDate || checkIn,
+      adults: transferAdults || adults || 1,
+      children: transferChildren || children || 0,
+      childAges: transferChildAges,
+      agentId: agentId || agent || defaultAgentId,
+      city: isMultiCity ? city : city ? { ...city, id: "" } : null,
+      isCancelled: () => gen !== supplierSearchGenRef.current,
+    });
+    if (gen !== supplierSearchGenRef.current) return;
+    setSupplierTransfersByCity((prev) => ({ ...prev, [key]: rows }));
+    // No supplier transfers: say why. An own location reaches i'way only when
+    // it is mapped in Manage Masters → Transfer Location Mapping, so an
+    // unmapped one makes the backend skip i'way without asking it.
+    const supplierAsked =
+      suppliers.length === 0 || suppliers.some((s) => s !== "inhouse");
+    if (rows.length === 0 && supplierAsked) {
+      setSupplierTransferNotices((prev) => ({
+        ...prev,
+        [key]:
+          pickupIsSupplier && dropoffIsSupplier
+            ? { noOffers: true }
+            : { pickup: !pickupIsSupplier, dropoff: !dropoffIsSupplier },
+      }));
+    }
+    if (suppliers.length > 0) {
+      setTransferSearchChannels((prev) => Array.from(new Set([...prev, ...suppliers])));
+    }
+    setSupplierTransferSearching(false);
   };
 
   // Update the visible pickup/dropoff selection and, for multi-city,
@@ -2030,7 +2453,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
   const handleAddTransferToCart = async (cab, cabDetail) => {
     if (!cab || !cabDetail) return;
 
-    const agentValue = String(agentId || agent || 1);
+    const agentValue = String(agentId || agent || defaultAgentId);
     const pickupDateValue = formatDateToDDMMYYYY(transferPickupDate || travelDate || checkIn);
     const dropoffDateValue = formatDateToDDMMYYYY(transferDropoffDate || checkOut);
 
@@ -2123,9 +2546,26 @@ const [activeAccordion, setActiveAccordion] = useState({});
       paxDetails: String(cabDetail.paxDetails || "1"),
       luggage: cabDetail.luggage !== undefined ? String(cabDetail.luggage) : "true",
       cabName: cab.cabname || "",
-      agentId: parseInt(agentValue) || 1,
+      agentId: parseInt(agentValue) || (isSupplier ? Number(SUPPLIER_CART_ID) : 1),
+      // The agent's price (our rate + this agent's markup), as on hotel lines:
+      // the booking page reads totalRateWithoutmrk as what the agent pays (its
+      // "Total Price", the package total and the saved total_price); totalRate
+      // becomes the selling price only when the cart's "Additional Markup %"
+      // is added on top of it.
       totalRate: totalRate || 0,
-      totalRateWithoutmrk: totalRateWithoutMrk || 0,
+      totalRateWithoutmrk: totalRate || 0,
+      // Our cost before the agent's markup, saved to total_rate_without_markup.
+      // Never shown as a price.
+      totalRateWithoutMarkup: totalRateWithoutMrk || 0,
+      // Supplier (iWay) transfer: the offer it was priced from, so the
+      // package keeps where it came from. In-house lines are unchanged.
+      ...(cab.external && {
+        external: true,
+        offerId: cab.offerId ?? null,
+        offerUid: cab.offerUid ?? null,
+        flexibleTariff: cab.flexibleTariff ?? null,
+        allowableTime: cab.allowableTime ?? null,
+      }),
     };
 
     if (!payload.cabId) {
@@ -2148,7 +2588,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
         response.data === "1" ||
         response.data === 1
       ) {
-        toast.success("Transfer added to cart successfully.");
+        toast.success("Transfer added to your package.");
         window.dispatchEvent(new Event("cartUpdated"));
       } else {
         throw new Error("Unexpected response");
@@ -2173,8 +2613,153 @@ const [activeAccordion, setActiveAccordion] = useState({});
   const hasActiveFilters =
     hotelSearchTerm || starRating || hotelType.length > 0 || channelType.length > 0;
 
-  const startEntry = totalElements === 0 ? 0 : pageIndex * pageSize + 1;
-  const endEntry = Math.min((pageIndex + 1) * pageSize, totalElements);
+  const startEntry = totalElements === 0 ? 0 : currentPageIndex * pageSize + 1;
+  const endEntry = Math.min((currentPageIndex + 1) * pageSize, totalElements);
+
+  // ── Wizard "Next / Proceed" handler ──────────────────────────────
+  // Extracted verbatim from the former inline onClick so the sticky
+  // navigation bar (rendered outside the wizard card) can call it.
+  // Behaviour is unchanged: transfer-step pickup/dropoff validation,
+  // step advance, and on the last step the cart fetch + hand-off to the
+  // booking page.
+  const handleWizardNext = async () => {
+    // ── Transfer step: pickup + dropoff are required
+    // before leaving this step (whether moving to the
+    // next wizard step or proceeding to booking).
+    // Single-city keeps the original hard requirement.
+    // Multi-city validates pickup/dropoff per cab at
+    // add-to-cart time (each city has its own selection),
+    // so leaving the step doesn't force a global value.
+    if (
+      wizardSteps[currentStepIdx]?.key === "transfer" &&
+      !isMultiCity
+    ) {
+      const nextErrors = {
+        pickup: transferPickupZone ? "" : "Please select a pickup location.",
+        dropoff: transferDropoffZone ? "" : "Please select a dropoff location.",
+      };
+      if (nextErrors.pickup || nextErrors.dropoff) {
+        setTransferZoneErrors(nextErrors);
+        toast.error("Please select both pickup and dropoff.");
+        return;
+      }
+    }
+    if (currentStepIdx < wizardSteps.length - 1) {
+      setCurrentStepIdx((i) => i + 1);
+      return;
+    }
+    // Last step → fetch the server-side cart, stash it
+    // in sessionStorage (the booking page reads from
+    // `makePkgCartData`), then navigate. Without this
+    // the booking page sees no cart and bounces back to
+    // the legacy entry route.
+    setIsProceeding(true);
+    try {
+      const proceedAgentId =
+        sessionStorage.getItem("makeYourOwnPackageAgentId") ||
+        localStorage.getItem("makeYourOwnPackageAgentId") ||
+        agent ||
+        agentId ||
+        "";
+      if (!proceedAgentId) {
+        toast.error("Select an agent before proceeding to checkout.");
+        return;
+      }
+      const res = await axiosInstance.post(
+        `/api/makeYourOwnPackageV2/cart/fetch?userId=${encodeURIComponent(proceedAgentId)}`
+      );
+      const cart = Array.isArray(res.data) ? res.data : [];
+      if (cart.length === 0) {
+        toast.error(
+          "Your cart is empty. Add at least one hotel / transfer / activity before proceeding."
+        );
+        return;
+      }
+      if (v2Services.hotel && !cart.some((it) => !!it.hotel)) {
+        toast.error(
+          "Please add a hotel to your package before proceeding."
+        );
+        return;
+      }
+      sessionStorage.setItem(
+        "makePkgCartData",
+        JSON.stringify(cart)
+      );
+      sessionStorage.setItem("makePkgAgentId", String(proceedAgentId));
+      navigate(
+        "/new-booking/make-your-own-package-v2/booking-page",
+        { state: searchCriteria }
+      );
+    } catch (err) {
+      console.error("Proceed to booking failed:", err);
+      toast.error("Failed to load cart data. Please try again.");
+    } finally {
+      setIsProceeding(false);
+    }
+  };
+
+  // ── Read-only helpers for the layout below ───────────────────────
+  // Everything here only *reads* state that already exists (cart array,
+  // wizard steps, search criteria) so the operator can see what has been
+  // selected without opening the TopBar cart modal.
+  const currentWizardStep = wizardSteps[currentStepIdx];
+  const nextWizardStep = wizardSteps[currentStepIdx + 1];
+  const isTransferStepActive = currentWizardStep?.key === "transfer";
+  const isLastWizardStep = currentStepIdx >= wizardSteps.length - 1;
+  const packageHotels = packageItems.filter((it) => it && it.hotel);
+  const packageCabs = packageItems.filter((it) => it && it.cab);
+  const packageActivities = packageItems.filter((it) => it && it.activity);
+  const packageCount = packageHotels.length + packageCabs.length + packageActivities.length;
+  const packageSubtotal = packageItems.reduce((sum, it) => {
+    const rec = it?.hotel || it?.cab || it?.activity || {};
+    return sum + (Number(rec.totalRate) || 0);
+  }, 0);
+  // A supplier hotel line also carries the supplier's own hotel code
+  // (supplierHotelCode), which is what that hotel's result card holds.
+  const addedHotelIds = new Set(
+    packageHotels
+      .flatMap((it) => [it.hotel?.hotelId, it.hotel?.supplierHotelCode])
+      .map((v) => String(v ?? ""))
+      .filter(Boolean)
+  );
+  const addedHotelNames = new Set(
+    packageHotels.map((it) => String(it.hotel?.hotelName || "").trim().toLowerCase()).filter(Boolean)
+  );
+  const isHotelInPackage = (hotel) =>
+    (hotel?.hotelCode != null && addedHotelIds.has(String(hotel.hotelCode))) ||
+    addedHotelNames.has(String(hotel?.name || "").trim().toLowerCase());
+  const addedActivityIds = new Set(
+    packageActivities
+      .map((it) => String(it.activity?.activityId ?? ""))
+      .filter(Boolean)
+  );
+  const isActivityInPackage = (activity) =>
+    addedActivityIds.has(String(activity?.id || activity?.activityId || ""));
+  const addedCabIds = new Set(
+    packageCabs.map((it) => String(it.cab?.cabId ?? "")).filter(Boolean)
+  );
+  const isCabInPackage = (cab) => addedCabIds.has(String(cab?.cabid || ""));
+  const activeAddonKeys = (() => {
+    try {
+      const all = readAddOnServices() || {};
+      return Object.keys(all).filter((k) => all[k] && all[k].enabled === true);
+    } catch {
+      return [];
+    }
+  })();
+  const addonLabelFor = (key) =>
+    dynamicAddonCatalog.find((s) => s.key === key)?.label ||
+    ADDON_SERVICES_CATALOG.find((s) => s.key === key)?.label ||
+    key;
+  const currentAddonEntry =
+    currentWizardStep?.type === "addon"
+      ? dynamicAddonCatalog.find((s) => s.key === currentWizardStep.serviceKey) ||
+        ADDON_SERVICES_CATALOG.find((s) => s.key === currentWizardStep.serviceKey) ||
+        null
+      : null;
+  const stayNights = parseInt(nightsCount) || 0;
+  const stayNightsLabel = `${stayNights} night${stayNights === 1 ? "" : "s"}`;
+  const hotelGateLocked = v2Services.hotel && !hasHotelInCart;
 
   // On refresh we redirect to the Search Criteria form (effect above).
   // Render a lightweight loader meanwhile so the wizard's "Select
@@ -2187,39 +2772,278 @@ const [activeAccordion, setActiveAccordion] = useState({});
     );
   }
 
+  // Renders one line in the "Your package" panel. Read-only apart from
+  // the remove action, which calls the same cart endpoint the TopBar
+  // cart modal already uses.
+  const renderPackageItem = (item, title, lines, price) => {
+    const key = getPackageItemKey(item);
+    const removing = removingCartKey && removingCartKey === key;
+    return (
+      <div className="myop-v2-package-item" key={key || title}>
+        <div className="myop-v2-package-item__main">
+          <div className="fw-semibold text-dark small text-truncate" title={title}>
+            {title}
+          </div>
+          {lines.filter(Boolean).map((line, i) => (
+            <div key={i} className="text-muted" style={{ fontSize: "0.75rem" }}>
+              {line}
+            </div>
+          ))}
+        </div>
+        <div className="myop-v2-package-item__side">
+          <span className="fw-semibold small text-dark">
+            {price != null ? formatPrice(price) : ""}
+          </span>
+          <button
+            type="button"
+            className="myop-v2-package-item__remove small"
+            title="Remove from package"
+            aria-label={`Remove ${title} from package`}
+            disabled={!!removing}
+            onClick={() => handleRemovePackageItem(item)}
+          >
+            {removing ? <Spinner animation="border" size="sm" /> : <FaTimes size={12} />}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="min-vh-100 bg-light d-flex flex-column">
       <TopBar />
       <div className="d-flex flex-grow-1">
         <Sidebar />
-        <main className="flex-grow-1 p-4">
-          <div className="d-flex justify-content-end mb-2">
+        <main className="flex-grow-1 p-4 myop-v2">
+          {/* ── Page header: title left, agent balance right ── */}
+          <div className="myop-v2-page-header">
+            <h4 className="fw-bold mb-0 d-flex align-items-center">
+              <FaSuitcase className="me-2 text-primary" /> Make your own package
+            </h4>
             <AgentBalanceDisplay agentId={agentId} />
           </div>
 
-          {/* "Booking includes" summary + "Change services" link removed:
-              the wizard step indicator already shows the included
-              services, and the /addons page is no longer part of the
-              flow — services default to all-enabled and add-on
-              selection happens as the last wizard step. */}
+          {/* Journey indicator — phase 2 of 3 */}
+          <MyopV2JourneyStepper current={2} />
 
-          <Card className="shadow-sm rounded-xl mb-4">
+          <Row className="g-4">
+            {/* ═══════════════════════════════════════
+                YOUR PACKAGE — side panel
+                (first in DOM so the compact toggle bar sits above the
+                wizard on phones/tablets; ordered to the right on lg+)
+            ═══════════════════════════════════════ */}
+            <Col lg={4} xl={3} className="order-lg-2 myop-v2-package-col">
+              <div className="myop-v2-package-sticky">
+                <Card className="shadow-sm myop-v2-package-panel myop-v2-static-card">
             <Card.Body>
+                    <button
+                      type="button"
+                      className="btn bg-light border text-dark myop-v2-package-panel__toggle"
+                      onClick={() => setPackagePanelOpen((o) => !o)}
+                      aria-expanded={packagePanelOpen}
+                    >
+                      <span className="fw-bold">
+                        <FaSuitcase className="me-2 text-primary" />
+                        Your package
+                      </span>
+                      <span className="small text-muted d-inline-flex align-items-center gap-2">
+                        {packageCount} item{packageCount === 1 ? "" : "s"}
+                        <FaChevronDown
+                          style={{
+                            transition: "transform 0.3s ease",
+                            transform: packagePanelOpen ? "rotate(180deg)" : "rotate(0deg)",
+                          }}
+                        />
+                      </span>
+                    </button>
+
+                    <div className={`myop-v2-package-panel__body ${packagePanelOpen ? "is-open" : ""}`}>
+                      <div className="d-none d-lg-flex align-items-center justify-content-between mb-2">
+                        <h6 className="fw-bold mb-0 d-flex align-items-center">
+                          <FaSuitcase className="me-2 text-primary" />
+                          Your package
+                        </h6>
+                        <Badge bg="primary" pill>
+                          {packageCount}
+                        </Badge>
+                      </div>
+
+                      <div className="myop-v2-package-scroll">
+                        {packageCount === 0 ? (
+                          <div className="text-muted small py-2">
+                            Nothing added yet. Start with a hotel room on the Hotel
+                            step — it unlocks transfers and activities.
+                          </div>
+                        ) : (
+                          <>
+                            <div className="myop-v2-package-group">
+                              <div className="myop-v2-package-group__title">
+                                <span className="fw-semibold small text-dark">
+                                  <FaHotel className="me-2 text-primary" />
+                                  Hotel rooms
+                                </span>
+                                <Badge bg={packageHotels.length > 0 ? "primary" : "secondary"} pill>
+                                  {packageHotels.length}
+                                </Badge>
+                              </div>
+                              {packageHotels.length === 0 ? (
+                                <div className="text-muted" style={{ fontSize: "0.75rem" }}>
+                                  No room added yet (required).
+                                </div>
+                              ) : (
+                                packageHotels.map((it) => {
+                                  const h = it.hotel || {};
+                                  const stay =
+                                    h.checkIn || h.checkOut
+                                      ? `${formatDateToDDMMYYYY(h.checkIn) || "—"} → ${formatDateToDDMMYYYY(h.checkOut) || "—"}`
+                                      : "";
+                                  return renderPackageItem(
+                                    it,
+                                    h.hotelName || "Hotel",
+                                    [
+                                      [h.roomCategory, h.roomType].filter(Boolean).join(" · "),
+                                      stay,
+                                    ],
+                                    h.totalRate
+                                  );
+                                })
+                              )}
+                            </div>
+
+                            {v2Services.transfer && (
+                              <div className="myop-v2-package-group">
+                                <div className="myop-v2-package-group__title">
+                                  <span className="fw-semibold small text-dark">
+                                    <FaCar className="me-2 text-primary" />
+                                    Transfers
+                                  </span>
+                                  <Badge bg={packageCabs.length > 0 ? "primary" : "secondary"} pill>
+                                    {packageCabs.length}
+                                  </Badge>
+                                </div>
+                                {packageCabs.length === 0 ? (
+                                  <div className="text-muted" style={{ fontSize: "0.75rem" }}>
+                                    No transfer added (optional).
+                                  </div>
+                                ) : (
+                                  packageCabs.map((it) => {
+                                    const c = it.cab || {};
+                                    const route =
+                                      c.pickupName || c.dropoffName
+                                        ? `${c.pickupName || "—"} → ${c.dropoffName || "—"}`
+                                        : "";
+                                    return renderPackageItem(
+                                      it,
+                                      c.cabName || "Transfer",
+                                      [route, c.pickupDate ? `Pickup ${c.pickupDate}` : ""],
+                                      c.totalRate
+                                    );
+                                  })
+                                )}
+                              </div>
+                            )}
+
+                            {v2Services.tour && (
+                              <div className="myop-v2-package-group">
+                                <div className="myop-v2-package-group__title">
+                                  <span className="fw-semibold small text-dark">
+                                    <FaTicketAlt className="me-2 text-primary" />
+                                    Activities
+                                  </span>
+                                  <Badge bg={packageActivities.length > 0 ? "primary" : "secondary"} pill>
+                                    {packageActivities.length}
+                                  </Badge>
+                                </div>
+                                {packageActivities.length === 0 ? (
+                                  <div className="text-muted" style={{ fontSize: "0.75rem" }}>
+                                    No activity added yet (required).
+                                  </div>
+                                ) : (
+                                  packageActivities.map((it) => {
+                                    const a = it.activity || {};
+                                    const pax = [
+                                      a.adult ? `${a.adult} adult${String(a.adult) === "1" ? "" : "s"}` : "",
+                                      a.child && String(a.child) !== "0" ? `${a.child} child${String(a.child) === "1" ? "" : "ren"}` : "",
+                                    ]
+                                      .filter(Boolean)
+                                      .join(", ");
+                                    return renderPackageItem(
+                                      it,
+                                      a.activityName || "Activity",
+                                      [a.activityDate ? `Date ${a.activityDate}` : "", pax],
+                                      a.totalRate
+                                    );
+                                  })
+                                )}
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {activeAddonKeys.length > 0 && (
+                          <div className="myop-v2-package-group">
+                            <div className="myop-v2-package-group__title">
+                              <span className="fw-semibold small text-dark">
+                                <FaConciergeBell className="me-2 text-primary" />
+                                Add-on services
+                              </span>
+                              <Badge bg="primary" pill>
+                                {activeAddonKeys.length}
+                              </Badge>
+                            </div>
+                            <div className="d-flex flex-wrap gap-1">
+                              {activeAddonKeys.map((k) => (
+                                <span key={k} className="badge bg-light text-dark border">
+                                  {addonLabelFor(k)}
+                                </span>
+                              ))}
+                            </div>
+                            <div className="text-muted mt-1" style={{ fontSize: "0.75rem" }}>
+                              Change these on the Select Services step.
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="myop-v2-package-total">
+                        <span className="small text-muted">Subtotal (selling price)</span>
+                        <span className="fw-bold text-dark">{formatPrice(packageSubtotal)}</span>
+                      </div>
+                      <div className="text-muted" style={{ fontSize: "0.75rem" }}>
+                        Add-on services and tourism dirham are added on the booking page,
+                        where the package total is also shown without markup.
+                      </div>
+                    </div>
+                  </Card.Body>
+                </Card>
+              </div>
+            </Col>
+
+            {/* ═══════════════════════════════════════
+                WIZARD — main column
+            ═══════════════════════════════════════ */}
+            <Col lg={8} xl={9} className="order-lg-1">
+              <Card className="shadow-sm rounded-xl myop-v2-wizard-frame myop-v2-static-card">
+                <Card.Body>
+                  {/* ── Trip context: destinations + criteria the results are based on ── */}
               <div className="mb-4">
-                <h4 className="fw-bold mb-3 d-flex align-items-center">
-                  <i className="bi bi-folder2-open me-2 text-primary"></i> Make your own package
-                </h4>
+                    <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-2">
+                      <span className="fw-semibold text-dark small text-uppercase" style={{ letterSpacing: "0.05em", fontSize: "0.7rem" }}>
+                        Trip details
+                      </span>
+                    </div>
                 <div
-                  className="d-flex flex-wrap align-items-center bg-light rounded-3 p-1 border shadow-sm"
-                  style={{ gap: "2px" }}
+                      className="d-flex flex-wrap align-items-center bg-light rounded-3 p-1 border shadow-sm myop-v2-city-chips"
                 >
                   {isMultiCity ? (
                     <>
-                      {/* "All" + per-city clickable filters (multi-city only) */}
+                      {/* "All" + per-city clickable filters (multi-city only).
+                          A per-city Hotel / Transfer step has no "All". */}
+                      {!stepCityId && (
                       <div
                         role="button"
                         onClick={() => setCityFilter("ALL")}
-                        className={`px-3 py-2 rounded-2 d-flex align-items-center border-end ${
+                            className={`px-3 py-2 rounded-2 d-flex align-items-center ${
                           cityFilter === "ALL"
                             ? "bg-primary text-white"
                             : "bg-white text-dark"
@@ -2233,14 +3057,15 @@ const [activeAccordion, setActiveAccordion] = useState({});
                       >
                         All
                       </div>
+                      )}
                       {searchedCities.map((c) => {
                         const active = cityFilter === c.id;
                         return (
                           <div
                             key={c.id}
                             role="button"
-                            onClick={() => setCityFilter(c.id)}
-                            className={`px-3 py-2 rounded-2 d-flex align-items-center border-end ${
+                            onClick={() => selectCity(c.id)}
+                                className={`px-3 py-2 rounded-2 d-flex align-items-center ${
                               active ? "bg-primary text-white" : "bg-white text-dark"
                             }`}
                             style={{
@@ -2270,7 +3095,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                     itineraryData.map((item, idx) => (
                       <React.Fragment key={idx}>
                         <div
-                          className="px-3 py-2 text-dark bg-white rounded-2 d-flex align-items-center border-end"
+                              className="px-3 py-2 text-dark bg-white rounded-2 d-flex align-items-center"
                           style={{ fontSize: "0.8rem", fontWeight: "500", minWidth: "fit-content" }}
                         >
                           <FaMapMarkerAlt className="text-primary me-2" style={{ fontSize: "0.75rem" }} />
@@ -2288,78 +3113,101 @@ const [activeAccordion, setActiveAccordion] = useState({});
                     </div>
                   )}
                 </div>
+                    {isMultiCity && (
+                      <div className="text-muted small mt-1">
+                        Use the city tabs to filter results and set each city's transfer pickup &amp; drop-off.
+                      </div>
+                    )}
+                    {/* Read-only criteria the results are based on */}
+                    <div className="myop-v2-trip-strip mt-2 small">
+                      {checkIn && (
+                        <span className="myop-v2-trip-chip">
+                          <FaCalendarAlt className="text-primary" />
+                          {formatDateToDDMMYYYY(checkIn)}
+                          {checkOut ? ` → ${formatDateToDDMMYYYY(checkOut)}` : ""}
+                        </span>
+                      )}
+                      {stayNights > 0 && (
+                        <span className="myop-v2-trip-chip">
+                          <FaBed className="text-primary" />
+                          {stayNightsLabel}
+                        </span>
+                      )}
+                      <span className="myop-v2-trip-chip">
+                        <FaUsers className="text-primary" />
+                        {adultCount} adult{adultCount === 1 ? "" : "s"}
+                        {childCount > 0 ? `, ${childCount} child${childCount === 1 ? "" : "ren"}` : ""}
+                      </span>
+                      {nationality?.label && (
+                        <span className="myop-v2-trip-chip">
+                          <FaGlobe className="text-primary" />
+                          {nationality.label}
+                        </span>
+                      )}
+                    </div>
               </div>
 
               {/* ═══════════════════════════════════════
-                  WIZARD STEP INDICATOR — compact progress bar
-                  (too many steps to fit numbered circles)
+                      WIZARD STEP INDICATOR — every step visible,
+                      completed steps clickable (same as pressing Back)
               ═══════════════════════════════════════ */}
-              {(() => {
-                const total = wizardSteps.length;
-                const idx = currentStepIdx;
-                const pct = total <= 1 ? 100 : Math.round(((idx + 1) / total) * 100);
-                const currentStep = wizardSteps[idx];
-                const nextStep = wizardSteps[idx + 1];
-                const CurrentIcon = currentStep?.Icon;
-                return (
                   <div className="mb-4">
-                    <div className="d-flex justify-content-between align-items-center mb-2">
-                      <div className="d-flex align-items-center gap-2">
-                        {CurrentIcon && (
-                          <span
-                            style={{
-                              width: 36, height: 36,
-                              borderRadius: "50%",
-                              // Brand red — matches the platform's primary
-                              // CTA color (btn-search-modern etc.). Was
-                              // indigo #6366f1.
-                              background: "#EC0B43",
-                              color: "#fff",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
+                    <nav className="myop-v2-substeps" aria-label="Package steps">
+                      {wizardSteps.map((step, i) => {
+                        const done = i < currentStepIdx;
+                        const current = i === currentStepIdx;
+                        // A per-city Hotel step counts that city's rooms only
+                        // (each hotel line carries its destinationCityId).
+                        const count =
+                          step.key === "accommodation"
+                            ? step.cityId
+                              ? packageHotels.filter(
+                                  (it) => String(it.hotel?.destinationCityId ?? "") === step.cityId
+                                ).length
+                              : packageHotels.length
+                            : step.key === "transfer"
+                              ? packageCabs.length
+                              : step.key === "tours"
+                                ? packageActivities.length
+                                : 0;
+                        return (
+                          <button
+                            type="button"
+                            // Per-city steps share their key ("accommodation",
+                            // "transfer"), so the city keeps React keys unique.
+                            key={step.cityId ? `${step.key}-${step.cityId}` : step.key}
+                            className={`myop-v2-substep ${done ? "is-done is-clickable" : ""} ${current ? "is-current" : ""}`.trim()}
+                            disabled={!done}
+                            aria-current={current ? "step" : undefined}
+                            title={done ? `Go back to ${step.label}` : step.label}
+                            onClick={() => {
+                              // Jumping backwards is equivalent to pressing
+                              // Back repeatedly — no validation is skipped.
+                              if (done) setCurrentStepIdx(i);
                             }}
                           >
-                            <CurrentIcon />
+                            <span className="myop-v2-substep__dot" style={{ fontSize: "0.7rem" }}>
+                              {done ? <FaCheck size={10} /> : i + 1}
                           </span>
+                            <span style={{ fontSize: "0.8rem" }}>{step.label}</span>
+                            {count > 0 && (
+                              <Badge
+                                bg={current ? "light" : "primary"}
+                                text={current ? "dark" : undefined}
+                                pill
+                                className="myop-v2-substep__count"
+                              >
+                                {count}
+                              </Badge>
                         )}
-                        <div>
-                          <div className="small text-muted text-uppercase" style={{ letterSpacing: "0.05em", fontSize: "0.7rem" }}>
-                            Step {idx + 1} of {total}
-                          </div>
-                          <div className="fw-bold" style={{ fontSize: "1rem" }}>
-                            {currentStep?.label}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="text-end">
-                        <div className="small text-muted" style={{ fontSize: "0.7rem" }}>
-                          {nextStep ? "Up next" : "Final step"}
-                        </div>
-                        <div className="small fw-semibold" style={{ color: "#EC0B43" }}>
-                          {nextStep ? nextStep.label : "Proceed to Booking"}
-                        </div>
-                      </div>
-                    </div>
-                    <div style={{
-                      height: 8,
-                      background: "#e9ecef",
-                      borderRadius: 999,
-                      overflow: "hidden",
-                    }}>
-                      <div style={{
-                        width: `${pct}%`,
-                        height: "100%",
-                        // Brand red gradient — matches btn-search-modern.
-                        // Was indigo→violet #6366f1 → #8b5cf6.
-                        background: "linear-gradient(90deg, #EC0B43 0%, #C90939 100%)",
-                        borderRadius: 999,
-                        transition: "width 0.3s ease",
-                      }} />
-                    </div>
-                  </div>
+                          </button>
                 );
-              })()}
+                      })}
+                    </nav>
+                    {/* The numbered pills above already show the position, so
+                        the separate "Step X of Y / Up next" row is gone — the
+                        next step's name is on the Next button instead. */}
+                  </div>
 
               {/* ═══════════════════════════════════════
                   STEP CONTENT
@@ -2376,21 +3224,26 @@ const [activeAccordion, setActiveAccordion] = useState({});
                   the detail steps — addon field values are preserved
                   across Yes→No→Yes toggles. */}
               {wizardSteps[currentStepIdx]?.type === "select" && (
-                <Card className="border-0 shadow-sm rounded-4">
+                    <Card className="border-0 shadow-sm rounded-4 myop-v2-step">
                   <Card.Body className="p-4">
-                    <h5 className="fw-bold mb-1">Choose services for your  Package</h5>
-                    <div className="text-muted mb-4" style={{ fontSize: "0.95rem" }}>
-                      Inorder to Build Your Own Package ,Tours and activities and Hotels are mandatory
+                        <div className="myop-v2-step-intro">
+                          <div className="myop-v2-step-intro__title">
+                            <span className="myop-v2-step-intro__icon">
+                              <FaConciergeBell />
+                            </span>
+                            <div>
+                              <h5 className="fw-bold mb-0">Choose services for your package</h5>
+                              <div className="text-muted" style={{ fontSize: "0.95rem" }}>
+                                Hotel and Tours &amp; Activities are part of every package.
+                                Switch the optional services on or off — each one you include
+                                gets its own step next.
                     </div>
-                    {/* Vertical list — one service per row, with a
-                        checkbox on the right. Order: addon catalogue
-                        first (visa, meet & greet, ...), then Cab /
-                        Transfer and Tours, then Hotel last (mandatory,
-                        always ticked & disabled). Descriptions only
-                        render when the catalogue actually provides one
-                        — addon rows without a `question` show name only. */}
-                    <div className="d-flex flex-column">
+                            </div>
+                          </div>
+                        </div>
                       {(() => {
+                          // Rows are built once so both groups below share
+                          // the same data and the same applyChoice handler.
                         const rows = [
                           ...dynamicAddonCatalog.map((svc) => ({
                             key: `addon:${svc.key}`,
@@ -2408,17 +3261,17 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             checked: !!v2Services.transfer,
                           },
                           {
-                            key: "tour",
-                            label: "Tours & Activities",
-                            description: "Minimum three tours are mandatory",
-                            checked: !!v2Services.tour,
-                            mandatory: true,
-                          },
-                          {
                             key: "hotel",
                             label: "Hotel",
                             // description: "Hotel accommodation for the trip.",
                             checked: true,
+                              mandatory: true,
+                            },
+                            {
+                              key: "tour",
+                              label: "Tours & Activities",
+                              description: "Minimum three tours are mandatory",
+                              checked: !!v2Services.tour,
                             mandatory: true,
                           },
                         ];
@@ -2430,20 +3283,16 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             toggleServiceGate(row.key, wantChecked);
                           }
                         };
-                        return rows.map((row, idx) => {
+                          const renderRow = (row) => {
                           const isYes = !!row.checked;
                           const isNo = !row.checked;
-                          const isLast = idx === rows.length - 1;
                           // Native radios grouped by `name` so picking Yes
                           // auto-clears No and vice-versa. Each row uses
                           // its own group name so rows don't interfere.
                           const groupName = `svc-select-${row.key}`;
                           return (
-                            <div
-                              key={row.key}
-                              className={`d-flex align-items-center justify-content-between py-3 ${isLast ? "" : "border-bottom"}`}
-                            >
-                              <div className="flex-grow-1 me-3">
+                              <div key={row.key} className="myop-v2-service-row">
+                                <div className="flex-grow-1" style={{ minWidth: 0 }}>
                                 <div className="d-flex align-items-center gap-2 flex-wrap">
                                   <span className="fw-semibold">{row.label}</span>
                                   {row.mandatory && (
@@ -2456,12 +3305,17 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                       {(row.currency || "AED")} {Number(row.unitPrice).toLocaleString()}
                                     </Badge>
                                   )}
+                                    {!row.mandatory && (
+                                      <span className={`small ${isYes ? "text-success fw-semibold" : "text-muted"}`}>
+                                        {isYes ? "Included" : "Not included"}
+                                      </span>
+                                    )}
                                 </div>
                                 {row.description && (
                                   <div className="small text-muted mt-1">{row.description}</div>
                                 )}
                               </div>
-                              <div className="d-flex flex-shrink-0 gap-3" role="radiogroup" aria-label={`Include ${row.label}?`}>
+                                <div className="myop-v2-service-row__choice" role="radiogroup" aria-label={`Include ${row.label}?`}>
                                 <Form.Check
                                   type="radio"
                                   id={`${groupName}-yes`}
@@ -2483,12 +3337,32 @@ const [activeAccordion, setActiveAccordion] = useState({});
                               </div>
                             </div>
                           );
-                        });
-                      })()}
+                          };
+                          const coreRows = rows.filter((r) => r.mandatory);
+                          const optionalRows = rows.filter((r) => !r.mandatory);
+                          return (
+                            <>
+                              <div className="myop-v2-service-group">
+                                <div className="fw-semibold text-dark small text-uppercase mb-1" style={{ letterSpacing: "0.05em", fontSize: "0.7rem" }}>
+                                  Included in every package
                     </div>
-                    <div className="text-muted small mt-3 fst-italic">
-                      Hotel is mandatory and is always included in the package.
+                                <div className="d-flex flex-column">{coreRows.map(renderRow)}</div>
                     </div>
+                              <div className="myop-v2-service-group">
+                                <div className="fw-semibold text-dark small text-uppercase mb-1" style={{ letterSpacing: "0.05em", fontSize: "0.7rem" }}>
+                                  Optional services
+                                </div>
+                                {optionalRows.length === 0 ? (
+                                  <div className="text-muted small py-2">
+                                    Loading optional services…
+                                  </div>
+                                ) : (
+                                  <div className="d-flex flex-column">{optionalRows.map(renderRow)}</div>
+                                )}
+                              </div>
+                            </>
+                          );
+                        })()}
                   </Card.Body>
                 </Card>
               )}
@@ -2503,23 +3377,63 @@ const [activeAccordion, setActiveAccordion] = useState({});
                   Next, so each step starts from the correct slot in
                   sessionStorage. */}
               {wizardSteps[currentStepIdx]?.type === "addon" && (
+                    <div className="myop-v2-addon-step">
+                      {/* Read-only context carried over from Select Services
+                          so the operator decides with the price in view. */}
+                      <div className="myop-v2-addon-context small">
+                        <FaConciergeBell className="text-primary" />
+                        <span>
+                          You included{" "}
+                          <span className="fw-semibold text-dark">
+                            {currentAddonEntry?.label || wizardSteps[currentStepIdx].label}
+                          </span>{" "}
+                          on Select Services.
+                        </span>
+                        {currentAddonEntry?.unitPrice != null && Number(currentAddonEntry.unitPrice) > 0 && (
+                          <Badge bg="info" className="text-dark" style={{ fontSize: "0.7rem" }}>
+                            {(currentAddonEntry.currency || "AED")} {Number(currentAddonEntry.unitPrice).toLocaleString()}
+                          </Badge>
+                        )}
+                        <span className="text-muted">
+                          Fill in the details below, or choose No to skip it.
+                        </span>
+                        {currentAddonEntry?.description && (
+                          <span className="text-muted w-100">{currentAddonEntry.description}</span>
+                        )}
+                      </div>
                 <SingleAddOnService
                   key={wizardSteps[currentStepIdx].serviceKey}
                   serviceKey={wizardSteps[currentStepIdx].serviceKey}
                 />
+                    </div>
               )}
 
               {/* ── HOTEL ── */}
               {wizardSteps[currentStepIdx]?.key === "accommodation" && (
-                  <Card className="border-0 shadow-sm">
+                      <Card className="border-0 shadow-sm rounded-4 myop-v2-step">
                     <Card.Body>
                       {/* Search form removed — the criteria submitted on the
                           previous page already drives the hotel results, which
                           are pre-fetched and hydrated on mount. */}
+                          {/* No step intro (same as Transfer / Activities): the
+                              how-to sits in the notice below, which shows only
+                              until the first room is in the package. */}
+                          {hasSearched && hotelGateLocked && (
+                            <div className="myop-v2-hint myop-v2-hint--warning small">
+                              <FaInfoCircle className="mt-1 flex-shrink-0" />
+                              <span>
+                                Add at least one room: click{" "}
+                                <span className="fw-semibold">View Rooms</span> on a hotel, open a
+                                room category and use{" "}
+                                <span className="fw-semibold">Add to Package</span>. Transfers and
+                                activities can be added once a room is in your package.
+                              </span>
+                            </div>
+                          )}
 
                       {/* ── Loading-while-prefetch state ── */}
                       {!hasSearched && !hasSearchResult && (
-                        <Card className="shadow-sm rounded-xl mt-4">
+                            <Card className="shadow-sm rounded-xl myop-v2-static-card">
                           <Card.Body className="text-center text-muted py-5">
                             <Spinner animation="border" className="mb-3" />
                             <h4>Loading hotel results…</h4>
@@ -2532,7 +3446,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                           RESULTS SECTION — two-column layout
                       ══════════════════════════════════════════════════ */}
                       {hasSearched && (
-                        <div ref={resultsRef} className="mt-4">
+                            <div ref={resultsRef}>
 
                           {/* ── Progress bar (visible during loading) ── */}
                           <SearchProgressBar
@@ -2544,86 +3458,97 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             <Row className="g-4" style={{ alignItems: "flex-start" }}>
 
                               {/* ────────────────────────────────────
-                                  LEFT SIDEBAR (mirrors HotelSearch)
+                                      LEFT SIDEBAR (mirrors HotelSearch) —
+                                      rendered at every width; below lg it
+                                      collapses behind a Filters toggle.
                               ──────────────────────────────────── */}
-                             <Col lg={3} className="leftside d-none d-lg-block" style={{
-      position: "sticky",
-      top: "90px", // adjust based on TopBar height
-      maxHeight: "calc(100vh - 100px)",
-      overflowY: "auto",
-    }}>
+                                 <Col xs={12} lg={4} xl={3} className="leftside myop-v2-filters">
   <div className="left-fixed">
-    <Card className="shadow-sm rounded-xl filtersection">
-      <Card.Body className="p-2">
-        {/* Map Preview */}
-        <div className="map-preview-wrapper mb-2">
-          <img
-            src="/images/map.jpg"
-            alt="Map preview"
-            className="map-preview-img"
+                        <button
+                          type="button"
+                          className="btn bg-light border text-dark myop-v2-filters__toggle"
+                          onClick={() => setHotelFiltersOpen((o) => !o)}
+                          aria-expanded={hotelFiltersOpen}
+                        >
+                          <span className="fw-semibold">
+                            <FaFilter className="me-2 text-primary" />
+                            Filters &amp; sort
+                            {hasActiveFilters && (
+                              <Badge bg="primary" pill className="ms-2">on</Badge>
+                            )}
+                          </span>
+                          <FaChevronDown
+                            style={{
+                              transition: "transform 0.3s ease",
+                              transform: hotelFiltersOpen ? "rotate(180deg)" : "rotate(0deg)",
+                            }}
           />
-          <button className="map-overlay-btn">
-            EXPLORE ON MAP 📍
           </button>
+                        <div className={`myop-v2-filters__body ${hotelFiltersOpen ? "is-open" : ""}`}>
+                          <Card className="shadow-sm rounded-xl filtersection myop-v2-static-card">
+                            <Card.Body className="p-2">
+                              <div className="fw-semibold small text-dark d-none d-lg-flex align-items-center mb-2">
+                                <FaFilter className="me-2 text-primary" />
+                                Filters &amp; sort
         </div>
 
-        {/* Hotel name search */}
-        <Form.Control
-          type="text"
-          placeholder="Search hotel name..."
-          className="mb-3"
-          value={hotelSearchTerm}
-          onChange={(e) => setHotelSearchTerm(e.target.value)}
-        />
+                              {/* Hotel name search */}
+                              <Form.Control
+                                type="text"
+                                placeholder="Search hotel name..."
+                                className="mb-3"
+                                value={hotelSearchTerm}
+                                onChange={(e) => setHotelSearchTerm(e.target.value)}
+                              />
 
-        {/* Star Rating */}
-        <Form.Group className="mb-3">
-          <Form.Label className="fw-semibold small">Star Rating</Form.Label>
-          <Select
-            options={starOptions}
-            value={starRating}
-            onChange={setStarRating}
-            placeholder="All Stars"
-            isClearable
-            className="modern-select-sm"
-            menuPortalTarget={document.body}
-            styles={{
-              control: (base) => ({
-                ...base,
-                height: "36px",
-                minHeight: "36px",
-                width: "100%",
-              }),
-              menuPortal: (base) => ({ ...base, zIndex: 9999 }),
-              menu: (base) => ({ ...base, zIndex: 9999 }),
-            }}
-          />
-        </Form.Group>
+                              {/* Star Rating */}
+                              <Form.Group className="mb-3">
+                                <Form.Label className="fw-semibold small">Star Rating</Form.Label>
+                                <Select
+                                  options={starOptions}
+                                  value={starRating}
+                                  onChange={setStarRating}
+                                  placeholder="All Stars"
+                                  isClearable
+                                  className="modern-select-sm"
+                                  menuPortalTarget={document.body}
+                                  styles={{
+                                    control: (base) => ({
+                                      ...base,
+                                      height: "36px",
+                                      minHeight: "36px",
+                                      width: "100%",
+                                    }),
+                                    menuPortal: (base) => ({ ...base, zIndex: 9999 }),
+                                    menu: (base) => ({ ...base, zIndex: 9999 }),
+                                  }}
+                                />
+                              </Form.Group>
 
-        <hr className="my-2" />
+                              <hr className="my-2" />
 
-        {/* Sort */}
-        <Form.Group className="mb-3">
-          <Form.Label className="fw-semibold small">Sort By Price</Form.Label>
-          <div className="d-flex gap-2">
-            <Button
-              size="sm"
-              className={`sort-pill w-50 ${sortBy === "priceAsc" ? "active" : ""}`}
-              onClick={() => setSortBy("priceAsc")}
-            >
-              Price ↑
-            </Button>
-            <Button
-              size="sm"
-              className={`sort-pill w-50 ${sortBy === "priceDesc" ? "active" : ""}`}
-              onClick={() => setSortBy("priceDesc")}
-            >
-              Price ↓
-            </Button>
-          </div>
-        </Form.Group>
+                              {/* Sort */}
+                              <Form.Group className="mb-3">
+                                <Form.Label className="fw-semibold small">Sort By Price</Form.Label>
+                                <div className="d-flex gap-2">
+                                  <Button
+                                    size="sm"
+                                    className={`sort-pill w-50 ${sortBy === "priceAsc" ? "active" : ""}`}
+                                    onClick={() => setSortBy("priceAsc")}
+                                  >
+                                    Price ↑
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    className={`sort-pill w-50 ${sortBy === "priceDesc" ? "active" : ""}`}
+                                    onClick={() => setSortBy("priceDesc")}
+                                  >
+                                    Price ↓
+                                  </Button>
+                                </div>
+                              </Form.Group>
 
-        <hr className="my-2" />
+                              <hr className="my-2" />
 
         {/* Hotel Type */}
         <Form.Group className="mb-3">
@@ -2647,54 +3572,105 @@ const [activeAccordion, setActiveAccordion] = useState({});
           </div>
         </Form.Group>
 
-        <hr className="my-2" />
+                              <hr className="my-2" />
 
-        {/* Channel
-        <Form.Group className="mb-3">
-          <Form.Label className="fw-semibold small">Channel</Form.Label>
-          <div className="filter-checkbox-list">
-            {channelTypeOptions.map((item) => (
-              <Form.Check
-                key={item.value}
-                type="checkbox"
-                id={`pkg-channel-${item.value}`}
-                label={item.label}
-                checked={channelType.some((c) => c.value === item.value)}
-                onChange={(e) => {
-                  if (e.target.checked)
-                    setChannelType([...channelType, item]);
-                  else
-                    setChannelType(channelType.filter((c) => c.value !== item.value));
-                }}
-              />
-            ))}
-          </div>
-        </Form.Group> */}
+        {/* Channel — supplier/channel checkbox filter, the same rows,
+            labels, LIVE/OFF badges and behaviour as /new-booking/hotel.
+            Hidden for agent-side logins. Every supplier registered for the
+            company via /admin/api-access is a row; LIVE (green) = that
+            channel has hotels in this search's results, OFF (red) = none. */}
+        {showChannelFilter && (
+          <>
+          <Form.Group className="mb-3">
+            <Form.Label className="fw-semibold small">Channel</Form.Label>
+            <div className="filter-checkbox-list">
+              {channelRows.map((item) => {
+                const isLive = channelHasResults.has(item.value);
+                return (
+                  <div
+                    key={item.value}
+                    className="d-flex align-items-center justify-content-between gap-2"
+                    style={{ minHeight: 26 }}
+                  >
+                    <Form.Check
+                      type="checkbox"
+                      id={`pkg-channel-${item.value}`}
+                      label={item.label}
+                      checked={channelType.some((c) => c.value === item.value)}
+                      onChange={(e) => {
+                        if (e.target.checked)
+                          setChannelType([...channelType, item]);
+                        else
+                          setChannelType(channelType.filter((c) => c.value !== item.value));
+                      }}
+                    />
+                    <span
+                      title={
+                        isLive
+                          ? "Hotels from this supplier are in the results"
+                          : "No hotels from this supplier in the results"
+                      }
+                      style={{
+                        fontSize: "0.65rem",
+                        fontWeight: 700,
+                        padding: "1px 6px",
+                        borderRadius: 10,
+                        lineHeight: 1.4,
+                        color: "#fff",
+                        backgroundColor: isLive ? "#198754" : "#dc3545",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {isLive ? "LIVE" : "OFF"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </Form.Group>
 
-        <hr className="my-2" />
+                                  <hr className="my-2" />
+          </>
+        )}
 
-        {/* Clear All */}
-        <Button
-          className="clear-pill w-100"
-          variant="outline-primary"
-          size="sm"
-          onClick={clearAllFilters}
-        >
-          Clear All Filters
-        </Button>
+                              {/* Clear All */}
+                              <Button
+                                className="clear-pill w-100"
+                                variant="outline-primary"
+                                size="sm"
+                                onClick={clearAllFilters}
+                              >
+                                Clear All Filters
+                              </Button>
 
       </Card.Body>
     </Card>
+                        </div>
   </div>
 </Col>
 
                               {/* ────────────────────────────────────
                                   RIGHT COLUMN
                               ──────────────────────────────────── */}
-                              <Col lg={9}>
+                                  <Col xs={12} lg={8} xl={9}>
 
-                            
-
+                                    <div className="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
+                                      <h6 className="fw-bold mb-0">
+                                        Hotel Results ({filteredResults.length})
+                                      </h6>
+                                      {hasActiveFilters && (
+                                        <span className="small text-muted">
+                                          Filters applied ·{" "}
+                                          <button
+                                            type="button"
+                                            className="btn p-0 border-0 bg-transparent text-primary small text-decoration-none"
+                                        onClick={clearAllFilters}
+                                      >
+                                            clear
+                                          </button>
+                                        </span>
+                                      )}
+                                    </div>
 
                                 {/* ── Skeleton cards — first load only ── */}
                                 {isLoading && allResults.length === 0 && (
@@ -2709,27 +3685,14 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                 {(!isLoading || allResults.length > 0) && (
                                   <Row xs={1} className="g-4">
                                     {filteredResults.length > 0 ? (
-                                      filteredResults.map((hotel) => (
+                                      pagedResults.map((hotel) => (
                                         <Col key={hotel.id}>
                                           <div
-                                            style={{
-                                              backgroundColor: "white",
-                                              border: "1px solid #dee2e6",
-                                              borderRadius: "12px",
-                                              boxShadow: "0 2px 8px rgba(0,0,0,0.08)",
-                                              overflow: "hidden",
-                                            }}
+                                                className={`myop-v2-result-card ${isHotelInPackage(hotel) ? "is-added" : ""}`.trim()}
                                           >
                                             <Row className="g-0">
-                                              <Col md={4} lg={3}>
-                                                <div
-                                                  style={{
-                                                    position: "relative",
-                                                    height: "100%",
-                                                    minHeight: "180px",
-                                                    padding: "12px",
-                                                  }}
-                                                >
+                                                  <Col md={4}>
+                                                    <div className="myop-v2-hotel-card__media">
                                                   <LazyImage
                                                     src={hotel.image}
                                                     alt={hotel.name}
@@ -2742,50 +3705,27 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                   />
                                                   {/* Star + channel badge */}
                                                   <div
-                                                    style={{
-                                                      position: "absolute",
-                                                      top: "22px",
-                                                      left: "22px",
-                                                      backgroundColor: "rgba(0,0,0,0.7)",
-                                                      color: "white",
-                                                      padding: "4px 8px",
-                                                      borderRadius: "15px",
-                                                      fontSize: "12px",
-                                                      display: "flex",
-                                                      alignItems: "center",
-                                                      gap: "4px",
-                                                    }}
+                                                        className="myop-v2-media-badge"
+                                                        style={{ top: "22px", left: "22px", fontSize: "12px" }}
                                                   >
                                                     <FaStar className="text-warning" />
                                                     {hotel.rating}
-                                                    <span
-                                                      style={{
-                                                        marginLeft: "4px",
-                                                        backgroundColor: "#6c757d",
-                                                        padding: "1px 6px",
-                                                        borderRadius: "10px",
-                                                      }}
-                                                    >
-                                                      {(
-                                                        hotel.channelType || ""
-                                                      ).toUpperCase()}
-                                                    </span>
+                                                    {/* Supplier the card's price comes from —
+                                                        never shown to agent-side logins
+                                                        (their results carry no supplier). */}
+                                                    {showChannelFilter && hotel.channelType && (
+                                                          <span className="myop-v2-media-badge__api">
+                                                        {hotel.channelType.toUpperCase()}
+                                                      </span>
+                                                    )}
                                                   </div>
                                                 </div>
                                               </Col>
 
-                                              <Col md={8} lg={9}>
-                                                <div
-                                                  style={{
-                                                    padding: "16px",
-                                                    height: "100%",
-                                                    display: "flex",
-                                                    flexDirection: "column",
-                                                    justifyContent: "space-between",
-                                                  }}
-                                                >
+                                                  <Col md={8}>
+                                                    <div className="myop-v2-hotel-card__body">
                                                   <div>
-                                                    <div className="d-flex align-items-center mb-1 gap-2">
+                                                        <div className="d-flex align-items-center mb-1 gap-2 flex-wrap">
                                                       <h6
                                                         style={{
                                                           fontSize: "1rem",
@@ -2799,6 +3739,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                       <div className="d-flex gap-1">
                                                         {renderStars(hotel.rating)}
                                                       </div>
+                                                          {isHotelInPackage(hotel) && <AddedPill />}
                                                     </div>
 
                                                     <p
@@ -2849,15 +3790,8 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                     )}
                                                   </div>
 
-                                                  <div
-                                                    style={{
-                                                      display: "flex",
-                                                      justifyContent: "space-between",
-                                                      alignItems: "center",
-                                                      paddingTop: "10px",
-                                                      borderTop: "1px solid #eee",
-                                                    }}
-                                                  >
+                                                      <div className="myop-v2-hotel-card__footer">
+                                                        <div>
                                                     <div
                                                       style={{
                                                         fontSize: "1.1rem",
@@ -2868,6 +3802,12 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                       {hotel.price
                                                         ? `AED ${hotel.price.toLocaleString()}`
                                                         : "Price on request"}
+                                                          </div>
+                                                          {hotel.price && stayNights > 0 ? (
+                                                            <div className="text-muted" style={{ fontSize: "0.72rem" }}>
+                                                              starting rate · {stayNightsLabel}
+                                                            </div>
+                                                          ) : null}
                                                     </div>
 
                                                     <Button
@@ -2908,13 +3848,17 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                       Fetching rooms...
                                                     </p>
                                                   </div>
-                                                ) : hotelRooms[hotel.id] ? (
+                                                ) : hotelRooms[hotel.id]?.categories?.length > 0 ? (
                                                   <div className="room-categories-section">
-                                                    {(
-                                                      hotelRooms[hotel.id].hotels[0]
-                                                        .roomCategories || []
-                                                    ).map((category, idx) => (
+                                                        <div className="small text-muted mb-2">
+                                                          Prices are for the whole stay ({stayNightsLabel}). Open a
+                                                          category to see its rates.
+                                                        </div>
+                                                        {/* Every supplier block's room types (a mapped
+                                                            hotel returns one block per supplier). */}
+                                                    {hotelRooms[hotel.id].categories.map((category, idx) => (
                                                      <Accordion
+                      key={`${category.blockIndex ?? 0}-${category.roomCategory || ""}-${idx}`}
   activeKey={activeAccordion[hotel.id + "-" + idx] || null}
   onSelect={(eventKey) => {
     const key = hotel.id + "-" + idx;
@@ -2944,10 +3888,10 @@ const [activeAccordion, setActiveAccordion] = useState({});
         <div className="d-flex align-items-center gap-3">
           <div className="text-end">
             <span className="fw-bold text-primary">
-              From {formatPrice(Math.min(...category.availableRates.map(r => r.rate)))}
+              From {formatPrice(Math.min(...category.availableRates.map(r => packageRateTotals(r, rooms.length).selling)))}
             </span>
             <div className="small text-muted">
-              {category.availableRates.length} rates
+                                  {category.availableRates.length} rates · {stayNightsLabel}
             </div>
           </div>
 
@@ -2965,12 +3909,12 @@ const [activeAccordion, setActiveAccordion] = useState({});
       </div>
     </Accordion.Header>
                                                           <Accordion.Body className="room-rates-section p-3">
-                                                            <Row>
+                                                                <Row className="g-3">
                                                               {category.availableRates.map(
                                                                 (rate, rIdx) => (
                                                                   <Col
                                                                     key={rIdx}
-                                                                  md={6} lg={4} xl={5} className="mb-3"
+                                                                        xs={12} md={6}
                                                                   >
                                                                     <Card className="rate-card h-100 border-0 shadow-sm">
                                                                       <Card.Body className="p-3">
@@ -2989,9 +3933,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                                             )}
                                                                           </div>
                                                                           <div>
-                                                                            {getRefundStatusBadge(
-                                                                              rate.nonRefundable
-                                                                            )}
+                                                                            <RefundBadge rate={rate} />
                                                                           </div>
                                                                         </div>
 
@@ -3000,22 +3942,31 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                                               default Bootstrap text-success green
                                                                               (per request). Kept fs-4 + fw-bold so
                                                                               the price still reads as the visual
-                                                                              anchor of the rate card. */}
+                                                                                  anchor of the rate card. The price the
+                                                                                  rate is added to the package at (agent
+                                                                                  markup included). */}
                                                                           <div className="current-price fs-4 fw-bold text-dark">
                                                                             {formatPrice(
-                                                                              rate.totalRate
+                                                                              packageRateTotals(rate, rooms.length).selling
                                                                             )}
                                                                           </div>
                                                                           {rate.recommendedRetailPrice >
-                                                                            rate.totalRate && (
+                                                                            packageRateTotals(rate, rooms.length).selling && (
                                                                             <div className="original-price text-muted text-decoration-line-through small">
                                                                               {formatPrice(
                                                                                 rate.recommendedRetailPrice
                                                                               )}
                                                                             </div>
                                                                           )}
-                                                                          <div className="price-per-night text-muted small">
-                                                                            per night
+                                                                              {/* The rate returned by the room search is
+                                                                                  the total for the whole stay (the booking
+                                                                                  page divides it by nights for its date-
+                                                                                  wise table), so label it as such instead
+                                                                                  of the misleading "per night". */}
+                                                                              <div className="price-per-night text-muted small myop-v2-stay-basis">
+                                                                                {stayNights > 0
+                                                                                  ? `total for ${stayNightsLabel}`
+                                                                                  : "total for the stay"}
                                                                           </div>
                                                                         </div>
 
@@ -3062,7 +4013,8 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                                             onClick={() =>
                                                                               handleAddToCart(
                                                                                 hotel.id,
-                                                                                rate
+                                                                                rate,
+                                                                                category
                                                                               )
                                                                             }
                                                                           >
@@ -3092,7 +4044,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                       ))
                                     ) : (
                                       <Col xs={12}>
-                                        <Card className="shadow-sm rounded-xl">
+                                            <Card className="shadow-sm rounded-xl myop-v2-static-card">
                                           <Card.Body className="text-center text-muted py-5">
                                             <FaSearch className="display-4 text-muted mb-3" />
                                             <h5>No results found</h5>
@@ -3122,7 +4074,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                 )}
 
                                 {/* ── Bottom pagination ── */}
-                                {filteredResults.length > 0 && !hasActiveFilters && !(isMultiCity && cityFilter !== "ALL") && (
+                                {filteredResults.length > 0 && (
                                   <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-4">
                                     <small className="text-muted fw-semibold">
                                       Showing {startEntry}–{endEntry} of {totalElements}{" "}
@@ -3130,21 +4082,21 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                     </small>
                                     <Pagination className="mb-0 pagination-modern">
                                       <Pagination.Prev
-                                        disabled={pageIndex === 0}
-                                        onClick={() => goToPage(pageIndex - 1)}
+                                        disabled={currentPageIndex === 0}
+                                        onClick={() => goToPage(currentPageIndex - 1)}
                                       />
                                       {pageNumbers.map((n) => (
                                         <Pagination.Item
                                           key={n}
-                                          active={n === pageIndex + 1}
+                                          active={n === currentPageIndex + 1}
                                           onClick={() => goToPage(n - 1)}
                                         >
                                           {n}
                                         </Pagination.Item>
                                       ))}
                                       <Pagination.Next
-                                        disabled={pageIndex >= effectiveTotalPages - 1}
-                                        onClick={() => goToPage(pageIndex + 1)}
+                                        disabled={currentPageIndex >= effectiveTotalPages - 1}
+                                        onClick={() => goToPage(currentPageIndex + 1)}
                                       />
                                     </Pagination>
                                   </div>
@@ -3162,8 +4114,36 @@ const [activeAccordion, setActiveAccordion] = useState({});
 
               {/* ── TRANSFER ── */}
               {wizardSteps[currentStepIdx]?.key === "transfer" && (
-                  <Card className="border-0 shadow-sm rounded-4">
+                      <Card className="border-0 shadow-sm rounded-4 myop-v2-step">
                     <Card.Body>
+                          {/* No step intro here: the highlighted step pill names
+                              the step, the pickup & drop-off card below carries
+                              the instructions, and "Your package" shows the count. */}
+                          {hotelGateLocked && (
+                            <div className="myop-v2-hint myop-v2-hint--warning small">
+                              <FaInfoCircle className="mt-1 flex-shrink-0" />
+                              <span>
+                                No hotel room is in your package yet, so the{" "}
+                                <span className="fw-semibold">Add to Package</span> buttons below are
+                                disabled.{" "}
+                                {wizardSteps.findIndex((s) => s.key === "accommodation") >= 0 && (
+                                  <button
+                                    type="button"
+                                    className="btn p-0 border-0 bg-transparent text-primary small text-decoration-none fw-semibold align-baseline"
+                                    onClick={() =>
+                                      setCurrentStepIdx(
+                                        wizardSteps.findIndex((s) => s.key === "accommodation")
+                                      )
+                                    }
+                                  >
+                                    Go back to the Hotel step
+                                  </button>
+                                )}{" "}
+                                and add a room first.
+                              </span>
+                            </div>
+                          )}
+
                       {/* ── Pickup / Dropoff selectors ──
                           Always visible on the transfer step (even when the
                           cab list comes back empty) — the operator needs
@@ -3172,11 +4152,19 @@ const [activeAccordion, setActiveAccordion] = useState({});
                           from the cab list (via /cab-search/lookup-by-
                           destination). Selections persist to sessionStorage
                           and are stamped onto each cab DTO at booking save.
-                          Pairs with a manual "Search Transfers" button so
+                              Pairs with a manual "Refresh results" button so
                           the operator can retry the search after picking
                           locations / when the prefetch returned empty. */}
-                      <Card className="mb-4 shadow-sm" style={{ borderRadius: "12px" }}>
-                        <Card.Body>
+                          <div className="myop-v2-selector-card">
+                            <div className="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+                              <span className="fw-semibold text-dark">
+                                <FaMapMarkerAlt className="me-2 text-primary" />
+                                Pickup &amp; drop-off locations
+                              </span>
+                              <span className="text-muted small">
+                                Needed to continue · used for every transfer added on this step
+                              </span>
+                            </div>
                           {isMultiCity && (
                             <div
                               className="d-flex align-items-center bg-light border rounded-2 px-3 py-2 mb-3"
@@ -3209,7 +4197,12 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                 isClearable
                                 isDisabled={!isCitySelectable}
                                 isLoading={cabLookupLoading}
-                                options={cabLookupOptions}
+                                options={withSupplierLocations(supplierPickupOptions)}
+                                filterOption={transferLocationFilter}
+                                onInputChange={(value, meta) => {
+                                  if (meta.action === "input-change") lookupSupplierLocations("pickup", value);
+                                  return value;
+                                }}
                                 value={transferPickupZone}
                                 placeholder="Select pickup location"
                                 onChange={handlePickupChange}
@@ -3231,11 +4224,6 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                   cabLookupLoading ? "Loading…" : "No locations found"
                                 }
                               />
-                              {transferZoneErrors.pickup && (
-                                <div className="text-danger small mt-1">
-                                  {transferZoneErrors.pickup}
-                                </div>
-                              )}
                             </Col>
                             <Col md={5}>
                               <Form.Label className="fw-semibold">
@@ -3246,7 +4234,12 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                 isClearable
                                 isDisabled={!isCitySelectable}
                                 isLoading={cabLookupLoading}
-                                options={cabLookupOptions}
+                                options={withSupplierLocations(supplierDropoffOptions)}
+                                filterOption={transferLocationFilter}
+                                onInputChange={(value, meta) => {
+                                  if (meta.action === "input-change") lookupSupplierLocations("dropoff", value);
+                                  return value;
+                                }}
                                 value={transferDropoffZone}
                                 placeholder="Select dropoff location"
                                 onChange={handleDropoffChange}
@@ -3268,11 +4261,6 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                   cabLookupLoading ? "Loading…" : "No locations found"
                                 }
                               />
-                              {transferZoneErrors.dropoff && (
-                                <div className="text-danger small mt-1">
-                                  {transferZoneErrors.dropoff}
-                                </div>
-                              )}
                             </Col>
                             <Col md={2} className="d-grid">
                               <Button
@@ -3289,17 +4277,90 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                 ) : (
                                   <>
                                     <FaSearch className="me-2" />
-                                    Search
+                                      Refresh
                                   </>
                                 )}
                               </Button>
                             </Col>
                           </Row>
-                        </Card.Body>
-                      </Card>
+                            {/* Field errors live in their own row so the
+                                controls above stay level with each other. */}
+                            {(transferZoneErrors.pickup || transferZoneErrors.dropoff) && (
+                              <Row className="g-3">
+                                <Col md={5}>
+                                  {transferZoneErrors.pickup && (
+                                    <div className="text-danger small mt-1">
+                                      {transferZoneErrors.pickup}
+                                    </div>
+                                  )}
+                                </Col>
+                                <Col md={5}>
+                                  {transferZoneErrors.dropoff && (
+                                    <div className="text-danger small mt-1">
+                                      {transferZoneErrors.dropoff}
+                                    </div>
+                                  )}
+                                </Col>
+                              </Row>
+                            )}
+                            <div className="text-muted small mt-2">
+                              Adding a transfer is optional. Results below are already loaded for
+                              your trip dates — use <span className="fw-semibold">Refresh</span> to
+                              run the search again; it also searches{" "}
+                              {isAgentLogin() ? "more transfer options" : "IWay transfers"} for the
+                              pickup &amp; drop-off picked above.
+                            </div>
+                          </div>
+
+                      {supplierTransferSearching && !transferLoading && (
+                            <div className="d-flex align-items-center gap-2 text-muted small mb-3">
+                          <Spinner animation="border" size="sm" />
+                          {isAgentLogin()
+                            ? "Searching more transfer options…"
+                            : "Searching IWay transfers…"}
+                        </div>
+                      )}
+
+                      {/* Why the supplier search found nothing for this city —
+                          most often a pickup / drop-off picked from our own
+                          locations, which reach iWay only once mapped. */}
+                      {(() => {
+                        const notice =
+                          !supplierTransferSearching && !transferLoading
+                            ? supplierTransferNotices[isMultiCity ? cityFilter : ""]
+                            : null;
+                        if (!notice) return null;
+                        const agentView = isAgentLogin();
+                        let message;
+                        if (notice.noOffers) {
+                          message = agentView
+                            ? "No more transfer options for this route."
+                            : "IWay returned no offers for this route.";
+                        } else {
+                          const both = notice.pickup && notice.dropoff;
+                          const ends = both
+                            ? "pickup and drop-off"
+                            : notice.pickup
+                              ? "pickup"
+                              : "drop-off";
+                          message = agentView
+                            ? `For more transfer options, choose the ${ends} from the OTHER LOCATIONS list (type at least 2 letters).`
+                            : `IWay returned no transfers: the ${ends} ${
+                                both ? "are your own locations" : "is one of your own locations"
+                              }, which reach IWay only when mapped under Manage Masters → Transfer Location Mapping (sub-locations can't be mapped). Choose ${
+                                both ? "them" : "it"
+                              } from the IWAY LOCATIONS list instead (type at least 2 letters).`;
+                        }
+                        return (
+                              <div className="myop-v2-hint small">
+                                <FaInfoCircle className="text-primary mt-1 flex-shrink-0" />
+                            <span>{message}</span>
+                          </div>
+                        );
+                      })()}
 
                       {transferLoading && (
-                        <Card className="shadow-sm rounded-xl mb-4 mt-4">
+                            <Card className="shadow-sm rounded-xl mb-4 myop-v2-static-card">
                           <Card.Body className="text-center py-5">
                             <div className="results-loader">
                               <div className="loader-ring">
@@ -3317,56 +4378,112 @@ const [activeAccordion, setActiveAccordion] = useState({});
                       )}
 
                       {!hasTransferSearched && !transferLoading && (
-                        <div className="text-center text-muted mt-5">
+                            <div className="text-center text-muted py-4">
                           <Spinner animation="border" className="mb-3" />
                           <h6>Loading available transfers…</h6>
                         </div>
                       )}
 
-                      {hasTransferSearched && !transferLoading && transferResults.length > 0 && (
-                        <div className="mt-4">
-                          <h6 className="fw-bold mb-3">
-                            Transfer Results ({filteredTransfers.length})
-                          </h6>
+                      {hasTransferSearched && !transferLoading && allTransfers.length > 0 && (
+                            <div>
+                              <h6 className="fw-bold mb-3">
+                                Transfer Results ({filteredTransfers.length})
+                              </h6>
+
+                              {/* Channel — same rows and LIVE/OFF badges as
+                                  /new-booking/cab (Inhouse / IWay). Hidden for
+                                  agent-side logins. */}
+                          {showChannelFilter && (
+                                <div className="d-flex flex-wrap align-items-center gap-3 bg-light border rounded-2 px-3 py-2 mb-3 small">
+                                  <span className="fw-semibold text-dark">Channel</span>
+                                    {transferChannelRows.rows.map(({ value, label }) => {
+                                      const isLive = transferChannelRows.live.has(value);
+                                      return (
+                                        <div
+                                          key={value}
+                                        className="d-flex align-items-center gap-2"
+                                          style={{ minHeight: 26 }}
+                                        >
+                                          <Form.Check
+                                            type="checkbox"
+                                          className="mb-0"
+                                            id={`pkg-transfer-channel-${value}`}
+                                            label={label}
+                                            checked={selectedTransferChannels.includes(value)}
+                                            onChange={(e) =>
+                                              setSelectedTransferChannels((prev) =>
+                                                e.target.checked
+                                                  ? [...prev, value]
+                                                  : prev.filter((x) => x !== value)
+                                              )
+                                            }
+                                          />
+                                          <span
+                                            title={
+                                              isLive
+                                                ? "Transfers from this channel are in the results"
+                                                : "No transfers from this channel in the results"
+                                            }
+                                            style={{
+                                              fontSize: "0.65rem",
+                                              fontWeight: 700,
+                                              padding: "1px 6px",
+                                              borderRadius: 10,
+                                              lineHeight: 1.4,
+                                              color: "#fff",
+                                              backgroundColor: isLive ? "#198754" : "#dc3545",
+                                              whiteSpace: "nowrap",
+                                            }}
+                                          >
+                                            {isLive ? "LIVE" : "OFF"}
+                                          </span>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                          )}
 
                           {filteredTransfers.length === 0 && (
                             <div className="text-center text-muted py-4">
-                              No transfers found for the selected city.
+                              {selectedTransferChannels.length > 0
+                                ? "No transfers found for the selected channel(s)."
+                                : "No transfers found for the selected city."}
                             </div>
                           )}
 
                           <Row className="g-4">
                             {filteredTransfers.map((cab) => (
-                              <Col key={cab.cabid} lg={10} xl={9} className="mx-auto">
-                                <Card className="mb-4 shadow-sm" style={{ borderRadius: "12px" }}>
+                                  <Col key={cab.cabid} xs={12}>
+                                    <Card
+                                      className={`shadow-sm myop-v2-static-card myop-v2-result-card ${isCabInPackage(cab) ? "is-added" : ""}`.trim()}
+                                      style={{ borderRadius: "12px" }}
+                              >
                                   <Card.Body>
                                     <Row className="mb-3">
-                                      <Col md={3} sm={4} xs={12} className="mb-3 mb-md-0">
+                                          <Col md={4} sm={5} xs={12} className="mb-3 mb-md-0">
                                         <div
-                                          style={{
-                                            width: "100%",
-                                            height: "200px",
-                                            borderRadius: "8px",
-                                            overflow: "hidden",
-                                            backgroundColor: "#f5f5f5",
-                                          }}
+                                              className="myop-v2-ratio-16x9"
+                                              style={{ borderRadius: "8px" }}
                                         >
                                           <LazyImage src={cab.cabpic} alt={cab.cabname} />
                                         </div>
                                       </Col>
                                       <Col
-                                        md={9}
-                                        sm={8}
+                                            md={8}
+                                            sm={7}
                                         xs={12}
                                         className="d-flex align-items-center"
                                       >
                                         <div>
+                                              <div className="d-flex align-items-center gap-2 flex-wrap mb-2">
                                           <h5
-                                            className="fw-bold mb-2"
+                                                  className="fw-bold mb-0"
                                             style={{ fontSize: "1.5rem", color: "#333" }}
                                           >
                                             {cab.cabname || "Transfer Vehicle"}
                                           </h5>
+                                                {isCabInPackage(cab) && <AddedPill />}
+                                              </div>
                                           {cab.cityName && (
                                             <span
                                               className="d-inline-flex align-items-center bg-light text-dark border rounded-pill px-2 py-1 mb-2"
@@ -3394,25 +4511,19 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                     {cab.searchCabDetailsDTO &&
                                       cab.searchCabDetailsDTO.length > 0 && (
                                         <div className="table-responsive">
-                                          <Table striped bordered hover className="mb-0">
-                                            <thead style={{ backgroundColor: "#f8f9fa" }}>
+                                              <Table striped bordered hover className="mb-0 myop-v2-transfer-table">
+                                                <thead>
                                               <tr>
-                                                <th style={{ fontWeight: "600", padding: "12px" }}>
+                                                    <th>
                                                   Transfer Option
                                                 </th>
-                                                <th style={{ fontWeight: "600", padding: "12px" }}>
+                                                    <th>
                                                   Share Type
                                                 </th>
-                                                <th style={{ fontWeight: "600", padding: "12px" }}>
+                                                    <th>
                                                   Total Price
                                                 </th>
-                                                <th
-                                                  style={{
-                                                    fontWeight: "600",
-                                                    padding: "12px",
-                                                    width: "150px",
-                                                  }}
-                                                >
+                                                    <th className="myop-v2-col-action">
                                                   Action
                                                 </th>
                                               </tr>
@@ -3423,28 +4534,23 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                   detail.types === "SIC"
                                                     ? detail.sicRate
                                                     : detail.privateRate;
+                                                // The agent's price (with its markup),
+                                                // the figure the cart charges.
                                                 const totalRate =
-                                                  detail.totalRateWithoutMrk || rate || 0;
+                                                  detail.totalRate ||
+                                                  detail.totalRateWithoutMrk ||
+                                                  rate ||
+                                                  0;
                                                 const uniqueId = `${cab.cabid}-${detail.dropDetails}-${detail.paxDetails}-${detail.types}`;
                                                 const isAdding = addingTransferId === uniqueId;
 
                                                 return (
                                                   <tr key={idx}>
-                                                    <td
-                                                      style={{
-                                                        padding: "12px",
-                                                        verticalAlign: "middle",
-                                                      }}
-                                                    >
+                                                        <td data-label="Transfer Option">
                                                       {detail.location || "N/A"} -{" "}
                                                       {detail.dropOff || "N/A"}
                                                     </td>
-                                                    <td
-                                                      style={{
-                                                        padding: "12px",
-                                                        verticalAlign: "middle",
-                                                      }}
-                                                    >
+                                                        <td data-label="Share Type">
                                                       <span
                                                         style={{
                                                           fontSize: "0.9rem",
@@ -3455,12 +4561,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                         {detail.types}
                                                       </span>
                                                     </td>
-                                                    <td
-                                                      style={{
-                                                        padding: "12px",
-                                                        verticalAlign: "middle",
-                                                      }}
-                                                    >
+                                                        <td data-label="Total Price">
                                                       <span
                                                         style={{
                                                           fontSize: "1rem",
@@ -3471,19 +4572,13 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                         AED {totalRate.toLocaleString()}
                                                       </span>
                                                     </td>
-                                                    <td
-                                                      style={{
-                                                        padding: "12px",
-                                                        verticalAlign: "middle",
-                                                        textAlign: "center",
-                                                      }}
-                                                    >
+                                                        <td data-label="Action" className="myop-v2-col-action">
                                                       <OverlayTrigger
                                                         placement="top"
                                                         overlay={
                                                           !hasHotelInCart ? (
                                                             <Tooltip id={`tooltip-transfer-${idx}`}>
-                                                              Search and add hotels first, then only these will be enabled
+                                                                  Add a hotel room on the Hotel step first — transfers unlock once a room is in your package
                                                             </Tooltip>
                                                           ) : <></>
                                                         }
@@ -3518,7 +4613,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                                 Adding...
                                                               </>
                                                             ) : (
-                                                              "Add to cart"
+                                                                  "Add to Package"
                                                             )}
                                                           </Button>
                                                         </span>
@@ -3539,22 +4634,32 @@ const [activeAccordion, setActiveAccordion] = useState({});
                         </div>
                       )}
 
-                      {hasTransferSearched && !transferLoading && transferResults.length === 0 && (
-                        <div className="text-center text-muted mt-5">
+                      {hasTransferSearched &&
+                        !transferLoading &&
+                        !supplierTransferSearching &&
+                        allTransfers.length === 0 && (
+                            <div className="text-center text-muted py-4">
                           <FaCar className="fs-1 mb-3 text-secondary" />
                           <h6>No transfers found for the selected dates.</h6>
                           <p className="small">
-                            Please try different dates or contact support.
+                                Please try different dates or contact support. You can still continue
+                                without a transfer.
                           </p>
                           {/* UI-test helper — populates the cab list with a
                               handful of demo cars so the operator can step
                               through the rest of the wizard end-to-end while
                               the inhouse cab catalogue is being seeded.
-                              Click-only; nothing fires automatically. */}
+                                  Click-only; nothing fires automatically. Kept
+                                  behind a collapsed "Testing options" block so
+                                  it never reads as the primary action. */}
+                              <details className="mt-3 d-inline-block text-start">
+                                <summary className="small text-muted" style={{ cursor: "pointer" }}>
+                                  Testing options
+                                </summary>
+                                <div className="mt-2">
                           <Button
                             variant="outline-secondary"
                             size="sm"
-                            className="mt-2"
                             onClick={() => {
                               setTransferResults(SAMPLE_TRANSFER_RESULTS);
                               toast.success(
@@ -3565,6 +4670,8 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             Load Sample Cabs (Demo)
                           </Button>
                         </div>
+                              </details>
+                            </div>
                       )}
                     </Card.Body>
                   </Card>
@@ -3572,13 +4679,40 @@ const [activeAccordion, setActiveAccordion] = useState({});
 
               {/* ── TOURS & ACTIVITIES ── */}
               {wizardSteps[currentStepIdx]?.key === "tours" && (
-                  <Card className="border-0 shadow-sm rounded-4">
+                      <Card className="border-0 shadow-sm rounded-4 myop-v2-step">
                     <Card.Body>
                       {/* Search form removed — activities are pre-fetched
                           with the criteria from the previous page. */}
+                          {/* No step intro (same as Hotel / Transfer); the one
+                              detail it carried that isn't shown elsewhere — the
+                              booking date — sits under the results heading. */}
+                          {hotelGateLocked && (
+                            <div className="myop-v2-hint myop-v2-hint--warning small">
+                              <FaInfoCircle className="mt-1 flex-shrink-0" />
+                              <span>
+                                No hotel room is in your package yet, so the{" "}
+                                <span className="fw-semibold">Add to Package</span> buttons below are
+                                disabled.{" "}
+                                {wizardSteps.findIndex((s) => s.key === "accommodation") >= 0 && (
+                                  <button
+                                    type="button"
+                                    className="btn p-0 border-0 bg-transparent text-primary small text-decoration-none fw-semibold align-baseline"
+                                    onClick={() =>
+                                      setCurrentStepIdx(
+                                        wizardSteps.findIndex((s) => s.key === "accommodation")
+                                      )
+                                    }
+                                  >
+                                    Go back to the Hotel step
+                                  </button>
+                                )}{" "}
+                                and add a room first.
+                              </span>
+                            </div>
+                          )}
 
                       {tourLoading && (
-                        <Card className="shadow-sm rounded-xl mb-4 mt-4">
+                            <Card className="shadow-sm rounded-xl mb-4 myop-v2-static-card">
                           <Card.Body className="text-center py-5">
                             <div className="results-loader">
                               <div className="loader-ring">
@@ -3596,59 +4730,45 @@ const [activeAccordion, setActiveAccordion] = useState({});
                       )}
 
                       {!hasTourSearched && !tourLoading && (
-                        <div className="text-center text-muted mt-5">
+                            <div className="text-center text-muted py-4">
                           <Spinner animation="border" className="mb-3" />
                           <h6>Loading available activities…</h6>
                         </div>
                       )}
 
                       {hasTourSearched && !tourLoading && tourResults.length > 0 && (
-                        <div className="mt-4">
-                          <h6 className="fw-bold mb-3">
-                            Tour & Activity Results ({filteredTours.length})
+                            <div>
+                              <div className="myop-v2-results-head">
+                                <h6 className="fw-bold mb-1">
+                                  Tour &amp; Activity Results ({filteredTours.length})
                           </h6>
+                                <div className="text-muted small">
+                                  All activities are booked for{" "}
+                                  <span className="fw-semibold text-dark">
+                                    {formatDateToDDMMYYYY(tourDate) || formatDateToDDMMYYYY(travelDate) || "the travel date"}
+                                  </span>
+                                  ; the day-wise itinerary is arranged on the booking page.
+                                </div>
+                              </div>
                           {filteredTours.length === 0 && (
                             <div className="text-center text-muted py-4">
                               No activities found for the selected city.
                             </div>
                           )}
-                          <Row xs={1} sm={2} md={3} lg={3} xl={3} className="g-4">
+                              <Row xs={1} md={2} xxl={3} className="g-4">
                             {filteredTours.map((activity) => (
                               <Col key={activity.id}>
                                 <div
-                                  style={{
-                                    backgroundColor: "white",
-                                    border: "1px solid #dee2e6",
-                                    borderRadius: "12px",
-                                    boxShadow: "0 2px 8px rgba(0,0,0,0.08)",
-                                    overflow: "hidden",
-                                  }}
+                                      className={`myop-v2-result-card h-100 d-flex flex-column ${isActivityInPackage(activity) ? "is-added" : ""}`.trim()}
                                 >
-                                  <div
-                                    style={{
-                                      position: "relative",
-                                      height: "200px",
-                                      overflow: "hidden",
-                                    }}
-                                  >
+                                      <div className="myop-v2-ratio-16x9">
                                     <LazyImage
                                       src={activity.activityImage}
                                       alt={activity.activityName}
                                     />
                                     <div
-                                      style={{
-                                        position: "absolute",
-                                        top: "10px",
-                                        right: "10px",
-                                        backgroundColor: "rgba(0,0,0,0.7)",
-                                        color: "white",
-                                        padding: "4px 8px",
-                                        borderRadius: "15px",
-                                        fontSize: "12px",
-                                        display: "flex",
-                                        alignItems: "center",
-                                        gap: "4px",
-                                      }}
+                                          className="myop-v2-media-badge"
+                                          style={{ top: "10px", right: "10px", fontSize: "12px" }}
                                     >
                                       {activity.starRating > 0 && (
                                         <>
@@ -3656,22 +4776,20 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                           {activity.starRating}
                                         </>
                                       )}
-                                      {activity.apiType && (
-                                        <span
-                                          style={{
-                                            marginLeft: "4px",
-                                            backgroundColor: "#6c757d",
-                                            padding: "1px 6px",
-                                            borderRadius: "10px",
-                                          }}
-                                        >
+                                      {activity.apiType && !isAgentLogin() && (
+                                            <span className="myop-v2-media-badge__api">
                                           {activity.apiType.toUpperCase()}
                                         </span>
                                       )}
                                     </div>
+                                        {isActivityInPackage(activity) && (
+                                          <div style={{ position: "absolute", top: "10px", left: "10px" }}>
+                                            <AddedPill />
+                                          </div>
+                                        )}
                                   </div>
 
-                                  <div style={{ padding: "16px", backgroundColor: "white" }}>
+                                      <div className="d-flex flex-column flex-grow-1" style={{ padding: "16px", backgroundColor: "white" }}>
                                     <h6
                                       style={{
                                         fontSize: "1rem",
@@ -3686,7 +4804,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
 
                                     {activity.cityName && (
                                       <span
-                                        className="d-inline-flex align-items-center bg-light text-dark border rounded-pill px-2 py-1 mb-2"
+                                            className="d-inline-flex align-items-center bg-light text-dark border rounded-pill px-2 py-1 mb-2 align-self-start"
                                         style={{ fontSize: "0.72rem", fontWeight: 500 }}
                                       >
                                         <FaMapMarkerAlt
@@ -3720,6 +4838,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                         yet). */}
                                     {activity.totalRate > 0 ? null : (
                                       <div
+                                            className="align-self-start"
                                         style={{
                                           backgroundColor: "#6c757d",
                                           color: "white",
@@ -3735,16 +4854,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                       </div>
                                     )}
 
-                                    <div
-                                      style={{
-                                        display: "flex",
-                                        justifyContent: "space-between",
-                                        alignItems: "center",
-                                        marginTop: "10px",
-                                        paddingTop: "10px",
-                                        borderTop: "1px solid #eee",
-                                      }}
-                                    >
+                                        <div className="myop-v2-card-footer mt-auto">
                                       <div
                                         style={{
                                           fontSize: "1.2rem",
@@ -3781,7 +4891,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                             overlay={
                                               !hasHotelInCart ? (
                                                 <Tooltip id={`tooltip-activity-${activity.id}`}>
-                                                  Search and add hotels first, then only these will be enabled
+                                                      Add a hotel room on the Hotel step first — activities unlock once a room is in your package
                                                 </Tooltip>
                                               ) : <></>
                                             }
@@ -3796,7 +4906,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                               (activity.id || activity.activityId) ||
                                             !hasHotelInCart
                                           }
-                                          title={!hasHotelInCart ? "Search and add hotels first, then only these will be enabled" : ""}
+                                              title={!hasHotelInCart ? "Add a hotel room on the Hotel step first — activities unlock once a room is in your package" : ""}
                                           onClick={() => handleAddActivityToCart(activity)}
                                         >
                                           {addingActivityId ===
@@ -3810,7 +4920,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                               Adding...
                                             </>
                                           ) : (
-                                            "Add to Cart"
+                                                "Add to Package"
                                           )}
                                             </Button>
                                           </span>
@@ -3826,7 +4936,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                       )}
 
                       {hasTourSearched && !tourLoading && tourResults.length === 0 && (
-                        <div className="text-center text-muted mt-5">
+                            <div className="text-center text-muted py-4">
                           <FaTicketAlt className="fs-1 mb-3 text-secondary" />
                           <h6>No activities found for the selected date.</h6>
                           <p className="small">
@@ -3840,113 +4950,66 @@ const [activeAccordion, setActiveAccordion] = useState({});
 
               {/* (Old "Add-ons" monolithic step removed — each service is
                   now its own wizard step before the search steps.) */}
+                </Card.Body>
+              </Card>
 
               {/* ═══════════════════════════════════════
-                  WIZARD NAVIGATION BUTTONS
+                  WIZARD NAVIGATION — sticky bar below the wizard card
+                  (outside the card because the global .card rule clips
+                  overflow, which would make position:sticky inert).
               ═══════════════════════════════════════ */}
-              <div className="d-flex justify-content-between mt-4">
+              <div className="myop-v2-wizard-nav">
                 <Button
                   variant="outline-secondary"
                   onClick={() => setCurrentStepIdx((i) => Math.max(0, i - 1))}
                   disabled={currentStepIdx === 0}
                 >
-                  ← Back
+                  <FaArrowLeft className="me-2" />
+                  Back
                 </Button>
+                <div className="myop-v2-wizard-nav__center small">
+                  {isTransferStepActive &&
+                  (transferZoneErrors.pickup || transferZoneErrors.dropoff) ? (
+                    <span className="text-danger fw-semibold">
+                      {[transferZoneErrors.pickup, transferZoneErrors.dropoff]
+                        .filter(Boolean)
+                        .join(" ")}
+                    </span>
+                  ) : (
+                    <span className="text-muted">
+                      {packageCount} item{packageCount === 1 ? "" : "s"} in your package
+                      {isLastWizardStep && hotelGateLocked ? " · add a hotel room to proceed" : ""}
+                    </span>
+                  )}
+                </div>
                 <Button
                   // Brand red — matches btn-search-modern and the step
                   // indicator above. Was indigo #6366f1.
                   style={{ background: "#EC0B43", borderColor: "#EC0B43", minWidth: 180 }}
                   disabled={isProceeding}
-                  onClick={async () => {
-                    // ── Transfer step: pickup + dropoff are required
-                    // before leaving this step (whether moving to the
-                    // next wizard step or proceeding to booking).
-                    // Single-city keeps the original hard requirement.
-                    // Multi-city validates pickup/dropoff per cab at
-                    // add-to-cart time (each city has its own selection),
-                    // so leaving the step doesn't force a global value.
-                    if (
-                      wizardSteps[currentStepIdx]?.key === "transfer" &&
-                      !isMultiCity
-                    ) {
-                      const nextErrors = {
-                        pickup: transferPickupZone ? "" : "Please select a pickup location.",
-                        dropoff: transferDropoffZone ? "" : "Please select a dropoff location.",
-                      };
-                      if (nextErrors.pickup || nextErrors.dropoff) {
-                        setTransferZoneErrors(nextErrors);
-                        toast.error("Please select both pickup and dropoff.");
-                        return;
-                      }
-                    }
-                    if (currentStepIdx < wizardSteps.length - 1) {
-                      setCurrentStepIdx((i) => i + 1);
-                      return;
-                    }
-                    // Last step → fetch the server-side cart, stash it
-                    // in sessionStorage (the booking page reads from
-                    // `makePkgCartData`), then navigate. Without this
-                    // the booking page sees no cart and bounces back to
-                    // the legacy entry route.
-                    setIsProceeding(true);
-                    try {
-                      const proceedAgentId =
-                        sessionStorage.getItem("makeYourOwnPackageAgentId") ||
-                        localStorage.getItem("makeYourOwnPackageAgentId") ||
-                        agent ||
-                        agentId ||
-                        "";
-                      if (!proceedAgentId) {
-                        toast.error("Select an agent before proceeding to checkout.");
-                        return;
-                      }
-                      const res = await axiosInstance.post(
-                        `/api/makeYourOwnPackageV2/cart/fetch?userId=${encodeURIComponent(proceedAgentId)}`
-                      );
-                      const cart = Array.isArray(res.data) ? res.data : [];
-                      if (cart.length === 0) {
-                        toast.error(
-                          "Your cart is empty. Add at least one hotel / transfer / activity before proceeding."
-                        );
-                        return;
-                      }
-                      if (v2Services.hotel && !cart.some((it) => !!it.hotel)) {
-                        toast.error(
-                          "Please add a hotel to your package before proceeding."
-                        );
-                        return;
-                      }
-                      sessionStorage.setItem(
-                        "makePkgCartData",
-                        JSON.stringify(cart)
-                      );
-                      sessionStorage.setItem("makePkgAgentId", String(proceedAgentId));
-                      navigate(
-                        "/new-booking/make-your-own-package-v2/booking-page",
-                        { state: searchCriteria }
-                      );
-                    } catch (err) {
-                      console.error("Proceed to booking failed:", err);
-                      toast.error("Failed to load cart data. Please try again.");
-                    } finally {
-                      setIsProceeding(false);
-                    }
-                  }}
+                  onClick={handleWizardNext}
                 >
                   {currentStepIdx < wizardSteps.length - 1 ? (
-                    "Next →"
+                    <>
+                      {/* Names the step it leads to (was the "Up next" hint). */}
+                      Next: {nextWizardStep?.label}
+                      <FaArrowRight className="ms-2" />
+                    </>
                   ) : isProceeding ? (
                     <>
                       <Spinner animation="border" size="sm" className="me-2" />
                       Loading cart…
                     </>
                   ) : (
-                    "Proceed to Booking →"
+                    <>
+                      Proceed to Booking
+                      <FaArrowRight className="ms-2" />
+                    </>
                   )}
                 </Button>
               </div>
-            </Card.Body>
-          </Card>
+            </Col>
+          </Row>
 
           {/* ═══════════════════════════════════════
               ACTIVITY DETAILS MODAL
@@ -3959,6 +5022,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
             }}
             size="lg"
             centered
+            scrollable
           >
             <Modal.Header closeButton>
               <Modal.Title>Activity Details</Modal.Title>
@@ -4051,7 +5115,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                         </div>
                       </Col>
                     )}
-                    {selectedActivity.apiType && (
+                    {selectedActivity.apiType && !isAgentLogin() && (
                       <Col md={6}>
                         <div>
                           <strong>API Type:</strong> {selectedActivity.apiType}
@@ -4068,7 +5132,9 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             ? `${selectedActivity.currency} ${selectedActivity.totalRate.toLocaleString()}`
                             : "Price on request"}
                         </h5>
-                        {selectedActivity.totalRateWithoutMrk > 0 &&
+                        {/* Our cost: staff only, agents never see it. */}
+                        {!isAgentLogin() &&
+                          selectedActivity.totalRateWithoutMrk > 0 &&
                           selectedActivity.totalRateWithoutMrk !==
                             selectedActivity.totalRate && (
                             <small className="text-muted">
@@ -4082,6 +5148,23 @@ const [activeAccordion, setActiveAccordion] = useState({});
                       </Badge>
                     </div>
                   </div>
+
+                  {/* The add action stays on the activity card (it depends
+                      on the "hotel first" gate); tell the operator where to
+                      find it instead of offering a button that only closes
+                      the dialog. */}
+                  <div className="text-muted small mt-3">
+                    {isActivityInPackage(selectedActivity) ? (
+                      <span className="text-success fw-semibold">
+                        <FaCheck className="me-1" /> This activity is already in your package.
+                      </span>
+                    ) : (
+                      <>
+                        To include this activity, close this window and use{" "}
+                        <span className="fw-semibold">Add to Package</span> on its card.
+                      </>
+                    )}
+                  </div>
                 </>
               )}
             </Modal.Body>
@@ -4094,15 +5177,6 @@ const [activeAccordion, setActiveAccordion] = useState({});
                 }}
               >
                 Close
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setShowActivityModal(false);
-                  setSelectedActivity(null);
-                }}
-              >
-                Select Activity
               </Button>
             </Modal.Footer>
           </Modal>

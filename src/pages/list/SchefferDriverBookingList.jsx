@@ -27,14 +27,17 @@ import {
   Row,
   Col,
   Pagination,
+  Button,
 } from "react-bootstrap";
-import { FaSearch, FaEye, FaMapMarkerAlt, FaInbox } from "react-icons/fa";
+import { FaSearch, FaEye, FaMapMarkerAlt, FaInbox, FaArrowLeft } from "react-icons/fa";
 import { useNavigate } from "react-router-dom";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
 import toast from "react-hot-toast";
 import "../../styles/HotelBookingListModern.css";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import { getCurrentActiveRole } from "../../utils/authSession";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 
@@ -75,32 +78,30 @@ const MONTHS = [
   "July", "August", "September", "October", "November", "December",
 ];
 
+// Status / Notification text — plain coloured words with no pill background,
+// matching the Notification column on /booking-details/24hr-booking-list.
+// Each "/"-separated segment is coloured on its own so a compound label like
+// "Confirmed / Cancelled" reads green then red. Labels outside the shared
+// palette keep their STATUS_META colour.
+const statusSegColor = (part, fallback) => {
+  const p = (part || "").replace(/\s+/g, "").toLowerCase();
+  if (p.startsWith("reconfirmed") || p.startsWith("confirmed")) return "#06a301";
+  if (p.includes("cancelled") || p.includes("canceled") || p.startsWith("rejected")) return "#dc3545";
+  if (p === "onrequest" || p === "requested" || p === "notconfirmed" || p.startsWith("pending")) return "#e67e22";
+  return fallback;
+};
+
 const StatusPill = ({ meta, raw }) => {
   if (!meta) return <span className="text-muted">{raw || "-"}</span>;
+  const parts = String(meta.label ?? "-").split("/");
   return (
-    <span
-      className="d-inline-flex align-items-center gap-1 px-2 py-1 rounded-pill"
-      style={{
-        backgroundColor: meta.bg,
-        color: meta.color,
-        fontSize: "0.7rem",
-        fontWeight: 600,
-        lineHeight: 1,
-        whiteSpace: "nowrap",
-      }}
-    >
-      {meta.dot && (
-        <span
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: "50%",
-            backgroundColor: meta.dot,
-            display: "inline-block",
-          }}
-        />
-      )}
-      {meta.label}
+    <span style={{ fontSize: "0.82rem", fontWeight: 600, whiteSpace: "nowrap" }}>
+      {parts.map((part, i) => (
+        <React.Fragment key={i}>
+          {i > 0 && <span style={{ color: "#6c757d" }}>/</span>}
+          <span style={{ color: statusSegColor(part, meta.color) }}>{part}</span>
+        </React.Fragment>
+      ))}
     </span>
   );
 };
@@ -208,7 +209,7 @@ const SchefferDriverBookingList = ({
   const fetchList = async () => {
     setLoading(true);
     try {
-      const role = (localStorage.getItem("currentActiveRole") || "")
+      const role = (sessionStorage.getItem("currentActiveRole") || "")
         .toLowerCase();
       const params = {
         upcomingPage: 0,
@@ -219,7 +220,7 @@ const SchefferDriverBookingList = ({
         cancelledSize: 500,
       };
       if (role === "agent") {
-        const agentId = localStorage.getItem("agentId");
+        const agentId = sessionStorage.getItem("agentId");
         if (agentId && agentId !== "null") params.agentId = agentId;
       }
       if (selectedMonth) params.month = selectedMonth;
@@ -359,6 +360,18 @@ const SchefferDriverBookingList = ({
           style={{ width: "100%", overflow: "hidden" }}
         >
           <Container fluid className="px-0">
+            {/* Back to the signed-in user's dashboard — top-left, above the header row */}
+            <div className="mb-3">
+              <Button
+                variant="outline-secondary"
+                onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+                className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+              >
+                <FaArrowLeft />
+                Back
+              </Button>
+            </div>
+
             {/* Header: Title + Search (left) | Time Period (right) */}
             <div className="d-flex justify-content-between align-items-end mb-3 hbl-header">
               <div className="hbl-header-left">

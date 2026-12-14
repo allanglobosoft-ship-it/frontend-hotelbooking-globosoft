@@ -36,10 +36,12 @@ import {
 import Select from "react-select";
 import AgentSelect from "../../../components/AgentSelect";
 import axiosInstance from "../../../components/AxiosInstance";
+import { logAgentSearch } from "../../../utils/agentSearchLog";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import AdvertisementCarousel from "../../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 import DateInput from "../../../components/DateInput";
 
 const SPACE_TYPES = [
@@ -92,13 +94,17 @@ export default function MeetAndSpaceSearch() {
   // agent-required validation is skipped. currentActiveRole isn't set for
   // single-role logins, so fall back to userRole; admin/super-admin/staff
   // keep the picker exactly as before.
-  const activeRole = (localStorage.getItem("currentActiveRole") || "")
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
 
   // ── form state ───────────────────────────────────────────────────────
   const [bookingDate, setBookingDate] = useState(today());
@@ -200,7 +206,7 @@ export default function MeetAndSpaceSearch() {
 
   // ── load agent + nationality + popular-destinations lists once ──────
   useEffect(() => {
-    axiosInstance
+    if (!isSupplier) axiosInstance
       .get("/api/agent?activeOnly=true")
       .then((res) => setAgents(Array.isArray(res.data) ? res.data : []))
       .catch(() => setAgents([]));
@@ -274,7 +280,7 @@ export default function MeetAndSpaceSearch() {
   // ── inline validation ────────────────────────────────────────────────
   const validate = () => {
     const e = {};
-    if (!isAgentRole && !agent) e.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Agent is required";
     if (!selectedNationality) e.nationality = "Nationality is required";
     if (!selectedDestination) e.destination = "Destination is required";
     if (!bookingDate) e.bookingDate = "Booking date is required";
@@ -295,6 +301,18 @@ export default function MeetAndSpaceSearch() {
     setHasSearched(true);
     setIsEditingSearch(false);
     try {
+      // Agent search log (Unbooked Opportunities → Searches tab) —
+      // meeting space is a single-session booking. Fire-and-forget.
+      logAgentSearch({
+        agentId: Number(agent) || null,
+        destinationId: selectedDestination?.value,
+        destinationLabel: selectedDestination?.label,
+        nationalityLabel: selectedNationality?.label,
+        checkIn: bookingDate,
+        checkOut: bookingDate,
+        source: "meet-and-space",
+      });
+
       const res = await axiosInstance.post("/api/meet-and-space/search", {
         bookingDate,
         startTime,
@@ -440,7 +458,7 @@ export default function MeetAndSpaceSearch() {
               <Form onSubmit={handleSearchSubmit}>
                 <Row className="g-4">
                   {/* Agent */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                   <Col lg={3} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">

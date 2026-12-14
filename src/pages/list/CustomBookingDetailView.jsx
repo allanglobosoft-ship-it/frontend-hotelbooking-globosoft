@@ -39,6 +39,7 @@ import { useNavigate, useLocation, useParams } from "react-router-dom";
 import { FaExclamationTriangle, FaExclamationCircle } from "react-icons/fa";
 import { toast } from "react-hot-toast";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 
@@ -287,11 +288,20 @@ export default function CustomBookingDetailView() {
 
   const cancelBooking = async () => {
     if (!customBookingId) return;
+    // Cancel reason mandatory (2026-12-03): same as the Hotel page. The button
+    // is already disabled without a reason; this guards any other way to submit.
+    const reason = (cancellationReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     try {
       setCancellingBooking(true);
-      const params = cancellationReason.trim()
-        ? { reason: cancellationReason.trim() }
-        : undefined;
+      // Cancel reason mandatory (2026-12-03) — was optional:
+      // const params = cancellationReason.trim()
+      //   ? { reason: cancellationReason.trim() }
+      //   : undefined;
+      const params = { reason };
       const response = await axiosInstance.patch(
         `/api/makeYourOwnPackage/cancelCustomBooking/${customBookingId}`,
         null,
@@ -316,6 +326,8 @@ export default function CustomBookingDetailView() {
   const openConfirmModal = () => setShowConfirmModal(true);
 
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!customBookingId) return;
     try {
       setConfirmingBooking(true);
@@ -1238,19 +1250,26 @@ export default function CustomBookingDetailView() {
                 {bookingDetails?.customerName || rowStub?.customerName}
               </div>
             </div>
+            {/* Cancel reason mandatory (2026-12-03) — was:
+                <span className="text-muted">(optional)</span> */}
             <Form.Group controlId="cancellationReason">
               <Form.Label className="fw-semibold">
                 Cancellation Reason{" "}
-                <span className="text-muted">(optional)</span>
+                <span className="text-danger">*</span>
               </Form.Label>
               <Form.Control
                 as="textarea"
                 rows={3}
-                placeholder="Add a reason for cancellation (optional)"
+                placeholder="Add a reason for cancellation"
                 value={cancellationReason}
                 onChange={(e) => setCancellationReason(e.target.value)}
                 disabled={cancellingBooking}
+                isInvalid={!cancellationReason.trim()}
+                required
               />
+              <Form.Control.Feedback type="invalid">
+                Cancellation reason is required.
+              </Form.Control.Feedback>
             </Form.Group>
           </div>
         </Modal.Body>
@@ -1270,7 +1289,8 @@ export default function CustomBookingDetailView() {
           <Button
             variant="danger"
             onClick={cancelBooking}
-            disabled={cancellingBooking}
+            // Cancel reason mandatory (2026-12-03) — was: disabled={cancellingBooking}
+            disabled={cancellingBooking || !cancellationReason.trim()}
           >
             {cancellingBooking ? (
               <>

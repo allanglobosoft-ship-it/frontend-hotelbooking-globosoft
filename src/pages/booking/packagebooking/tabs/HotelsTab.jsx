@@ -15,11 +15,27 @@ import {
   FaSuitcase,
   FaBed,
 } from "react-icons/fa";
+import { selectedSupplierHotel } from "../supplierHotels";
 
-const HotelsTab = ({ searchParams, bookingData, programme, updateData, updateProgramme, packageRate, onPackageRateResolved, onPrev, onNext }) => {
+// One key per hotel card. The backend sends one card per hotel and room type,
+// so a hotel-master hotel is keyed by its hotelId and roomTypeId (the same
+// hotel with two room types is two cards, picked separately). A hotel typed in
+// on the PackageRates form (customHotel) has no hotelId, so it is keyed by the
+// rate row it came from (rateHotelId).
+const hotelKey = (hotel) =>
+  hotel?.hotelId != null
+    ? `id:${hotel.hotelId}:${hotel.roomTypeId ?? ""}`
+    : `typed:${hotel?.rateHotelId ?? hotel?.hotelName ?? ""}`;
+const sameHotelName = (a, b) =>
+  String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+
+const HotelsTab = ({ searchParams, searchCityId, searchRoomCount, packageRateFixed, bookingData, programme, updateData, updateProgramme, packageRate, onPackageRateResolved, onPrev, onNext }) => {
   const [hotels, setHotels] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
+  // When no hotels come back: why, from /hotel-details/why-none (one line per
+  // package rate that doesn't fit this search), shown under "No hotels found".
+  const [noHotelReasons, setNoHotelReasons] = useState([]);
   const [packageView, setPackageView] = useState(null);
   const [isPackageLoading, setIsPackageLoading] = useState(false);
   // Per-day expand/collapse state for the Day-wise Itinerary accordion.
@@ -30,7 +46,8 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
   // Hotel selection. The user is encouraged to pick a hotel — it is NOT
   // auto-selected. If they press Next without one, a warning popup asks them
   // to acknowledge (via a checkbox) before proceeding.
-  const [selectedHotelId, setSelectedHotelId] = useState(null);
+  // Holds the selected card's hotelKey (see top of file).
+  const [selectedHotelKey, setSelectedHotelKey] = useState(null);
   const [showNoHotelModal, setShowNoHotelModal] = useState(false);
   const [ackNoHotel, setAckNoHotel] = useState(false);
 
@@ -89,11 +106,15 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
     try {
       setIsLoading(true);
       setHasSearched(true);
+      setNoHotelReasons([]);
       const payload = {
         countryId: searchParams.destinationCountryId || "",
         packageid: searchParams.packageId || "",
         packageCategoryid: searchParams.packageCategory || "",
         travelDate: formatDateForApi(searchParams.travelDate) || "",
+        // The package's departure day: rates whose validity overlaps the stay
+        // count, as on the package search (blank = valid on the travel date).
+        departureDate: formatDateForApi(searchParams.departureDate) || "",
         adultCount: String(searchParams.adultCount || 1),
         childCount: String(searchParams.childCount || 0),
         infantCount: String(searchParams.infantCount || 0),
@@ -128,6 +149,13 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
 
       if (!rows.length) {
         toast.error("No hotels available for the selected criteria.");
+        // Ask the server why (dates, country, sharing type, guests, no hotels).
+        try {
+          const why = await axiosInstance.post("/api/v1/package-booking/hotel-details/why-none", payload);
+          setNoHotelReasons(Array.isArray(why.data) ? why.data : []);
+        } catch (whyError) {
+          console.error("Error explaining missing hotels:", whyError);
+        }
       } else {
         toast.success(`Found ${rows.length} hotels.`);
       }
@@ -146,14 +174,25 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
   // re-fetched fresh each time, so match by code rather than object identity).
   useEffect(() => {
     if (!hotels.length) return;
-    const existing =
+    const saved =
       Array.isArray(bookingData?.selectedHotels) &&
       bookingData.selectedHotels.length === 1
-        ? bookingData.selectedHotels[0]?.hotelId
+        ? bookingData.selectedHotels[0]
         : null;
-    if (existing != null && hotels.some((h) => h.hotelId === existing)) {
-      setSelectedHotelId(existing);
-      const hotel = hotels.find((h) => h.hotelId === existing);
+    const existing = saved?.hotelId ?? null;
+    // Coming back to this step, the pick still holds its room type, so the
+    // exact card is found first. A saved booking keeps only the hotel, so the
+    // first card of that hotel is used. A typed-in hotel (no hotelId) is found
+    // again by its name. A live supplier hotel is never one of these cards.
+    const hotel =
+      existing != null
+        ? hotels.find((h) => hotelKey(h) === hotelKey(saved)) ||
+          hotels.find((h) => h.hotelId === existing)
+        : saved && !saved.supplier && saved.hotelName
+        ? hotels.find((h) => h.customHotel && sameHotelName(h.hotelName, saved.hotelName))
+        : null;
+    if (hotel) {
+      setSelectedHotelKey(hotelKey(hotel));
       const savedPlanCode = bookingData?.selectedMealPlan?.mealPlan;
       if (savedPlanCode && Array.isArray(hotel?.mealPlans)) {
         const match = hotel.mealPlans.find((p) => p.mealPlan === savedPlanCode);
@@ -171,8 +210,8 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
   // updateData so the Total Price sidebar and the /book payload stay in
   // sync with what's visible on the row.
   const selectHotel = (hotel) => {
-    if (selectedHotelId === hotel.hotelId) {
-      setSelectedHotelId(null);
+    if (selectedHotelKey === hotelKey(hotel)) {
+      setSelectedHotelKey(null);
       setSelectedMealPlan(null);
       updateData({
         selectedHotels: [],
@@ -182,7 +221,7 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
       });
       return;
     }
-    setSelectedHotelId(hotel.hotelId);
+    setSelectedHotelKey(hotelKey(hotel));
     // Switching hotels drops any meal-plan pick — plans are scoped to the
     // hotel's category + occupancy and the new hotel may not offer the same
     // set (or any set at all).
@@ -212,13 +251,39 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
     });
   };
 
+  // Live supplier hotels are no longer offered on this page. This only
+  // recognises one already saved on an older booking that is being amended
+  // (a supplier hotel has no hotelId, so it is read from the selections);
+  // picking an own hotel replaces selectedHotels, which clears it.
+  const selectedSupplier = selectedSupplierHotel(bookingData);
+
+  // A supplier hotel's price is added to the package rate, so that rate has to
+  // be known first. Otherwise the total would fall back to the search card's
+  // per-adult "from" price and undercharge a group. An amend already holds the
+  // amount charged (packageRateFixed).
+  const packageRateKnown =
+    packageRateFixed ||
+    (!isLoading && hotels.some((h) => Number(h.totalRateWithMarkup) > 0));
+  const packageRateMessage = isLoading
+    ? "Please wait, the package rate is still loading."
+    : "The package rate isn't available for these dates, so a live hotel can't be added.";
+
+  // No hotel to pick, so the booking can't go ahead and Next is disabled. An
+  // amend that already holds a live supplier hotel doesn't need one here.
+  const noHotelsToBook =
+    hasSearched && !isLoading && hotels.length === 0 && !selectedSupplier;
+
   // On Next: a hotel MUST be selected before proceeding to checkout — no
   // "proceed anyway" escape hatch per product spec. Toast the operator and
   // stop; onNext (which navigates to the checkout tab) only fires when
-  // selectedHotelId is set.
+  // a hotel (own or supplier) is selected.
   const handleNext = () => {
-    if (!selectedHotelId) {
+    if (!selectedHotelKey && !selectedSupplier) {
       toast.error("Please select a hotel to continue.");
+      return;
+    }
+    if (selectedSupplier && !packageRateKnown) {
+      toast.error(packageRateMessage);
       return;
     }
     onNext();
@@ -390,7 +455,7 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
           <div className="room-categories-section">
             <div className="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
               <h4 className="mb-0">
-                Hotels included in this package
+                Select Your Preferred Hotel
               </h4>
               {hotels.length > 0 && (
                 <span className="prg-section-pill">
@@ -405,7 +470,7 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
                 as a popup when the user presses Next (see the Modal below). */}
             {hotels.length > 0 && (
               <div className="prg-hotel-select-hint mb-3">
-                Select a hotel to continue.
+                Choose your preferred hotel to continue.
               </div>
             )}
 
@@ -416,10 +481,10 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
             ) : hasSearched && filteredHotels.length > 0 ? (
               <div className="d-flex flex-column gap-3">
                 {filteredHotels.map((hotel) => {
-                  const isSelected = selectedHotelId === hotel.hotelId;
+                  const isSelected = selectedHotelKey === hotelKey(hotel);
                   return (
                     <div
-                      key={hotel.hotelId}
+                      key={hotelKey(hotel)}
                       className={`room-category-item ${isSelected ? "pkg-hotel-selected" : ""}`}
                     >
                       <div
@@ -515,9 +580,9 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
                       {/* Meal Plan picker — only offered once this hotel is
                           selected and it carries a mealPlans list (from
                           PackageRates' Meal Plan Rates block for the same
-                          category + occupancy). Picking a plan appends its
-                          pax-scaled, markup-applied rate to the Total Price
-                          sidebar on the parent page alongside the hotel rate. */}
+                          category + occupancy). Picking a plan adds its
+                          pax-scaled, markup-applied rate to the Total Price on
+                          the parent page; the plan's own price is never shown. */}
                       {isSelected && Array.isArray(hotel.mealPlans) && hotel.mealPlans.length > 0 && (
                         <div className="pkg-mealplan-section">
                           <div className="pkg-mealplan-title">
@@ -534,7 +599,7 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
                                   <span className="d-flex align-items-center gap-2">
                                     <Form.Check
                                       type="radio"
-                                      name={`mealplan-${hotel.hotelId}`}
+                                      name={`mealplan-${hotelKey(hotel)}`}
                                       checked={planSelected}
                                       onChange={() => selectMealPlan(hotel, plan)}
                                     />
@@ -546,9 +611,6 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
                                         </span>
                                       )}
                                     </span>
-                                  </span>
-                                  <span className="fw-semibold">
-                                    + AED {Number(plan.totalRateWithMarkup || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                   </span>
                                 </label>
                               );
@@ -574,7 +636,21 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
               <div className="prg-empty-state">
                 <FaHotel size={28} />
                 <p className="mb-0 mt-2 fw-semibold">No hotels found</p>
-                <p className="small text-muted">Try adjusting your search criteria.</p>
+                {noHotelReasons.length > 0 ? (
+                  <>
+                    <ul className="small text-muted text-start mt-2 mb-0">
+                      {noHotelReasons.map((reason, idx) => (
+                        <li key={idx}>{reason}</li>
+                      ))}
+                    </ul>
+                    <p className="small fw-semibold mt-2 mb-0">
+                      A hotel is needed to continue. Please press Previous and
+                      search again, or choose another package.
+                    </p>
+                  </>
+                ) : (
+                  <p className="small text-muted">Try adjusting your search criteria.</p>
+                )}
               </div>
             ) : (
               <div className="prg-empty-state">
@@ -583,6 +659,10 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
               </div>
             )}
           </div>
+
+          {/* The "More hotels with live rates" (supplier hotels) section was
+              removed: the booking page offers only the package's own hotels,
+              for every login. */}
       </div>
 
       {/* Cancellation Policy card removed per product spec — the same
@@ -597,7 +677,7 @@ const HotelsTab = ({ searchParams, bookingData, programme, updateData, updatePro
 
       <div className="sticky-nav-row d-flex justify-content-between">
         <button className="btn-nav-prev" onClick={onPrev}>← Previous</button>
-        <button className="btn-nav-next" onClick={handleNext}>Next →</button>
+        <button className="btn-nav-next" onClick={handleNext} disabled={noHotelsToBook}>Next →</button>
       </div>
 
       {/* ────── No-hotel-selected warning popup ──────

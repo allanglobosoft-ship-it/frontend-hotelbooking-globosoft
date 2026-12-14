@@ -5,10 +5,17 @@ import React, {
   forwardRef,
   useImperativeHandle,
 } from "react";
-import { Row, Col, Form, Modal, Button, Table } from "react-bootstrap";
+import { Row, Col, Form, Modal, Button, Table, Alert } from "react-bootstrap";
 import axiosInstance from "../../../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../../../utils/supplierBookingAccess";
 import { toast } from "react-hot-toast";
 import { useNavigate, useLocation } from "react-router-dom";
+import { supplierPayloadFields } from "../supplierHotels";
+import {
+  BOOKING_STILL_PROCESSING_MESSAGE,
+  isRequestTimeout,
+} from "../bookingTimeout";
+import { useFeatureFlag } from "../../../../config/FeatureFlagsContext";
 // HotelBookingPage's stylesheet is the source of truth for the .pg-option /
 // .pg-option-selected / .pg-option-radio / .pg-option-logo classes used by
 // the "Select Payment Gateway" modal below — importing here keeps the modal
@@ -32,6 +39,7 @@ import {
   FaCreditCard,
   FaHotel,
   FaMoon,
+  FaBed,
 } from "react-icons/fa";
 
 // Payment mode options — mirrors the PAYMENT_MODES list in PackageBooking.jsx
@@ -121,17 +129,9 @@ const PaxInformation = forwardRef(({
   searchParams,
   bookingData,
   updateData,
-  onPrev,
   onFinish,
   packageData,
   totalPrice,
-  // Component parts of `totalPrice` from computePackageTotal() (see
-  // packageTotal.js), supplied by the page that owns the maths. Only used to
-  // itemise the Order Summary's "Rate Split" so the operator can see the
-  // meal-plan add-on inside the selling price rather than having to trust a
-  // single lump sum. Optional — the split degrades to the old single row when
-  // it isn't passed.
-  priceBreakdown,
   // When set, the submit button performs an amendment (PUT) on the
   // existing booking instead of creating a new one (POST).
   editingBookingId,
@@ -139,6 +139,10 @@ const PaxInformation = forwardRef(({
   // forwarded to /book so the backend stamps "{parent}/{n}" — e.g.
   // amending GPKG-4 yields GPKG-4/1. Mirrors Hotel ADD NEW ITEM.
   parentBookingCode,
+  // Told true when the agent has too little credit AND "Allow Payment
+  // Gateway" is off, so PackageCheckout can disable its Confirm button
+  // (HotelBookingPage disables Confirm Booking in the same case).
+  onNoPaymentPathChange,
 }, ref) => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -164,7 +168,11 @@ const PaxInformation = forwardRef(({
   const [showGatewayModal, setShowGatewayModal] = useState(false);
   const [selectedGateway, setSelectedGateway] = useState("");
   const [insufficientAmount, setInsufficientAmount] = useState(0);
-  const [agentCardPaymentEnabled, setAgentCardPaymentEnabled] = useState(false);
+  // The agent's "Allow Payment Gateway" (Agent View). null while it loads.
+  const [agentCardPaymentEnabled, setAgentCardPaymentEnabled] = useState(null);
+  // Backend switch package.payment.card-via-gateway: "Card" always pays
+  // through the gateway. Off by default (Card then behaves as before).
+  const cardViaGateway = !!useFeatureFlag("packageCardViaGateway");
   // Live snapshot of the agent's available credit — powers the Order
   // Summary modal's derived Payment Mode label so it can honestly show
   // "Online Payment (CC Avenue)" the moment credit is short, instead of
@@ -182,6 +190,8 @@ const PaxInformation = forwardRef(({
       return;
     }
     let cancelled = false;
+    setAgentAvailableBalance(null);
+    setAgentCardPaymentEnabled(null);
     axiosInstance
       .get(`/api/agent-credit-limit/agent/${aId}`)
       .then((res) => {
@@ -192,8 +202,17 @@ const PaxInformation = forwardRef(({
             null,
         );
       })
-      .catch(() => {
-        if (!cancelled) setAgentAvailableBalance(null);
+      .catch((err) => {
+        if (cancelled) return;
+        // "Credit limit not found for agent ID …" = the agent has no credit
+        // account at all, so no credit to spend (the server's credit check
+        // says "insufficient" for it too). The agent module answers it as a
+        // 500 with that message. Any other error leaves the balance unknown.
+        const status = err?.response?.status;
+        const message = String(err?.response?.data?.message || "");
+        const noCreditAccount =
+          status === 404 || /credit limit not found/i.test(message);
+        setAgentAvailableBalance(noCreditAccount ? 0 : null);
       });
     axiosInstance
       .get(`/api/agent/${aId}`)
@@ -221,6 +240,66 @@ const PaxInformation = forwardRef(({
       hasHydratedTD.current = true;
     }
   }, [bookingData?.tourismDirham]);
+
+  // ── Mode of payment options (same three cases as HotelBookingPage) ────
+  //   1. Credit covers the payable total          → Credit Limit only
+  //   2. Short of credit + Allow Payment Gateway  → Card only (pays through
+  //      CC Avenue: the "Online Payment Required" / "Select Payment
+  //      Gateway" pop-ups on Confirm)
+  //   3. Short of credit, gateway not allowed     → no option; the booking
+  //      is blocked (red banner, Confirm disabled)
+  // "Allow Payment Gateway" is the agent's cardPaymentEnabled, set on Agent
+  // View. Payable = package total + Tourism Dirham, the same figure Order
+  // Summary shows and the Confirm-time credit check uses. While the balance
+  // or the switch is still loading (or the balance could not be read), and
+  // on an amendment (which charges nothing), both modes stay listed as
+  // before; Confirm still runs the server's credit check.
+  const checkoutPayable =
+    Number(totalPrice || 0) +
+    (tourismDirham !== "" && !isNaN(Number(tourismDirham))
+      ? Number(tourismDirham)
+      : 0);
+  const hasSufficientCredit =
+    agentAvailableBalance == null
+      ? null
+      : Number(agentAvailableBalance) >= checkoutPayable;
+  const paymentRuleApplies =
+    !editingBookingId &&
+    hasSufficientCredit !== null &&
+    (hasSufficientCredit === true || agentCardPaymentEnabled !== null);
+  const noPaymentPathAvailable =
+    paymentRuleApplies &&
+    hasSufficientCredit === false &&
+    agentCardPaymentEnabled === false;
+  const paymentModeOptions = !paymentRuleApplies
+    ? PAYMENT_MODES
+    : PAYMENT_MODES.filter((m) =>
+        hasSufficientCredit
+          ? m.value === "CREDIT"
+          : agentCardPaymentEnabled && m.value === "CARD",
+      );
+
+  // Keep the picked mode valid for the options on offer — when only one is
+  // left it is selected for the operator (HotelBookingPage does the same).
+  const pickedPaymentMode = bookingData?.programme?.modeOfPayment || "";
+  const onlyPaymentMode =
+    paymentRuleApplies && paymentModeOptions.length === 1
+      ? paymentModeOptions[0].value
+      : null;
+  useEffect(() => {
+    if (!onlyPaymentMode || pickedPaymentMode === onlyPaymentMode) return;
+    updateData((prev) => ({
+      ...prev,
+      programme: { ...prev.programme, modeOfPayment: onlyPaymentMode },
+    }));
+  }, [onlyPaymentMode, pickedPaymentMode, updateData]);
+
+  // Let PackageCheckout disable its Confirm button in case 3.
+  useEffect(() => {
+    if (typeof onNoPaymentPathChange === "function") {
+      onNoPaymentPathChange(noPaymentPathAvailable);
+    }
+  }, [noPaymentPathAvailable, onNoPaymentPathChange]);
 
   // Client location snapshot for the Booking History audit trail, resolved
   // once on this step and sent on the /book payload. Location comes from
@@ -575,6 +654,8 @@ const PaxInformation = forwardRef(({
   };
 
   const handleSubmitBooking = async () => {
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     try {
       setIsSubmitting(true);
 
@@ -588,6 +669,8 @@ const PaxInformation = forwardRef(({
         countryId: searchParams.destinationCountryId,
         cityId: searchParams.destinationCityId || "", // City ID from search or basic details
         travelDate: searchParams.travelDate,
+        // Lets the server's price check use the Hotels step's stay-overlap rule.
+        departureDate: searchParams.departureDate || null,
         packageCategory: searchParams.packageCategory,
         nativeCountry: searchParams.nativeCountry,
         // Booking History audit — client location (backend stamps the IP).
@@ -640,11 +723,31 @@ const PaxInformation = forwardRef(({
           hotels: (bookingData.selections.selectedHotels || []).map((h) => ({
             hotelId: h.hotelId,
             hotelName: h.hotelName,
+            // Room type the hotel was picked with on the Hotels step; saved
+            // on the booking and printed on the voucher, invoice and emails.
+            roomTypeId: h.roomTypeId ?? null,
+            roomTypeName: String(h.roomTypeName || "").trim() || null,
             selectedRate: h.totalRateWithMarkup,
             currency: h.currencyCode || "AED",
+            ...supplierPayloadFields(h),
           })),
           cab: null,
           activity: null,
+          // Meal plan picked under the hotel. Its price is already inside
+          // totalPrice; this tells the backend which plan it was (stored on
+          // the booking and used by the server-side price check).
+          mealPlan: bookingData.selections.selectedMealPlan?.mealPlan
+            ? {
+                mealPlanCode: bookingData.selections.selectedMealPlan.mealPlan,
+                mealPlanName:
+                  bookingData.selections.selectedMealPlan.label ||
+                  bookingData.selections.selectedMealPlan.mealPlan,
+                selectedRate: Number(
+                  bookingData.selections.selectedMealPlan.totalRateWithMarkup || 0,
+                ),
+                currency: "AED",
+              }
+            : null,
         },
         // Programme fields captured on the Hotels tab.
         checkInDate: bookingData.programme?.checkInDate || null,
@@ -682,6 +785,42 @@ const PaxInformation = forwardRef(({
       // Fails OPEN: any credit-check request error just proceeds to /book,
       // which still has its own IllegalArgumentException backstop, so the
       // operator is never trapped.
+      // "Card" + pay now, with the card-via-gateway switch on: go straight to
+      // the payment gateway (same picker as the insufficient-credit path),
+      // never the credit limit. Switch off: skipped, Card behaves as before.
+      const isCardMode = ["CARD", "CARD_PAYMENT"].includes(
+        String(payload.modeOfPayment || "").trim().toUpperCase(),
+      );
+      if (
+        cardViaGateway &&
+        isCardMode &&
+        !editingBookingId &&
+        payload.agentId &&
+        bookingData?.programme?.bookingConfirmation !== "Book Now & Voucher later"
+      ) {
+        const cardTotal =
+          Number(payload.totalPrice || 0) + Number(payload.tourismDirham || 0);
+        if (cardTotal > 0) {
+          const agentResp = await axiosInstance
+            .get(`/api/agent/${payload.agentId}`)
+            .catch(() => ({ data: { cardPaymentEnabled: false } }));
+          setShowSummary(false);
+          setIsSubmitting(false);
+          if (!agentResp?.data?.cardPaymentEnabled) {
+            toast.error(
+              "Card payment is not enabled for this agent. Please choose Credit Limit.",
+            );
+            return;
+          }
+          setPendingPayload(payload);
+          setInsufficientAmount(cardTotal);
+          setAgentCardPaymentEnabled(true);
+          setSelectedGateway("");
+          setShowGatewayModal(true);
+          return;
+        }
+      }
+
       if (!editingBookingId && payload.agentId) {
         const payableTotal =
           Number(payload.totalPrice || 0) + Number(payload.tourismDirham || 0);
@@ -792,6 +931,15 @@ const PaxInformation = forwardRef(({
       }
     } catch (error) {
       console.error("Booking submission error:", error);
+      // Request timed out (no reply from the server): the server may still be
+      // finishing the booking, so "Failed" would be wrong and invites a second,
+      // duplicate booking. Point the operator at the booking list instead.
+      // Any reply the server did send (low credit, refused price check, …) is
+      // shown exactly as before.
+      if (isRequestTimeout(error)) {
+        toast.error(BOOKING_STILL_PROCESSING_MESSAGE, { duration: 10000 });
+        return;
+      }
       toast.error(
         error.response?.data?.message ||
           "Failed to confirm booking. Please try again.",
@@ -814,6 +962,14 @@ const PaxInformation = forwardRef(({
   // → require bookingConfirmation → open the Terms & Conditions modal that
   // ultimately fires handleSubmitBooking).
   const triggerConfirmClick = () => {
+    // Case 3 above (no credit, gateway not allowed): stop before anything
+    // else, same as HotelBookingPage's Confirm Booking.
+    if (noPaymentPathAvailable) {
+      toast.error(
+        "Booking cannot be completed — no payment method available for this agent.",
+      );
+      return;
+    }
     if (!validatePaxData()) return;
     if (!bookingData?.programme?.modeOfPayment) {
       toast.error("Please select a mode of payment.");
@@ -827,7 +983,13 @@ const PaxInformation = forwardRef(({
     setShowTermsModal(true);
   };
 
-  useImperativeHandle(ref, () => ({ triggerConfirmClick }));
+  // getLeadTraveller lets PackageCheckout's Quotation PDF address the quote
+  // to the Lead-marked traveller (the same row /book uses as contactInfo).
+  // Read-only: returns the current row and changes no state.
+  useImperativeHandle(ref, () => ({
+    triggerConfirmClick,
+    getLeadTraveller: () => primary || null,
+  }));
 
   return (
     <div className="tab-pane-active">
@@ -1164,36 +1326,61 @@ const PaxInformation = forwardRef(({
           spec. Reads / writes bookingData.programme.modeOfPayment through
           the same updateData(prev => …) channel the Notes field uses, so
           the /book payload and the existing "no payment mode" gate at the
-          Confirm-booking step (see line ~806 below) keep working unchanged. */}
+          Confirm-booking step (see line ~806 below) keep working unchanged.
+          The options follow the selected agent's credit and "Allow Payment
+          Gateway" (paymentModeOptions above), as on HotelBookingPage. */}
       <Row className="g-3 mb-2">
-        <Col md={6}>
+        <Col md={noPaymentPathAvailable ? 12 : 6}>
           <Form.Group>
             <Form.Label className="booking-field-label">
               <FaCreditCard className="me-2 text-primary" />
               Mode of payment <span className="text-danger">*</span>
             </Form.Label>
-            <Form.Select
-              aria-label="Mode of payment"
-              value={bookingData?.programme?.modeOfPayment || ""}
-              disabled={isViewMode}
-              onChange={(e) => {
-                const val = e.target.value;
-                updateData((prev) => ({
-                  ...prev,
-                  programme: {
-                    ...prev.programme,
-                    modeOfPayment: val,
-                  },
-                }));
-              }}
-            >
-              <option value="">Select payment mode</option>
-              {PAYMENT_MODES.map((m) => (
-                <option key={m.value} value={m.value}>
-                  {m.label}
-                </option>
-              ))}
-            </Form.Select>
+            {noPaymentPathAvailable ? (
+              <Alert variant="danger" className="mb-0">
+                You do not have sufficient credit limit, and online card
+                payment is not enabled for your account. Therefore, this
+                booking cannot be completed. Please contact your account
+                manager or administrator to enable a payment method.
+              </Alert>
+            ) : (
+              <>
+                <Form.Select
+                  aria-label="Mode of payment"
+                  value={bookingData?.programme?.modeOfPayment || ""}
+                  disabled={isViewMode}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    updateData((prev) => ({
+                      ...prev,
+                      programme: {
+                        ...prev.programme,
+                        modeOfPayment: val,
+                      },
+                    }));
+                  }}
+                >
+                  {paymentModeOptions.length > 1 && (
+                    <option value="">Select payment mode</option>
+                  )}
+                  {paymentModeOptions.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </Form.Select>
+                {paymentRuleApplies &&
+                  hasSufficientCredit === false &&
+                  agentCardPaymentEnabled && (
+                    <div className="text-danger small mt-2 fw-semibold">
+                      {bookingData?.programme?.bookingConfirmation ===
+                      "Book Now & Voucher later"
+                        ? "Insufficient credit. Pay with credit card before time limit and reconfirm."
+                        : "Insufficient credit. Pay with credit card (CC Avenue) when you confirm."}
+                    </div>
+                  )}
+              </>
+            )}
           </Form.Group>
         </Col>
       </Row>
@@ -1204,15 +1391,10 @@ const PaxInformation = forwardRef(({
           Package Search page, exactly like HotelBookingPage's Guest Details
           grid follows the room occupancy. */}
 
-      <div className="sticky-nav-row d-flex justify-content-between">
-        <button className="btn-nav-prev" onClick={onPrev}>
-          ← Previous
-        </button>
-        {/* Confirm booking → button removed from here; PackageCheckout now
-            renders it in the right sidebar directly below the "Are you sure
-            you want to continue with the booking?" card. It triggers the
-            same triggerConfirmClick() flow via the ref exposed below. */}
-      </div>
+      {/* Page navigation lives on PackageCheckout: its Back button at the top
+          left, and Confirm booking in the right sidebar directly below the
+          "Are you sure you want to continue with the booking?" card. Confirm
+          triggers triggerConfirmClick() via the ref exposed below. */}
 
       {/* Terms & Conditions popup — gates the order-summary modal. */}
       <Modal
@@ -1326,7 +1508,7 @@ const PaxInformation = forwardRef(({
       {/* Order Summary Modal — laid out to match HotelBookingPage.jsx's
           "Confirm Your Booking" popup (red primary header, compact single
           bordered card body with dates / lead / cancellation / payment /
-          payable / rate-split / policies-accepted / review note, split
+          payable / total price / policies-accepted / review note, split
           Cancel + Confirm footer). Field mapping is package-appropriate:
           hotel name → package name, address → destination country,
           check-in / check-out → travel date + duration, rooms/nights →
@@ -1352,7 +1534,7 @@ const PaxInformation = forwardRef(({
             // Local helpers — kept inline so this modal has no external
             // dependency other than the props/state PaxInformation already
             // computes above.
-            const activeUserRole = localStorage.getItem("currentActiveRole");
+            const activeUserRole = sessionStorage.getItem("currentActiveRole");
             const formatPrice = (v) =>
               `AED ${Number(v || 0).toLocaleString("en-US", {
                 minimumFractionDigits: 2,
@@ -1362,7 +1544,7 @@ const PaxInformation = forwardRef(({
               tourismDirham !== "" && !isNaN(Number(tourismDirham))
                 ? Number(tourismDirham)
                 : 0;
-            const payableTotal = Number(totalPrice || 0) + tdNum; 
+            const payableTotal = Number(totalPrice || 0) + tdNum;
             // Derived Payment Mode label + badge colour for the Order
             // Summary — mirrors what the row will ACTUALLY be paid as, not
             // the raw picker value. Matches the detail view's
@@ -1524,6 +1706,12 @@ const PaxInformation = forwardRef(({
                         className="text-muted d-flex flex-wrap"
                         style={{ fontSize: "0.78rem", gap: "10px" }}
                       >
+                        {selectedHotel.roomTypeName && (
+                          <span className="d-inline-flex align-items-center">
+                            <FaBed className="me-1" />
+                            Room: {selectedHotel.roomTypeName}
+                          </span>
+                        )}
                         {selectedHotel.stateName && (
                           <span className="d-inline-flex align-items-center">
                             <FaMapMarkerAlt className="me-1" />
@@ -1746,57 +1934,28 @@ const PaxInformation = forwardRef(({
                 </Row>
 
                 <div className="mt-1 p-2 bg-white border rounded">
-                  <h6 className="fw-bold mb-1">Rate Split</h6>
-                  {/* Itemised components of the selling price. The
-                      accommodation row is the selected hotel's pax-scaled rate
-                      (or, if no hotel was picked, the package's own rate) —
-                      never both, they are the same PackageRates money. Meal
-                      plan / cab / activity are genuine extras and only appear
-                      when they carry a charge. */}
-                  {priceBreakdown && (
-                    <>
-                      <div className="d-flex justify-content-between text-muted small">
-                        <span>
-                          {priceBreakdown.hotelSelected
-                            ? "Accommodation"
-                            : "Package rate"}
-                        </span>
-                        <span>{formatPrice(priceBreakdown.accommodation)}</span>
-                      </div>
-                      {priceBreakdown.mealPlan > 0 && (
-                        <div className="d-flex justify-content-between text-muted small">
-                          <span>
-                            Meal plan
-                            {bookingData?.selections?.selectedMealPlan?.label
-                              ? ` (${bookingData.selections.selectedMealPlan.label})`
-                              : ""}
-                          </span>
-                          <span>{formatPrice(priceBreakdown.mealPlan)}</span>
-                        </div>
-                      )}
-                      {priceBreakdown.cab > 0 && (
-                        <div className="d-flex justify-content-between text-muted small">
-                          <span>Cab</span>
-                          <span>{formatPrice(priceBreakdown.cab)}</span>
-                        </div>
-                      )}
-                      {priceBreakdown.activity > 0 && (
-                        <div className="d-flex justify-content-between text-muted small">
-                          <span>Activity</span>
-                          <span>{formatPrice(priceBreakdown.activity)}</span>
-                        </div>
-                      )}
-                    </>
-                  )}
-                  <div className="d-flex justify-content-between">
-                    <span>AED</span>
-                    <span>{formatPrice(totalPrice)}</span>
-                  </div>
-                  {tdNum > 0 && (
+                  <h6 className="fw-bold mb-1">Total Price</h6>
+                  {/* The total only. A package never shows the price of its
+                      parts (hotel, meal plan, cab, activity); the picked meal
+                      plan is named without its price. Tourism Dirham is a tax
+                      on top of the package price, so it keeps its own line. */}
+                  {bookingData?.selections?.selectedMealPlan?.label && (
                     <div className="d-flex justify-content-between">
-                      <span>Tourism Dirhams</span>
-                      <span>{formatPrice(tdNum)}</span>
+                      <span>Meal Plan</span>
+                      <span>{bookingData.selections.selectedMealPlan.label}</span>
                     </div>
+                  )}
+                  {tdNum > 0 && (
+                    <>
+                      <div className="d-flex justify-content-between">
+                        <span>Package price</span>
+                        <span>{formatPrice(totalPrice)}</span>
+                      </div>
+                      <div className="d-flex justify-content-between">
+                        <span>Tourism Dirhams</span>
+                        <span>{formatPrice(tdNum)}</span>
+                      </div>
+                    </>
                   )}
                   <hr className="my-1" />
                   <div className="d-flex justify-content-between fw-bold">

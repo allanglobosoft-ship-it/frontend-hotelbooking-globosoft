@@ -25,6 +25,8 @@ import { useParams, useNavigate, useLocation } from "react-router-dom";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
+import { labelOfRate, refundLabelText, statusText, uaeToday } from "../../utils/refundLabel";
 import toast from "react-hot-toast";
 import {
   FaHistory, FaMapMarkerAlt, FaNetworkWired, FaCalendarAlt, FaClock,
@@ -35,6 +37,11 @@ import {
 // gov-employee detail picker renders identically to the hotel detail
 // picker.
 import "../../styles/HotelBookingPage.css";
+import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
 
 // Reverse-geocode browser coordinates to a readable address for the
 // Booking History audit trail. Tries OpenStreetMap Nominatim first
@@ -203,7 +210,15 @@ const formatTimeOnly = (dateStr) => {
 const InfoRow = ({ label, value }) => (
   <div style={{ marginBottom: 6 }}>
     <span style={INFO_LABEL}>{label}</span>
-    <span style={INFO_VALUE}>{value ?? "-"}</span>
+    {/* Empty text shows "-" too, like a missing value (Gov Employee fixes
+        2026-12-02: Passport No. / Agent LPO were blank). */}
+    <span style={INFO_VALUE}>
+      {value === null ||
+      value === undefined ||
+      (typeof value === "string" && value.trim() === "")
+        ? "-"
+        : value}
+    </span>
   </div>
 );
 
@@ -215,7 +230,7 @@ export default function GovEmployeeBookingDetailView() {
   // Role gate for admin-only actions — currently gates the "Send Email"
   // affordance inside the PDF preview modal. Matches HotelBookingPage's
   // convention.
-  const activeUserRole = localStorage.getItem("currentActiveRole");
+  const activeUserRole = sessionStorage.getItem("currentActiveRole");
   const isAdmin = String(activeUserRole || "").toUpperCase() === "ADMIN";
   const isSuperAdmin =
     String(activeUserRole || "").toUpperCase() === "SUPER_ADMIN";
@@ -232,11 +247,11 @@ export default function GovEmployeeBookingDetailView() {
   // currentActiveRole isn't set for single-role logins, so fall back to
   // userRole (same convention as HotelSearch.jsx). Visibility only — no
   // API/flow/permission change.
-  const activeRole = String(localStorage.getItem("currentActiveRole") || "")
+  const activeRole = String(sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
   const storedRoles = String(
-    localStorage.getItem("userRole") || "",
+    sessionStorage.getItem("userRole") || "",
   ).toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
@@ -408,12 +423,28 @@ export default function GovEmployeeBookingDetailView() {
     .replace(/\s+/g, "")
     .toUpperCase();
   const isCancelled = !!booking?.cancelled;
+  // Today's label for an open booking. A cancelled one keeps its stored status.
+  const refundWordsNow =
+    (!isCancelled && booking?.refundLabelText) || statusText(booking?.refundStatus);
   const isConfirmedOrLater =
     normalizedStatus === "CONFIRMED" ||
     normalizedStatus === "RECONFIRMED" ||
     normalizedStatus === "COMPLETED";
   // Final docs available once the booking is reconfirmed/completed.
   const showsFinalDocs = normalizedStatus === "RECONFIRMED" || normalizedStatus === "COMPLETED";
+
+  // Mirrors the docs-vs-proforma rule used across the app for the resend-mail
+  // preview: a still-tentative gov-employee booking (CONFIRMED / On Request)
+  // resends the Proforma Voucher; once ReConfirmed / Completed — or Cancelled
+  // — it resends the real Voucher.
+  const resendUsesFinalDoc =
+    isCancelled ||
+    normalizedStatus === "RECONFIRMED" ||
+    normalizedStatus === "COMPLETED";
+  const resendDocLabel = resendUsesFinalDoc
+    ? "Voucher"
+    : "Gov Employee Booking Proforma Voucher";
+  const resendDocType = resendUsesFinalDoc ? "VOUCHER" : "PROFORMA_VOUCHER";
 
   // On-Request flow mirror (degrades gracefully — gov-employee backend
   // does not currently expose roomStatus="On Request" or
@@ -427,33 +458,58 @@ export default function GovEmployeeBookingDetailView() {
     normalizedStatus === "CONFIRMED" &&
     !booking?.onRequestConfirmed;
 
-  // For a cancelled booking the doc variant (final vs proforma) and whether
-  // Agent Reference / Confirmation No. can be added are governed by the
-  // status the booking held BEFORE cancellation. Gov-employee backend may
-  // not expose cancelledFromStatus; missing values keep these branches
-  // inert.
-  const priorStatus = String(booking?.cancelledFromStatus || "")
-    .replace(/\s+/g, "")
-    .toUpperCase();
-  const cancelledShowsFinalDocs =
-    priorStatus === "RECONFIRMED" || priorStatus === "COMPLETED";
+  // For a cancelled booking, whether Agent Reference / Confirmation No. can be
+  // added is governed by the status the booking held BEFORE cancellation.
+  // Gov cancelled footer = Hotel (2026-12-02): the Gov backend sends no cancelledFromStatus, so
+  // this was always empty and both buttons refused on every cancelled booking.
+  // A Gov cancel keeps the confirmation status as it was, so that status is
+  // the one from before the cancel. An On Request booking not yet confirmed
+  // counts as On Request, as on the live row.
+  // Was: const priorStatus = String(booking?.cancelledFromStatus || "")
+  //   .replace(/\s+/g, "")
+  //   .toUpperCase();
+  const priorStatus = booking?.cancelledFromStatus
+    ? String(booking.cancelledFromStatus).replace(/\s+/g, "").toUpperCase()
+    : isOnRequestPending
+    ? "ONREQUEST"
+    : normalizedStatus;
+  // Gov cancelled footer = Hotel (2026-12-02): INVOICE only for every cancelled booking, so this is unused.
+  // const cancelledShowsFinalDocs =
+  //   priorStatus === "RECONFIRMED" || priorStatus === "COMPLETED";
   const cancelledFromConfirmedOrLater =
     priorStatus === "CONFIRMED" ||
     priorStatus === "RECONFIRMED" ||
     priorStatus === "COMPLETED";
 
+  // Agent cancelled footer = Hotel (2026-12-02): on a cancelled booking an agent login
+  // sees the same seven buttons as the Hotel page screenshot. CONFIRMATION NO.,
+  // BOOKING REMARK and NOTES used to be hidden from agents there. Set this to
+  // false to hide them from agents again. Saving a confirmation number is still
+  // refused for agents by the backend (operations team only).
+  // Agent cancelled footer = Hotel agent login (2026-12-04): the user's Hotel
+  // screenshot for an AGENT login shows only INVOICE, ADD AGENT REFERENCE,
+  // RESEND MAIL TO AGENT and HISTORY after cancel, so agents no longer see
+  // CONFIRMATION NO. / BOOKING REMARK / NOTES here either. Admin and staff
+  // logins keep all seven. Was: const AGENTS_SEE_FULL_CANCELLED_FOOTER = true;
+  const AGENTS_SEE_FULL_CANCELLED_FOOTER = false;
+  const showStaffButtonsWhenCancelled = !isAgentRole || AGENTS_SEE_FULL_CANCELLED_FOOTER;
+
   // Cancel button gate: cancellation isn't allowed once the stay has
   // started. Falls back to false (allow cancel) if the date is missing or
   // unparseable.
+  // Gov Employee deadline fixes (2026-12-02): judged on the UAE day, like the
+  // deadline, not in the browser's own time zone — locked from check-in day.
   const isPastCheckIn = (() => {
-    const raw = booking?.checkInDate;
-    if (!raw) return false;
-    const checkIn = new Date(
-      String(raw).includes("T") ? raw : `${raw}T00:00:00`,
-    );
-    if (isNaN(checkIn.getTime())) return false;
-    return new Date().getTime() > checkIn.getTime();
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(booking?.checkInDate || ""));
+    if (!m) return false;
+    const checkInDay = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return uaeToday().getTime() >= checkInDay.getTime();
   })();
+
+  // Gov Employee deadline fixes (2026-12-02): the server says when the
+  // deadline has closed a booking that was waiting for its Reconfirm. The
+  // button is locked then; the booking is cancelled automatically.
+  const reconfirmDeadlinePassed = !!booking?.reconfirmDeadlinePassed;
 
   // Mirror BookingDetailedView's StatusBadge colour language.
   const statusColor = (() => {
@@ -596,6 +652,14 @@ export default function GovEmployeeBookingDetailView() {
   };
 
   const cancelBooking = async () => {
+    // Cancel reason mandatory (2026-12-02): same as the Hotel and Day Stay
+    // pages. The button is already disabled without a reason; this guards
+    // any other way to submit (Enter key, a programmatic call).
+    const reason = (cancellationReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     try {
       setCancellingBooking(true);
       const res = await axiosInstance.delete(`/api/gov-employee-booking/${id}`, {
@@ -604,7 +668,9 @@ export default function GovEmployeeBookingDetailView() {
         // and the IP-derived fallback also failed; the BE treats null as "no
         // capture" and the "Booking Cancelled" row renders "-".
         params: {
-          ...(cancellationReason ? { reason: cancellationReason } : {}),
+          // Cancel reason mandatory (2026-12-02) — was optional:
+          // ...(cancellationReason ? { reason: cancellationReason } : {}),
+          reason,
           bookingLocation: operatorLocation,
         },
       });
@@ -631,6 +697,8 @@ export default function GovEmployeeBookingDetailView() {
   // "On Request/Confirmed" and step 2 (and every other booking) on
   // ReConfirmed, and returns the step-appropriate message.
   const runReconfirm = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     try {
       setConfirmingBooking(true);
       const res = await axiosInstance.patch(
@@ -678,6 +746,8 @@ export default function GovEmployeeBookingDetailView() {
   // Missing agentId/amount or a credit-check API error fail OPEN to the
   // legacy direct reconfirm so the operator is never trapped.
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     const isDeferredCreditBooking = booking?.creditDeferred === true;
     const isOnRequestReconfirmStep = isOnRequestRoom && !isOnRequestPending;
     if (!isDeferredCreditBooking && !isOnRequestReconfirmStep) {
@@ -755,26 +825,21 @@ export default function GovEmployeeBookingDetailView() {
     navigate(location.pathname, { replace: true, state: {} });
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
       try {
         setConfirmingBooking(true);
         // Re-verify server-side before finalizing — never trust the
         // redirect's own query string alone.
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
+        // Waits out a "verifying" return (bank said paid, CC Avenue's
+        // status API not yet) instead of showing "Payment was not completed".
+        const outcome = await confirmCCAvenuePayment(
+          ccavenueOrderId,
+          ccavenueStatus,
         );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+        if (outcome !== CCAVENUE_OUTCOME.PAID) {
           return;
         }
         const response = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize-govemployee-reconfirm/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize-govemployee-reconfirm/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         if (response.data?.success) {
           toast.success(
@@ -903,7 +968,6 @@ export default function GovEmployeeBookingDetailView() {
     try {
       setSavingNote(true);
       const createdBy =
-        localStorage.getItem("UserName") ||
         sessionStorage.getItem("UserName") ||
         "unknown";
       const res = await axiosInstance.post(
@@ -976,6 +1040,35 @@ export default function GovEmployeeBookingDetailView() {
     }
   };
 
+  // Uploaded government ID. The preview endpoint needs the Bearer token,
+  // which a plain <a href> navigation never sends, so fetch it through
+  // axiosInstance and open the file as a blob URL in a new tab. It is asked
+  // for through the booking (not by file path), so the server checks that
+  // this login may open that booking.
+  const handleViewGovtId = async () => {
+    // Opened before the request so popup blockers treat it as a click.
+    const previewTab = window.open("", "_blank");
+    try {
+      const res = await axiosInstance.get(`/api/gov-employee-id-upload/booking/${id}`, {
+        responseType: "blob",
+      });
+      const blobUrl = URL.createObjectURL(res.data);
+      if (previewTab) {
+        previewTab.location.href = blobUrl;
+      } else {
+        window.open(blobUrl, "_blank");
+      }
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (e) {
+      if (previewTab) previewTab.close();
+      toast.error(
+        e.response?.status === 403
+          ? "You are not allowed to view this document."
+          : "Failed to open the uploaded ID",
+      );
+    }
+  };
+
   /**
    * Open the RESEND MAIL preview modal. Two parallel calls hydrate the
    * modal so the admin sees exactly what's about to go out:
@@ -999,7 +1092,7 @@ export default function GovEmployeeBookingDetailView() {
       const [docRes, agentRes] = await Promise.all([
         axiosInstance
           .get(`/api/gov-employee-booking/${id}/document`, {
-            params: { type: "VOUCHER" },
+            params: { type: resendDocType },
           })
           .catch(() => null),
         agentId
@@ -1271,7 +1364,7 @@ export default function GovEmployeeBookingDetailView() {
                           value={
                             booking.deadlineDate ? (
                               <span style={{ color: "#dc3545", fontWeight: 600 }}>
-                                {`${booking.deadlineDate.slice(0, 10)} 02:00 PM (UAE)`}
+                                {`${booking.deadlineDate.slice(0, 10)} 11:59 PM (UAE)`}
                               </span>
                             ) : (
                               "-"
@@ -1286,7 +1379,7 @@ export default function GovEmployeeBookingDetailView() {
                         {booking.confirmationNumber && (
                           <InfoRow label="Confirmation No." value={booking.confirmationNumber} />
                         )}
-                        <InfoRow label="Refund Status" value={booking.refundStatus} />
+                        <InfoRow label="Refund Status" value={refundWordsNow || null} />
                         <InfoRow
                           label="Payment Mode"
                           value={
@@ -1351,15 +1444,14 @@ export default function GovEmployeeBookingDetailView() {
                             label="Document"
                             value={
                               booking.govtIdFilePath ? (
-                                <a
-                                  href={`${axiosInstance.defaults.baseURL || ""}/api/gov-employee-id-upload/preview?path=${encodeURIComponent(
-                                    booking.govtIdFilePath,
-                                  )}`}
-                                  target="_blank"
-                                  rel="noreferrer"
+                                <Button
+                                  variant="link"
+                                  className="p-0 border-0 align-baseline"
+                                  style={{ fontSize: "inherit" }}
+                                  onClick={() => handleViewGovtId()}
                                 >
                                   {booking.govtIdFileName || "View uploaded ID"}
-                                </a>
+                                </Button>
                               ) : (
                                 "-"
                               )
@@ -1400,7 +1492,7 @@ export default function GovEmployeeBookingDetailView() {
                             <td>{r.mealPlan || "-"}</td>
                             <td>{r.adults || 0}</td>
                             <td>{r.children || 0}</td>
-                            <td>{r.nonRefundable ? "Non-Refundable" : "Flexible"}</td>
+                            <td>{refundLabelText(labelOfRate(r))}</td>
                             <td className="text-end">{money(r.rate)}</td>
                           </tr>
                         ))}
@@ -1468,9 +1560,11 @@ export default function GovEmployeeBookingDetailView() {
                 <div style={card}>
                   <div style={SECTION_HEADER}>Cancellation Policy</div>
                   <div style={{ padding: "12px 16px", fontSize: "0.82rem", color: "#333" }}>
-                    {String(booking.refundStatus || "").toLowerCase().includes("non")
-                      ? "Non-Refundable — this booking cannot be cancelled for a refund once confirmed."
-                      : "Flexible — cancellation is allowed per the hotel's refund terms."}
+                    {refundWordsNow === "Non Refundable"
+                      ? "Non Refundable — this booking cannot be cancelled for a refund once confirmed."
+                      : refundWordsNow === "Flexible - Partial"
+                        ? "Flexible - Partial — cancelling now keeps part of the booking under the hotel's refund terms."
+                        : "Flexible — cancellation is allowed per the hotel's refund terms."}
                     {isCancelled && booking.cancellationReason && (
                       <div className="text-danger mt-2">Cancelled — {booking.cancellationReason}</div>
                     )}
@@ -1518,12 +1612,101 @@ export default function GovEmployeeBookingDetailView() {
                 )}
 
                 {/* ── Action Buttons ──────────────────────────────────────
-                    Mirrors BookingDetailedView's layout: live bookings get
-                    the CONFIRM/RECONFIRM split (driven by isOnRequestPending),
-                    Proforma vs final docs (driven by showsFinalDocs), and
-                    Agent Reference / Confirmation No. guards. Cancelled
-                    bookings drop CANCEL and CONFIRM/RECONFIRM but keep
-                    every applicable read-only / docs action. */}
+                    Two rows, exactly like BookingDetailedView.
+                    Gov cancelled footer = Hotel (2026-12-02): a cancelled booking gets its own
+                    row, copied from the Hotel page: no ADD NEW ITEM / CANCEL /
+                    RECONFIRM, and the Invoice alone (no Voucher or Proforma
+                    pair). Live bookings get the CONFIRM/RECONFIRM split
+                    (driven by isOnRequestPending), Proforma vs final docs
+                    (driven by showsFinalDocs), and Agent Reference /
+                    Confirmation No. guards. */}
+                {isCancelled && (
+                  <div
+                    style={{
+                      marginBottom: "10px",
+                      display: "flex",
+                      gap: "8px",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    {/* Invoice only, for every cancelled booking, like the
+                        Hotel page's cancelled footer. */}
+                    <button
+                      style={BTN_INFO}
+                      disabled={generatingDocType === "COMPLETED"}
+                      onClick={() => handleDocument("COMPLETED", "Invoice")}
+                    >
+                      {generatingDocType === "COMPLETED" ? "GENERATING..." : "INVOICE"}
+                    </button>
+
+                    <button
+                      style={BTN_SKY}
+                      onClick={() => {
+                        if (!cancelledFromConfirmedOrLater) {
+                          toast.error(
+                            "Agent Reference can only be added once the booking is Confirmed or ReConfirmed.",
+                          );
+                          return;
+                        }
+                        openAgentRefModal();
+                      }}
+                    >
+                      ADD AGENT REFERENCE
+                    </button>
+
+                    {/* Agent cancelled footer = Hotel (2026-12-02): was !isAgentRole */}
+                    {showStaffButtonsWhenCancelled && (
+                      <button
+                        style={BTN_INDIGO}
+                        onClick={() => {
+                          if (!cancelledFromConfirmedOrLater) {
+                            toast.error(
+                              "Confirmation Number can only be added once the booking is Confirmed or ReConfirmed.",
+                            );
+                            return;
+                          }
+                          openConfirmationNoModal();
+                        }}
+                      >
+                        CONFIRMATION NO.
+                      </button>
+                    )}
+
+                    <button
+                      style={BTN_ORANGE}
+                      onClick={openResendMailModal}
+                      disabled={resendingMail || resendMailPreparing}
+                    >
+                      {resendingMail
+                        ? "SENDING..."
+                        : resendMailPreparing
+                        ? "LOADING..."
+                        : "RESEND MAIL TO AGENT"}
+                    </button>
+
+                    {/* Agent cancelled footer = Hotel (2026-12-02): was !isAgentRole */}
+                    {showStaffButtonsWhenCancelled && (
+                      <button style={BTN_ACCENT} onClick={openRemarkModal}>
+                        BOOKING REMARK
+                      </button>
+                    )}
+
+                    {/* Agent cancelled footer = Hotel (2026-12-02): was !isAgentRole */}
+                    {showStaffButtonsWhenCancelled && (
+                      <button style={BTN_NEUTRAL} onClick={openNotesModal}>
+                        NOTES
+                      </button>
+                    )}
+
+                    <button
+                      style={BTN_HISTORY}
+                      onClick={() => setShowHistoryModal(true)}
+                    >
+                      HISTORY
+                    </button>
+                  </div>
+                )}
+                {!isCancelled && (
                 <div style={{ marginBottom: "10px", display: "flex", gap: "8px", flexWrap: "wrap" }}>
                   <button
                     style={BTN_PRIMARY}
@@ -1560,13 +1743,19 @@ export default function GovEmployeeBookingDetailView() {
                       <button
                         style={{
                           ...(isOnRequestPending ? BTN_SUCCESS : BTN_TEAL),
-                          opacity: isPastCheckIn ? 0.55 : 1,
-                          cursor: isPastCheckIn ? "not-allowed" : "pointer",
+                          opacity:
+                            isPastCheckIn || reconfirmDeadlinePassed ? 0.55 : 1,
+                          cursor:
+                            isPastCheckIn || reconfirmDeadlinePassed
+                              ? "not-allowed"
+                              : "pointer",
                         }}
                         onClick={openConfirmModal}
-                        disabled={isPastCheckIn}
+                        disabled={isPastCheckIn || reconfirmDeadlinePassed}
                         title={
-                          isPastCheckIn
+                          reconfirmDeadlinePassed
+                            ? "The deadline has passed, so this booking can no longer be reconfirmed. It is cancelled automatically."
+                            : isPastCheckIn
                             ? (isOnRequestPending
                                 ? "Confirmation is not allowed after the check-in date."
                                 : "Reconfirmation is not allowed after the check-in date.")
@@ -1624,8 +1813,8 @@ export default function GovEmployeeBookingDetailView() {
                     </>
                   )}
 
-                  {/* Cancelled booking docs: pick the final or proforma pair
-                      based on the pre-cancellation status. */}
+                  {/* Gov cancelled footer = Hotel (2026-12-02): the cancelled docs moved to the
+                      cancelled row above (Invoice only). Was:
                   {isCancelled && cancelledShowsFinalDocs && (
                     <>
                       <button
@@ -1662,6 +1851,7 @@ export default function GovEmployeeBookingDetailView() {
                       </button>
                     </>
                   )}
+                  */}
 
                   {/* Add Agent Reference — guarded both for live (must be
                       Confirmed or later, not On-Request) and cancelled
@@ -1682,6 +1872,7 @@ export default function GovEmployeeBookingDetailView() {
                       ADD AGENT REFERENCE
                     </button>
                   )}
+                  {/* Gov cancelled footer = Hotel (2026-12-02): moved to the cancelled row above. Was:
                   {isCancelled && (
                     <button
                       style={BTN_SKY}
@@ -1698,6 +1889,7 @@ export default function GovEmployeeBookingDetailView() {
                       ADD AGENT REFERENCE
                     </button>
                   )}
+                  */}
 
                   {/* Confirmation No. — hidden from agents; same guard
                       pattern as Agent Reference. */}
@@ -1717,6 +1909,7 @@ export default function GovEmployeeBookingDetailView() {
                       CONFIRMATION NO.
                     </button>
                   )}
+                  {/* Gov cancelled footer = Hotel (2026-12-02): moved to the cancelled row above. Was:
                   {isCancelled && !isAgentRole && (
                     <button
                       style={BTN_INDIGO}
@@ -1733,6 +1926,7 @@ export default function GovEmployeeBookingDetailView() {
                       CONFIRMATION NO.
                     </button>
                   )}
+                  */}
 
                   <button
                     style={BTN_ORANGE}
@@ -1765,6 +1959,7 @@ export default function GovEmployeeBookingDetailView() {
                     HISTORY
                   </button>
                 </div>
+                )}
 
                 {/* ── Booking Date footer ─────────────────────────────── */}
                 <div
@@ -1790,8 +1985,11 @@ export default function GovEmployeeBookingDetailView() {
         </Modal.Header>
         <Modal.Body>
           <p className="text-muted small">
-            Are you sure you want to cancel this booking? Refundable bookings will have their agent
-            credit restored.
+            Are you sure you want to cancel this booking?{" "}
+            {booking?.refundAmountNow != null &&
+            Number(booking.refundAmountNow) < Number(booking.totalRate)
+              ? `Cancelling now keeps ${money(Number(booking.totalRate) - Number(booking.refundAmountNow))} as the cancellation charge.`
+              : "Refundable bookings will have their agent credit restored."}
           </p>
           {/* Informational only — booking value warning. Reuses the same
               money() helper used elsewhere on the page so the currency and
@@ -1816,22 +2014,37 @@ export default function GovEmployeeBookingDetailView() {
               </div>
             </div>
           )}
-          <Form.Group>
-            <Form.Label>Cancellation Reason (optional)</Form.Label>
+          {/* Cancel reason mandatory (2026-12-02) — was:
+              <Form.Label>Cancellation Reason (optional)</Form.Label> */}
+          <Form.Group controlId="govEmployeeCancellationReason">
+            <Form.Label>
+              Cancellation Reason <span className="text-danger">*</span>
+            </Form.Label>
             <Form.Control
               as="textarea"
               rows={3}
               value={cancellationReason}
               onChange={(e) => setCancellationReason(e.target.value)}
               placeholder="Reason for cancellation"
+              disabled={cancellingBooking}
+              isInvalid={!cancellationReason.trim()}
+              required
             />
+            <Form.Control.Feedback type="invalid">
+              Cancellation reason is required.
+            </Form.Control.Feedback>
           </Form.Group>
         </Modal.Body>
         <Modal.Footer>
           <Button variant="outline-secondary" onClick={() => setShowCancelModal(false)} disabled={cancellingBooking}>
             Close
           </Button>
-          <Button variant="danger" onClick={cancelBooking} disabled={cancellingBooking}>
+          <Button
+            variant="danger"
+            onClick={cancelBooking}
+            // Cancel reason mandatory (2026-12-02) — was: disabled={cancellingBooking}
+            disabled={cancellingBooking || !cancellationReason.trim()}
+          >
             {cancellingBooking ? <Spinner size="sm" /> : "Cancel Booking"}
           </Button>
         </Modal.Footer>
@@ -2718,7 +2931,7 @@ export default function GovEmployeeBookingDetailView() {
       >
         <Modal.Header closeButton={!resendingMail}>
           <Modal.Title style={{ fontSize: "1rem", fontWeight: 700 }}>
-            Resend Voucher to Agent
+            Resend {resendDocLabel} to Agent
             {booking?.bookingCode ? ` — ${booking.bookingCode}` : ""}
           </Modal.Title>
         </Modal.Header>
@@ -2727,14 +2940,14 @@ export default function GovEmployeeBookingDetailView() {
             <div className="d-flex align-items-center justify-content-center h-100">
               <Spinner animation="border" variant="primary" />
               <span className="ms-2 text-muted">
-                Preparing voucher attachment…
+                Preparing {resendDocLabel.toLowerCase()} attachment…
               </span>
             </div>
           ) : resendMailPdfUrl ? (
             <iframe
               key={resendMailPdfUrl}
               src={resendMailPdfUrl}
-              title="Voucher preview"
+              title={`${resendDocLabel} preview`}
               style={{
                 width: "100%",
                 height: "100%",

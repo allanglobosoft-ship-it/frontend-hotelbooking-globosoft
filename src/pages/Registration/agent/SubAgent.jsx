@@ -8,6 +8,7 @@ import Swal from "sweetalert2";
 import { FaEdit, FaTrash, FaPlus, FaSearch, FaChevronDown, FaUndo, FaTimes, FaCheck, FaSignInAlt, FaCreditCard, FaEye, FaEyeSlash, FaToggleOn, FaToggleOff } from "react-icons/fa";
 import { formatDateTimeDisplay } from "../../../utils/dateUtils";
 import AgentSelect from "../../../components/AgentSelect";
+import { escapeHtml } from "../../../utils/safeHtml";
 
 // Searchable Select Component for large lists
 const SearchableSelect = ({ label, name, value, options, onChange, placeholder, onSearch, isLoading, error, required }) => {
@@ -35,7 +36,7 @@ const SearchableSelect = ({ label, name, value, options, onChange, placeholder, 
 
   return (
     <Form.Group className="mb-3" ref={dropdownRef}>
-      <Form.Label className="small fw-bold">{required && <span className="text-danger">* </span>}{label}</Form.Label>
+      <Form.Label className="form-label-custom">{label}{required && <span className="text-danger"> *</span>}</Form.Label>
       <div className="position-relative">
         <div 
           className={`form-select ${error ? 'is-invalid' : ''}`}
@@ -128,6 +129,14 @@ const sortMarkupTypesByPercentage = (items = []) => {
     return String(a?.name || "").localeCompare(String(b?.name || ""));
   });
 };
+
+// The Login Details modal only offers the SUB_AGENT role (see the dropdown
+// below). Match it tolerantly — trim, upper-case, and treat spaces / hyphens
+// as underscores — so a row saved as "Sub Agent" or "SUB-AGENT" through the
+// User Roles master still resolves instead of leaving the dropdown empty.
+const normalizeRoleName = (name) =>
+  String(name || "").trim().toUpperCase().replace(/[\s-]+/g, "_");
+const isSubAgentRole = (role) => normalizeRoleName(role?.roleName) === "SUB_AGENT";
 
 export default function SubAgent() {
   const [items, setItems] = useState([]);
@@ -245,7 +254,7 @@ export default function SubAgent() {
     mainAgentId: ""
   };
 
-  const mainAgentName = localStorage.getItem("UserName") || "";
+  const mainAgentName = sessionStorage.getItem("UserName") || "";
 
   // A sub agent always belongs to a main agent. An AGENT login owns the sub
   // agents it creates, so the backend resolves the parent from the JWT and the
@@ -253,18 +262,23 @@ export default function SubAgent() {
   // own (an admin's user_accounts.user_id is null), so it must pick the parent
   // explicitly — without it the backend cannot resolve an owner at all.
   // Role resolution mirrors Sidebar.jsx.
-  const storedRoles = (localStorage.getItem("userRole") || "")
+  const storedRoles = (sessionStorage.getItem("userRole") || "")
     .split(",")
     .map((r) => r.trim().toLowerCase())
     .filter(Boolean);
   const activeRole =
-    (localStorage.getItem("currentActiveRole") || "").toLowerCase() ||
+    (sessionStorage.getItem("currentActiveRole") || "").toLowerCase() ||
     storedRoles[0] ||
     "";
   const isAgentLogin = activeRole === "agent";
 
   const [formData, setFormData] = useState(initialFormState);
   const [validationErrors, setValidationErrors] = useState({});
+  // Company(Agent) column sort: "asc" = A→Z (default), "desc" = Z→A.
+  const [companySortDir, setCompanySortDir] = useState("asc");
+  // Client-side pagination over the filtered + sorted list.
+  const [pageSize, setPageSize] = useState(10);
+  const [currentPage, setCurrentPage] = useState(1);
 
   // ─── Data Fetching ──────────────────────────────────────────────────────────
 
@@ -344,6 +358,20 @@ export default function SubAgent() {
     }
   };
 
+  // Returns the roles master, re-fetching it when the mount-time load left
+  // it empty. Keeps state in sync so the dropdown re-renders with the list.
+  const ensureRolesLoaded = async () => {
+    if (rolesList.length > 0) return rolesList;
+    try {
+      const res = await axiosInstance.get("/api/userRoles");
+      const list = Array.isArray(res.data) ? res.data : [];
+      setRolesList(list);
+      return list;
+    } catch (err) {
+      return rolesList;
+    }
+  };
+
   // Main agents to choose an owner from. Only an admin/staff login needs this —
   // an agent login is always its own sub agents' parent.
   const fetchAgents = async () => {
@@ -361,7 +389,7 @@ export default function SubAgent() {
   // empty rather than blocking registration (currency is optional on submit).
   const resolveMainAgentCurrency = async () => {
     try {
-      const uname = localStorage.getItem("UserName");
+      const uname = sessionStorage.getItem("UserName");
       if (!uname) return;
       const prof = await axiosInstance.get(`/api/personalProfile/${uname}`);
       const agentId = prof?.data?.id;
@@ -530,7 +558,12 @@ export default function SubAgent() {
       String(item.status || "").trim().toLowerCase() !== "inactive";
     const nextLabel = isActive ? "Inactive" : "Active";
     Swal.fire({
-      title: `Set ${item.companyName || "this sub agent"} to ${nextLabel}?`,
+      titleText: `Set ${item.companyName || "this sub agent"} to ${nextLabel}?`,
+      // Inactive switches the sub agent's login off (backend sets
+      // user_accounts.active). Bookings and history are kept.
+      text: isActive
+        ? "The sub agent will be signed out and will not be able to log in or make bookings until set Active again. Existing bookings are not affected."
+        : "The sub agent will be able to log in and make bookings again.",
       icon: "warning",
       showCancelButton: true,
       reverseButtons: true,
@@ -546,7 +579,8 @@ export default function SubAgent() {
         toast.success(`Sub Agent set to ${nextLabel}`);
         fetchSubAgents();
       } catch (err) {
-        toast.error("Failed to update status");
+        // e.g. "The main agent … is Inactive. Set the main agent Active first."
+        toast.error(err.response?.data?.message || "Failed to update status");
       }
     });
   };
@@ -611,11 +645,17 @@ export default function SubAgent() {
     setShowPassword(false);
     setShowRePassword(false);
 
+    // The roles master is normally loaded on mount, but if that request
+    // failed (or hasn't finished yet) the modal would open with an empty
+    // dropdown and no AGENT id for the lookup below — retry here so a single
+    // failed mount fetch doesn't block issuing credentials for the session.
+    const roles = await ensureRolesLoaded();
+
     try {
       // Scope the check to the AGENT user type so entities of other types that
       // share the same numeric id don't resolve to this agent's account (the
       // backend keys user_accounts by user_id + user_type_id).
-      const agentRole = rolesList.find((r) => r.roleName === "AGENT");
+      const agentRole = roles.find((r) => r.roleName === "AGENT");
       // subUserType=SUB_AGENT keeps this from returning a MAIN-agent /
       // SUB_USER row that happens to share the same numeric id.
       const checkUrl = agentRole
@@ -661,6 +701,10 @@ export default function SubAgent() {
           userName: `${loginFormData.username}.${mainAgentName}`,
           password: loginFormData.password,
           userRoleIds: loginFormData.userroles,
+          // Tells the backend this id is a sub agent (ids overlap with main
+          // agents), so the login is tagged SUB_AGENT, emailed to the sub
+          // agent, and created inactive if the sub agent is Inactive.
+          subAgent: true,
         };
 
         const response = await axiosInstance.post("/auth/register", loginPayload);
@@ -946,7 +990,7 @@ export default function SubAgent() {
   const handleDeleteTempCredit = (row) => {
     Swal.fire({
       title: "Delete this temporary credit limit?",
-      html: `Amount: <b>${row.amount}</b><br/>This removes it immediately — it will no longer count toward the sub agent's available credit.`,
+      html: `Amount: <b>${escapeHtml(row.amount)}</b><br/>This removes it immediately — it will no longer count toward the sub agent's available credit.`,
       icon: "warning",
       showCancelButton: true,
       confirmButtonColor: "#d33",
@@ -1075,13 +1119,46 @@ export default function SubAgent() {
     return name ? `${code} - ${name}` : code || `#${mainAgentCurrency.id}`;
   };
 
-  const filteredItems = items.filter(item =>
-    item.companyName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    item.firstName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    item.lastName?.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  // Only the SUB_AGENT role is offered in the Login Details modal.
+  const selectableRoles = rolesList.filter(isSubAgentRole);
 
-  const selectStyle = { 
+  // Sorted by Company(Agent) name, case-insensitive. `numeric` keeps
+  // "Test2" before "Test10"; id breaks ties so equal names keep a stable order.
+  const filteredItems = items
+    .filter(item =>
+      item.companyName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      item.firstName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      item.lastName?.toLowerCase().includes(searchTerm.toLowerCase())
+    )
+    .sort((a, b) => {
+      const byName = String(a.companyName || "").localeCompare(
+        String(b.companyName || ""),
+        undefined,
+        { sensitivity: "base", numeric: true }
+      );
+      const result = byName !== 0 ? byName : (a.id ?? 0) - (b.id ?? 0);
+      return companySortDir === "asc" ? result : -result;
+    });
+
+  // Clamp the page so deleting the last row on the last page (or a search
+  // that narrows the list) never leaves the table on an empty page.
+  const totalEntries = filteredItems.length;
+  const totalPages = Math.max(1, Math.ceil(totalEntries / pageSize));
+  const activePage = Math.min(Math.max(currentPage, 1), totalPages);
+  const pageStart = (activePage - 1) * pageSize;
+  const pagedItems = filteredItems.slice(pageStart, pageStart + pageSize);
+
+  // Page buttons: first, last, and the current page ±1, with "…" for gaps.
+  const pageButtons = [];
+  for (let p = 1; p <= totalPages; p++) {
+    if (p === 1 || p === totalPages || Math.abs(p - activePage) <= 1) {
+      pageButtons.push(p);
+    } else if (pageButtons[pageButtons.length - 1] !== "…") {
+      pageButtons.push("…");
+    }
+  }
+
+  const selectStyle = {
     appearance: 'none', 
     backgroundImage: 'url("data:image/svg+xml,%3csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 16 16\'%3e%3cpath fill=\'none\' stroke=\'%23343a40\' stroke-linecap=\'round\' stroke-linejoin=\'round\' stroke-width=\'2\' d=\'m2 5 6 6 6-6\'/%3e%3c/svg%3e")', 
     backgroundRepeat: 'no-repeat', 
@@ -1115,10 +1192,18 @@ export default function SubAgent() {
                <div className="p-3 bg-light border-bottom d-flex justify-content-between align-items-center">
                 <div className="d-flex align-items-center gap-2">
                   <span className="small text-muted">Display</span>
-                  <Form.Select size="sm" style={{ width: '70px' }}>
-                    <option>10</option>
-                    <option>25</option>
-                    <option>50</option>
+                  <Form.Select
+                    size="sm"
+                    style={{ width: '70px' }}
+                    value={pageSize}
+                    onChange={(e) => {
+                      setPageSize(Number(e.target.value));
+                      setCurrentPage(1);
+                    }}
+                  >
+                    <option value={10}>10</option>
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
                   </Form.Select>
                   <span className="small text-muted">records</span>
                 </div>
@@ -1127,8 +1212,11 @@ export default function SubAgent() {
                   <Form.Control 
                     size="sm" 
                     type="text" 
-                    value={searchTerm} 
-                    onChange={(e) => setSearchTerm(e.target.value)} 
+                    value={searchTerm}
+                    onChange={(e) => {
+                      setSearchTerm(e.target.value);
+                      setCurrentPage(1);
+                    }}
                     style={{ width: '200px' }}
                   />
                 </div>
@@ -1137,7 +1225,35 @@ export default function SubAgent() {
                 <thead style={{ backgroundColor: '#2d3e50', color: 'white' }}>
                   <tr>
                     <th className="ps-4 py-2 small">S.N</th>
-                    <th className="py-2 small">Company(Agent)</th>
+                    <th
+                      className="py-2 small"
+                      role="button"
+                      tabIndex={0}
+                      aria-sort={companySortDir === "asc" ? "ascending" : "descending"}
+                      style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
+                      onClick={() => {
+                        setCompanySortDir((dir) => (dir === "asc" ? "desc" : "asc"));
+                        setCurrentPage(1);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          e.currentTarget.click();
+                        }
+                      }}
+                      title={
+                        companySortDir === "asc"
+                          ? "Sorted A to Z — click to sort Z to A"
+                          : "Sorted Z to A — click to sort A to Z"
+                      }
+                    >
+                      <span className="d-inline-flex align-items-center gap-1">
+                        Company(Agent)
+                        <span aria-hidden="true">
+                          {companySortDir === "asc" ? "▲" : "▼"}
+                        </span>
+                      </span>
+                    </th>
                     <th className="py-2 small">Contact</th>
                     <th className="py-2 small">Email</th>
                     <th className="py-2 small">Country</th>
@@ -1152,10 +1268,10 @@ export default function SubAgent() {
                         <Spinner animation="border" variant="primary" size="sm" />
                       </td>
                     </tr>
-                  ) : filteredItems.length > 0 ? (
-                    filteredItems.map((item, idx) => (
+                  ) : pagedItems.length > 0 ? (
+                    pagedItems.map((item, idx) => (
                       <tr key={item.id} className="small">
-                        <td className="ps-4">{idx + 1}</td>
+                        <td className="ps-4">{pageStart + idx + 1}</td>
                         <td className="fw-bold text-primary">{item.companyName}</td>
                         <td>{item.firstName} {item.lastName}</td>
                         <td>{item.personalEmail}</td>
@@ -1207,18 +1323,23 @@ export default function SubAgent() {
                                 </Button>
                               );
                             })()}
-                            {/* Delete hidden by request — handler retained for
-                                future use; sub-agents are managed via status. */}
-                            {false && (
-                              <Button
-                                variant="outline-danger"
-                                size="sm"
-                                className="d-flex align-items-center gap-1"
-                                onClick={() => handleDelete(item.id)}
-                              >
-                                <FaTrash /> Delete
-                              </Button>
-                            )}
+                            {/* Delete — permanently removes the sub-agent
+                                row. The existing handleDelete() function
+                                already fires a Swal confirmation and calls
+                                DELETE /api/sub-agent/{id}. Prefer the
+                                Active/Inactive toggle above whenever the
+                                sub-agent has bookings, invoices, or credit
+                                history — the DB refuses hard-delete on
+                                rows with linked records, and handleDelete
+                                surfaces that error via toast.error. */}
+                            <Button
+                              variant="outline-danger"
+                              size="sm"
+                              className="d-flex align-items-center gap-1"
+                              onClick={() => handleDelete(item.id)}
+                            >
+                              <FaTrash /> Delete
+                            </Button>
                           </div>
                         </td>
                       </tr>
@@ -1231,11 +1352,43 @@ export default function SubAgent() {
                 </tbody>
               </Table>
               <div className="p-3 bg-light border-top d-flex justify-content-between align-items-center small text-muted">
-                <div>Showing 1 to {filteredItems.length} of {items.length} entries</div>
+                <div>
+                  Showing {totalEntries === 0 ? 0 : pageStart + 1} to{" "}
+                  {pageStart + pagedItems.length} of {totalEntries} entries
+                  {totalEntries !== items.length && ` (filtered from ${items.length} total entries)`}
+                </div>
                 <div className="d-flex gap-1">
-                  <Button variant="outline-secondary" size="sm" disabled>Previous</Button>
-                  <Button variant="primary" size="sm">1</Button>
-                  <Button variant="outline-secondary" size="sm" disabled>Next</Button>
+                  <Button
+                    variant="outline-secondary"
+                    size="sm"
+                    disabled={activePage <= 1}
+                    onClick={() => setCurrentPage(activePage - 1)}
+                  >
+                    Previous
+                  </Button>
+                  {pageButtons.map((p, i) =>
+                    p === "…" ? (
+                      <span key={`gap-${i}`} className="px-1 align-self-center">…</span>
+                    ) : (
+                      <Button
+                        key={p}
+                        variant={p === activePage ? "primary" : "outline-secondary"}
+                        size="sm"
+                        aria-current={p === activePage ? "page" : undefined}
+                        onClick={() => setCurrentPage(p)}
+                      >
+                        {p}
+                      </Button>
+                    )
+                  )}
+                  <Button
+                    variant="outline-secondary"
+                    size="sm"
+                    disabled={activePage >= totalPages}
+                    onClick={() => setCurrentPage(activePage + 1)}
+                  >
+                    Next
+                  </Button>
                 </div>
               </div>
             </Card.Body>
@@ -1296,7 +1449,7 @@ export default function SubAgent() {
                         <Col md={12}>
                           <Form.Group>
                             <Form.Label className="form-label-custom">
-                              <span className="text-danger">* </span>Main Agent
+                              Main Agent <span className="text-danger">*</span>
                             </Form.Label>
                             <AgentSelect
                               agents={agents}
@@ -1317,7 +1470,7 @@ export default function SubAgent() {
                       )}
                       <Col md={4}>
                         <Form.Group>
-                          <Form.Label className="form-label-custom"><span className="text-danger">* </span>Company Name</Form.Label>
+                          <Form.Label className="form-label-custom">Company Name <span className="text-danger">*</span></Form.Label>
                           <Form.Control 
                             name="companyName" 
                             value={formData.companyName} 
@@ -1329,7 +1482,7 @@ export default function SubAgent() {
                       </Col>
                       <Col md={4}>
                         <Form.Group>
-                          <Form.Label className="form-label-custom"><span className="text-danger">* </span>Business Type</Form.Label>
+                          <Form.Label className="form-label-custom">Business Type <span className="text-danger">*</span></Form.Label>
                           <Form.Control 
                             name="businessType" 
                             value={formData.businessType} 
@@ -1341,7 +1494,7 @@ export default function SubAgent() {
                       </Col>
                       <Col md={4}>
                         <Form.Group>
-                          <Form.Label className="form-label-custom"><span className="text-danger">* </span>Company Type</Form.Label>
+                          <Form.Label className="form-label-custom">Company Type <span className="text-danger">*</span></Form.Label>
                           <Form.Select 
                             name="agentCategoryId" 
                             value={formData.agentCategoryId} 
@@ -1356,7 +1509,7 @@ export default function SubAgent() {
                       </Col>
                       <Col md={4}>
                         <Form.Group>
-                          <Form.Label className="form-label-custom"><span className="text-danger">* </span>Company Code</Form.Label>
+                          <Form.Label className="form-label-custom">Company Code <span className="text-danger">*</span></Form.Label>
                           <Form.Control 
                             name="companyCode" 
                             value={formData.companyCode} 
@@ -1367,7 +1520,7 @@ export default function SubAgent() {
                       </Col>
                       <Col md={4}>
                         <Form.Group>
-                          <Form.Label className="form-label-custom"><span className="text-danger">* </span>Authorized person - First Name</Form.Label>
+                          <Form.Label className="form-label-custom">Authorized person - First Name <span className="text-danger">*</span></Form.Label>
                           <Form.Control 
                             name="firstName" 
                             value={formData.firstName} 
@@ -1379,7 +1532,7 @@ export default function SubAgent() {
                       </Col>
                       <Col md={4}>
                         <Form.Group>
-                          <Form.Label className="form-label-custom"><span className="text-danger">* </span>Authorized person - Last Name</Form.Label>
+                          <Form.Label className="form-label-custom">Authorized person - Last Name <span className="text-danger">*</span></Form.Label>
                           <Form.Control 
                             name="lastName" 
                             value={formData.lastName} 
@@ -1400,7 +1553,7 @@ export default function SubAgent() {
                         <Row className="g-3">
                           <Col md={4}>
                             <Form.Group>
-                              <Form.Label className="form-label-custom"><span className="text-danger">* </span>Agent Email</Form.Label>
+                              <Form.Label className="form-label-custom">Agent Email <span className="text-danger">*</span></Form.Label>
                               <Form.Control 
                                 name="personalEmail" 
                                 type="email"
@@ -1424,7 +1577,7 @@ export default function SubAgent() {
                           </Col>
                           <Col md={4}>
                             <Form.Group>
-                              <Form.Label className="form-label-custom"><span className="text-danger">* </span>Mobile Number</Form.Label>
+                              <Form.Label className="form-label-custom">Mobile Number <span className="text-danger">*</span></Form.Label>
                               <Form.Control 
                                 name="mobileNumber" 
                                 value={formData.mobileNumber} 
@@ -1483,7 +1636,7 @@ export default function SubAgent() {
                           </Col>
                           <Col md={4}>
                              <Form.Group className="mb-3">
-                              <Form.Label className="form-label-custom"><span className="text-danger">* </span>City</Form.Label>
+                              <Form.Label className="form-label-custom">City <span className="text-danger">*</span></Form.Label>
                               <Form.Select
                                 name="provinceId"
                                 value={formData.provinceId} 
@@ -1499,7 +1652,7 @@ export default function SubAgent() {
                           </Col>
                           <Col md={4}>
                              <Form.Group className="mb-3">
-                              <Form.Label className="form-label-custom"><span className="text-danger">* </span>Location</Form.Label>
+                              <Form.Label className="form-label-custom">Location <span className="text-danger">*</span></Form.Label>
                               <Form.Select
                                 name="placeId"
                                 value={formData.placeId} 
@@ -1515,7 +1668,7 @@ export default function SubAgent() {
                           </Col>
                           <Col md={12}>
                             <Form.Group>
-                              <Form.Label className="form-label-custom"><span className="text-danger">* </span>Address</Form.Label>
+                              <Form.Label className="form-label-custom">Address <span className="text-danger">*</span></Form.Label>
                               <Form.Control 
                                 as="textarea" 
                                 rows={3} 
@@ -1536,7 +1689,7 @@ export default function SubAgent() {
                       <div className="custom-fieldset h-100">
                         <div className="custom-legend">Settings</div>
                         <Form.Group className="mb-3">
-                          <Form.Label className="form-label-custom"><span className="text-danger">* </span>Markup Type</Form.Label>
+                          <Form.Label className="form-label-custom">Markup Type <span className="text-danger">*</span></Form.Label>
                           <Form.Select 
                             name="markup" 
                             value={formData.markup} 
@@ -1585,7 +1738,7 @@ export default function SubAgent() {
                           </div>
                         </Form.Group>
                         <Form.Group className="mb-3">
-                          <Form.Label className="form-label-custom"><span className="text-danger">* </span>Status</Form.Label>
+                          <Form.Label className="form-label-custom">Status <span className="text-danger">*</span></Form.Label>
                           <Form.Select 
                             name="status" 
                             value={formData.status} 
@@ -1706,11 +1859,23 @@ export default function SubAgent() {
                       {/* Sub-agent creation page — the only meaningful role
                           here is SUB_AGENT, so hide every other option to
                           prevent operators from picking the wrong bucket. */}
-                      {rolesList.filter(r => r.roleName === "SUB_AGENT").map(role => (
-                        <div key={role.id} className="p-2 cursor-pointer hover-bg-light" onClick={() => toggleRole(role.id)} onMouseEnter={e => e.target.style.backgroundColor='#f8f9fa'} onMouseLeave={e => e.target.style.backgroundColor=''}>
-                          {role.roleName}
+                      {selectableRoles.length > 0 ? (
+                        selectableRoles.map(role => (
+                          <div key={role.id} className="p-2 cursor-pointer hover-bg-light" onClick={() => toggleRole(role.id)} onMouseEnter={e => e.target.style.backgroundColor='#f8f9fa'} onMouseLeave={e => e.target.style.backgroundColor=''}>
+                            {role.roleName}
+                          </div>
+                        ))
+                      ) : (
+                        // Without this the dropdown opens as an empty strip and
+                        // looks broken. The SUB_AGENT row is seeded by the backend
+                        // (SubAccountRoleSeeder) but can be missing on a database
+                        // that predates it — say so instead of staying silent.
+                        <div className="p-2 text-muted small">
+                          {rolesList.length === 0
+                            ? "Could not load user roles. Close this dialog and try again."
+                            : "The SUB_AGENT role is not configured. Ask an administrator to add it under Manage Masters → Roles."}
                         </div>
-                      ))}
+                      )}
                     </div>
                   )}
                   {loginErrors.userroles && <div className="text-danger small">{loginErrors.userroles}</div>}
@@ -1778,7 +1943,7 @@ export default function SubAgent() {
                     <Col md={6}>
                       <Form.Group className="mb-3">
                         <Form.Label>
-                          <span className="text-danger">*</span>Add Credit Limit
+                          Add Credit Limit <span className="text-danger">*</span>
                         </Form.Label>
                         <Form.Control
                           type="number"
@@ -1841,10 +2006,10 @@ export default function SubAgent() {
                       <Col md={6}>
                         <Form.Group className="mb-3">
                           <Form.Label>
-                            <span className="text-danger">*</span>
                             {creditAdjustDirection === "reduce"
                               ? "Reduce Credit Limit By"
                               : "Add-on Credit Limit"}
+                            <span className="text-danger"> *</span>
                           </Form.Label>
                           <Form.Control
                             type="number"
@@ -1868,7 +2033,7 @@ export default function SubAgent() {
                       <Col md={6}>
                         <Form.Group className="mb-3">
                           <Form.Label>
-                            <span className="text-danger">*</span>Remarks
+                            Remarks <span className="text-danger">*</span>
                           </Form.Label>
                           <Form.Control
                             as="textarea"
@@ -1965,7 +2130,7 @@ export default function SubAgent() {
                           <Col md={6}>
                             <Form.Group className="mb-3">
                               <Form.Label>
-                                <span className="text-danger">*</span>Temporary Credit Limit Amount
+                                Temporary Credit Limit Amount <span className="text-danger">*</span>
                               </Form.Label>
                               <Form.Control
                                 type="number"
@@ -1997,7 +2162,7 @@ export default function SubAgent() {
                           <Col md={6}>
                             <Form.Group className="mb-3">
                               <Form.Label>
-                                <span className="text-danger">*</span>Start Date &amp; Time
+                                Start Date &amp; Time <span className="text-danger">*</span>
                               </Form.Label>
                               <Form.Control
                                 type="datetime-local"
@@ -2014,7 +2179,7 @@ export default function SubAgent() {
                           <Col md={6}>
                             <Form.Group className="mb-3">
                               <Form.Label>
-                                <span className="text-danger">*</span>End Date &amp; Time
+                                End Date &amp; Time <span className="text-danger">*</span>
                               </Form.Label>
                               <Form.Control
                                 type="datetime-local"

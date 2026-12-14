@@ -20,8 +20,11 @@ import {
   FaTrash,
   FaEye,
   FaDollarSign,
+  FaArrowLeft,
 } from "react-icons/fa";
 import Select from "react-select";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import { getCurrentActiveRole } from "../../utils/authSession";
 
 const ActivityProviderReg = () => {
   const navigate = useNavigate();
@@ -67,17 +70,20 @@ const ActivityProviderReg = () => {
   const [validationErrors, setValidationErrors] = useState({});
 
   // ── helpers ────────────────────────────────────────────────────────
-  // Picks city/province list for a given country. We treat /api/province
-  // as the city source per the requirements ("city dropdown uses
-  // /api/province?countryId=..."). Returns an array of {value, label}.
+  // Picks the city list for a given country — the same country-scoped
+  // City list the "City" dropdown on Hotel Registration shows
+  // (HotelReg.jsx → loadProvinces, /api/province/getByCountryId/{id}).
+  // Returns an array of {value, label}.
   const loadCitiesForCountry = async (countryId) => {
     if (!countryId) return [];
     try {
       const res = await axiosInstance.get(
-        `/api/province?countryId=${countryId}&page=0&limit=50&search=`
+        `/api/province/getByCountryId/${countryId}`
       );
-      const list = Array.isArray(res.data) ? res.data : res.data?.content || [];
-      return list.map((p) => ({
+      const list = Array.isArray(res.data) ? res.data : [];
+      return list
+        .filter((p) => !p.isDeleted)
+        .map((p) => ({
         value: p.id,
         label: p.stateName || p.name,
       }));
@@ -272,7 +278,7 @@ const ActivityProviderReg = () => {
 
   const handleDelete = (item) => {
     Swal.fire({
-      title: `Are you sure? You want to delete ${item.providerName}`,
+      titleText: `Are you sure? You want to delete ${item.providerName}`,
       icon: "warning",
       showCancelButton: true,
       confirmButtonColor: "#d33",
@@ -312,12 +318,49 @@ const ActivityProviderReg = () => {
   };
 
   // ── validation ─────────────────────────────────────────────────────
+  // Mandatory: Provider Name, Provider Code, First Name, Last Name,
+  // Country and City. Mobile, Email and Address stay optional.
   const validateForm = (data) => {
     const errors = {};
-    if (!data.providerName?.trim())
+    const isBlank = (value) => !(value ? String(value).trim() : "");
+    if (isBlank(data.providerName))
       errors.providerName = "Provider Name is required";
+    if (isBlank(data.providerCode))
+      errors.providerCode = "Provider Code is required";
+    if (isBlank(data.firstName)) errors.firstName = "First Name is required";
+    if (isBlank(data.lastName)) errors.lastName = "Last Name is required";
+    if (!data.countryId) errors.countryId = "Country is required";
+    if (!data.cityId) errors.cityId = "City is required";
     return errors;
   };
+
+  // Drops one field's error as soon as the user edits that field.
+  const clearFieldError = (field) =>
+    setValidationErrors((prev) => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+
+  // Sets a text field and clears its error.
+  const updateField = (field, value) => {
+    setFormData((prev) => ({ ...prev, [field]: value }));
+    clearFieldError(field);
+  };
+
+  // react-select has no isInvalid prop, so show the error as a red border.
+  const selectStyles = (hasError) => ({
+    menuPortal: (b) => ({ ...b, zIndex: 9999 }),
+    control: (b) =>
+      hasError
+        ? {
+            ...b,
+            borderColor: "#dc3545",
+            "&:hover": { borderColor: "#dc3545" },
+          }
+        : b,
+  });
 
   // Build the payload — sends countryId/cityId + their denormalised names
   // so the backend can persist both for fast listing.
@@ -440,6 +483,18 @@ const ActivityProviderReg = () => {
       <div className="d-flex flex-grow-1">
         <Sidebar />
         <main className="flex-grow-1 p-4">
+          {/* Back to the signed-in user's dashboard — top-left, above the page card */}
+          <div className="mb-3">
+            <Button
+              variant="outline-secondary"
+              onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+              className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+            >
+              <FaArrowLeft />
+              Back
+            </Button>
+          </div>
+
           <Card className="shadow-sm rounded-xl">
             <Card.Header className="d-flex flex-wrap justify-content-between align-items-center gap-2">
               <span className="fw-semibold">Activity Providers</span>
@@ -767,10 +822,7 @@ const ActivityProviderReg = () => {
                         type="text"
                         value={formData.providerName}
                         onChange={(e) =>
-                          setFormData((prev) => ({
-                            ...prev,
-                            providerName: e.target.value,
-                          }))
+                          updateField("providerName", e.target.value)
                         }
                         disabled={isViewMode}
                         isInvalid={!!validationErrors.providerName}
@@ -783,18 +835,23 @@ const ActivityProviderReg = () => {
                     </Form.Group>
 
                     <Form.Group className="mb-3">
-                      <Form.Label>First Name</Form.Label>
+                      <Form.Label>
+                        <span style={{ color: "red" }}>*</span> First Name
+                      </Form.Label>
                       <Form.Control
                         type="text"
                         value={formData.firstName}
                         onChange={(e) =>
-                          setFormData((prev) => ({
-                            ...prev,
-                            firstName: e.target.value,
-                          }))
+                          updateField("firstName", e.target.value)
                         }
                         disabled={isViewMode}
+                        isInvalid={!!validationErrors.firstName}
                       />
+                      {validationErrors.firstName && (
+                        <Form.Control.Feedback type="invalid">
+                          {validationErrors.firstName}
+                        </Form.Control.Feedback>
+                      )}
                     </Form.Group>
 
                     <Form.Group className="mb-3">
@@ -814,7 +871,9 @@ const ActivityProviderReg = () => {
 
                     {/* Country dropdown — drives the city list below */}
                     <Form.Group className="mb-3">
-                      <Form.Label>Country</Form.Label>
+                      <Form.Label>
+                        <span style={{ color: "red" }}>*</span> Country
+                      </Form.Label>
                       <Select
                         options={countryOptions}
                         value={
@@ -830,6 +889,7 @@ const ActivityProviderReg = () => {
                             cityId: null,
                             cityName: "",
                           }));
+                          if (opt) clearFieldError("countryId");
                           // Refresh dependent city list.
                           const cities = opt
                             ? await loadCitiesForCountry(opt.value)
@@ -841,10 +901,16 @@ const ActivityProviderReg = () => {
                         isClearable
                         placeholder="Select country"
                         menuPortalTarget={document.body}
-                        styles={{
-                          menuPortal: (b) => ({ ...b, zIndex: 9999 }),
-                        }}
+                        styles={selectStyles(!!validationErrors.countryId)}
                       />
+                      {validationErrors.countryId && (
+                        <Form.Control.Feedback
+                          type="invalid"
+                          className="d-block"
+                        >
+                          {validationErrors.countryId}
+                        </Form.Control.Feedback>
+                      )}
                     </Form.Group>
 
                     <Form.Group className="mb-3">
@@ -867,33 +933,43 @@ const ActivityProviderReg = () => {
                   {/* Right column */}
                   <Col md={6}>
                     <Form.Group className="mb-3">
-                      <Form.Label>Provider Code</Form.Label>
+                      <Form.Label>
+                        <span style={{ color: "red" }}>*</span> Provider Code
+                      </Form.Label>
                       <Form.Control
                         type="text"
                         value={formData.providerCode}
                         onChange={(e) =>
-                          setFormData((prev) => ({
-                            ...prev,
-                            providerCode: e.target.value,
-                          }))
+                          updateField("providerCode", e.target.value)
                         }
                         disabled={isViewMode}
+                        isInvalid={!!validationErrors.providerCode}
                       />
+                      {validationErrors.providerCode && (
+                        <Form.Control.Feedback type="invalid">
+                          {validationErrors.providerCode}
+                        </Form.Control.Feedback>
+                      )}
                     </Form.Group>
 
                     <Form.Group className="mb-3">
-                      <Form.Label>Last Name</Form.Label>
+                      <Form.Label>
+                        <span style={{ color: "red" }}>*</span> Last Name
+                      </Form.Label>
                       <Form.Control
                         type="text"
                         value={formData.lastName}
                         onChange={(e) =>
-                          setFormData((prev) => ({
-                            ...prev,
-                            lastName: e.target.value,
-                          }))
+                          updateField("lastName", e.target.value)
                         }
                         disabled={isViewMode}
+                        isInvalid={!!validationErrors.lastName}
                       />
+                      {validationErrors.lastName && (
+                        <Form.Control.Feedback type="invalid">
+                          {validationErrors.lastName}
+                        </Form.Control.Feedback>
+                      )}
                     </Form.Group>
 
                     <Form.Group className="mb-3">
@@ -913,7 +989,9 @@ const ActivityProviderReg = () => {
 
                     {/* City dropdown — depends on selected country */}
                     <Form.Group className="mb-3">
-                      <Form.Label>City</Form.Label>
+                      <Form.Label>
+                        <span style={{ color: "red" }}>*</span> City
+                      </Form.Label>
                       <Select
                         options={formCityOptions}
                         value={
@@ -921,13 +999,14 @@ const ActivityProviderReg = () => {
                             (o) => o.value === formData.cityId
                           ) || null
                         }
-                        onChange={(opt) =>
+                        onChange={(opt) => {
                           setFormData((prev) => ({
                             ...prev,
                             cityId: opt?.value || null,
                             cityName: opt?.label || "",
-                          }))
-                        }
+                          }));
+                          if (opt) clearFieldError("cityId");
+                        }}
                         isDisabled={isViewMode || !formData.countryId}
                         isSearchable
                         isClearable
@@ -937,10 +1016,16 @@ const ActivityProviderReg = () => {
                             : "Pick country first"
                         }
                         menuPortalTarget={document.body}
-                        styles={{
-                          menuPortal: (b) => ({ ...b, zIndex: 9999 }),
-                        }}
+                        styles={selectStyles(!!validationErrors.cityId)}
                       />
+                      {validationErrors.cityId && (
+                        <Form.Control.Feedback
+                          type="invalid"
+                          className="d-block"
+                        >
+                          {validationErrors.cityId}
+                        </Form.Control.Feedback>
+                      )}
                     </Form.Group>
                   </Col>
                 </Row>
@@ -1002,6 +1087,7 @@ const ActivityProviderReg = () => {
                         cityName: "",
                       });
                       setFormCityOptions([]);
+                      setValidationErrors({});
                     }}
                     disabled={isLoading}
                     className="d-flex align-items-center gap-2"

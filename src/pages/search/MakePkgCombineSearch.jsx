@@ -44,8 +44,12 @@ import {
 import AgentBalanceDisplay from "../../components/AgentBalanceDisplay";
 import { useLocation, useNavigate } from "react-router-dom";
 import axiosInstance from "../../components/AxiosInstance";
+import { SUPPLIER_SEARCH_TIMEOUT_MS } from "../../config/apiTimeouts";
 import { toast } from "react-hot-toast";
 import "../../styles/RoomList.css";
+import { isAgentLogin } from "../../utils/supplierDisplay";
+import { isSupplierLogin, SUPPLIER_CART_ID } from "../../utils/supplierBookingAccess";
+import RefundBadge from "../../components/RefundBadge";
 
 // ─────────────────────────────────────────────
 // Search Progress Bar (same as HotelSearch)
@@ -525,6 +529,10 @@ const [activeAccordion, setActiveAccordion] = useState({});
       : destination?.label || ""
   );
   const [agentId, setAgentId] = useState(agent || "");
+  // A Supplier login has no agent: searches run without one instead of as
+  // agent 1, and its cart is kept under its own login.
+  const isSupplier = isSupplierLogin();
+  const defaultAgentId = isSupplier ? "" : 1;
   // v2: wizard step index — 0 = the new "Select Services" picker.
   const [currentStepIdx, setCurrentStepIdx] = useState(0);
 
@@ -1012,7 +1020,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
   const fetchHotels = async (page, sid, agtId) => {
     try {
       const params = {
-        agentId: agtId || agent || 1,
+        agentId: agtId || agent || defaultAgentId,
         page,
         pageSize,
         sortBy:
@@ -1200,7 +1208,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
         adultAges: room.adultAges?.length ? room.adultAges : [25],
       }));
 
-      const agentIdFinal = agentId || agent || 1;
+      const agentIdFinal = agentId || agent || defaultAgentId;
 
       const searchPayloadReq = {
         nationalityId,
@@ -1318,7 +1326,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
           ? itinerary.map(item => String(item.selectedDestination?.value)).filter(id => id && id !== "undefined")
           : [String(destination?.value)].filter(id => id && id !== "undefined"),
         searchCorCtype: destination?.type || "State",
-        agentId: String(agentId || agent || 1),
+        agentId: String(agentId || agent || defaultAgentId),
         childAge:
           tourChildAges && tourChildAges.length > 0
             ? tourChildAges.map((age) => String(parseInt(age) || 0))
@@ -1380,7 +1388,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
 
     const nationalityCode =
       (nationality?.code || "").length === 2 ? nationality.code : " ";
-    const agentIdToUse = agentId || agent || 1;
+    const agentIdToUse = agentId || agent || defaultAgentId;
 
     const roomsPayload = rooms.map((r) => ({
       adults: r.adults || 1,
@@ -1419,7 +1427,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
     };
 
     try {
-      const res = await axiosInstance.post("/api/hotel-rooms/search", payload);
+      const res = await axiosInstance.post("/api/hotel-rooms/search", payload, { timeout: SUPPLIER_SEARCH_TIMEOUT_MS });
 
       if (!res.data || res.data.success === false) {
         toast.error(res.data?.message || "Failed to fetch rooms.");
@@ -1507,8 +1515,9 @@ const [activeAccordion, setActiveAccordion] = useState({});
         nationality: String(payload.nationality || ""),
         noOfRoom: String(hotelsdetail.numberOfRooms || payload.noOfRoom || "1"),
         refundstatus,
+        refundTerms: rate.refundTerms,
         searchRoomDTOs,
-        agentId: String(payload.agentId || ""),
+        agentId: String(payload.agentId || (isSupplier ? SUPPLIER_CART_ID : "")),
         totalRate: Number(rate.totalRate) || 0,
         totalRateWithoutmrk: Number(rate.rateBeforeTax || rate.totalRate) || 0,
         cancellationPolicy: cancellationPolicyList,
@@ -1549,18 +1558,6 @@ const [activeAccordion, setActiveAccordion] = useState({});
     }
   };
 
-  const getRefundStatusBadge = (nonRefundable) => {
-    const value = String(nonRefundable).toLowerCase();
-    switch (value) {
-      case "false":
-        return <Badge bg="success">Flexible</Badge>;
-      case "true":
-        return <Badge bg="danger">Non-Refundable</Badge>;
-      default:
-        return <Badge bg="secondary">{String(nonRefundable)}</Badge>;
-    }
-  };
-
   const getRoomStatusBadge = (roomStatus) => {
     switch (roomStatus) {
       case "On Request":
@@ -1588,7 +1585,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
   const handleAddActivityToCart = async (activity) => {
     if (!activity) return;
 
-    const agentValue = String(agentId || agent || 1);
+    const agentValue = String(agentId || agent || defaultAgentId);
     const activityDateValue =
       formatDateToDDMMYYYY(tourDate) ||
       formatDateToDDMMYYYY(travelDate) ||
@@ -1614,7 +1611,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
       child: String(tourChildren || 0),
       activityId: String(activity.id || activity.activityId || ""),
       activityName: activity.activityName || "",
-      agentId: agentValue,
+      agentId: agentValue || SUPPLIER_CART_ID,
       totalRate: activity.totalRate || 0,
       totalRateWithoutmrk: activity.totalRateWithoutMrk || 0,
     };
@@ -1674,7 +1671,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
           ? itinerary.map(item => String(item.selectedDestination?.value)).filter(id => id && id !== "undefined")
           : [String(destination?.value)].filter(id => id && id !== "undefined"),
         searchCorCtype: "city",
-        agentid: String(agentId || agent || 1),
+        agentid: String(agentId || agent || defaultAgentId),
         childAge:
           transferChildAges && transferChildAges.length > 0
             ? transferChildAges.map((age) => parseInt(age) || 0)
@@ -1726,7 +1723,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
   const handleAddTransferToCart = async (cab, cabDetail) => {
     if (!cab || !cabDetail) return;
 
-    const agentValue = String(agentId || agent || 1);
+    const agentValue = String(agentId || agent || defaultAgentId);
     const pickupDateValue = formatDateToDDMMYYYY(transferPickupDate || travelDate || checkIn);
     const dropoffDateValue = formatDateToDDMMYYYY(transferDropoffDate || checkOut);
 
@@ -1792,7 +1789,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
       paxDetails: String(cabDetail.paxDetails || "1"),
       luggage: cabDetail.luggage !== undefined ? String(cabDetail.luggage) : "true",
       cabName: cab.cabname || "",
-      agentId: parseInt(agentValue) || 1,
+      agentId: parseInt(agentValue) || (isSupplier ? Number(SUPPLIER_CART_ID) : 1),
       totalRate: totalRate || 0,
       totalRateWithoutmrk: totalRateWithoutMrk || 0,
     };
@@ -2547,9 +2544,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                                             )}
                                                                           </div>
                                                                           <div>
-                                                                            {getRefundStatusBadge(
-                                                                              rate.nonRefundable
-                                                                            )}
+                                                                            <RefundBadge rate={rate} />
                                                                           </div>
                                                                         </div>
 
@@ -3158,7 +3153,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                           {activity.starRating}
                                         </>
                                       )}
-                                      {activity.apiType && (
+                                      {activity.apiType && !isAgentLogin() && (
                                         <span
                                           style={{
                                             marginLeft: "4px",
@@ -3524,7 +3519,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                         </div>
                       </Col>
                     )}
-                    {selectedActivity.apiType && (
+                    {selectedActivity.apiType && !isAgentLogin() && (
                       <Col md={6}>
                         <div>
                           <strong>API Type:</strong> {selectedActivity.apiType}

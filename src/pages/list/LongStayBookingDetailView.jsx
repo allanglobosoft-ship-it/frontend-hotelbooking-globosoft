@@ -38,7 +38,13 @@ import {
   FaUserAlt, FaPlusCircle, FaCheckCircle, FaSyncAlt, FaTimesCircle,
 } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import { formatDateTime } from "../../utils/dateUtils";
+import {
+  REFUND_FLEXIBLE,
+  REFUND_NON_REFUNDABLE,
+  refundLabelText,
+} from "../../utils/refundLabel";
 import Sidebar from "../../components/Sidebar";
 import Topbar from "../../components/TopBar";
 import { toast } from "react-hot-toast";
@@ -88,15 +94,9 @@ async function reverseGeocode(lat, lon) {
 }
 
 // ── Visual tokens copied from the Hotel Booking detail view ────────
-// Dummy online-payment gateways — mirrors HotelBookingPage /
-// BookingDetailedView so the operator gets the same payment picker
-// whether the deduction is settled at create or at reconfirm time.
-const PAYMENT_GATEWAYS = [
-  { id: "razorpay", name: "Razorpay", desc: "Cards, UPI, Net Banking" },
-  { id: "stripe", name: "Stripe", desc: "International cards" },
-  { id: "payu", name: "PayU", desc: "Cards & wallets" },
-];
-
+// (The dummy Razorpay / Stripe / PayU reconfirm picker is gone: it took no
+// payment, and the resume path it returned through reconfirmed for free.
+// Long Stay has no card reconfirm yet, so short credit blocks the reconfirm.)
 const BUTTON_STYLE = {
   backgroundColor: "#c0392b",
   color: "#fff",
@@ -242,11 +242,11 @@ export default function LongStayBookingDetailView() {
   const { id: routeId } = useParams();
   const navigate = useNavigate();
   // Agent-role gate (UI visibility only).
-  const activeRole = String(localStorage.getItem("currentActiveRole") || "")
+  const activeRole = String(sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
   const storedRoles = String(
-    localStorage.getItem("userRole") || "",
+    sessionStorage.getItem("userRole") || "",
   ).toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
@@ -315,18 +315,12 @@ export default function LongStayBookingDetailView() {
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [confirmingBooking, setConfirmingBooking] = useState(false);
 
-  // ── Online Payment Required (Reconfirm credit pre-check) ──────────
-  // Mirrors BookingDetailedView: when the operator reconfirms a
-  // deferred-credit (Voucher-Later / On-Request) booking and the agent
-  // STILL has no credit, we surface the Online Payment Required modal →
-  // gateway picker → dummy payment page, which navigates back here with
-  // location.state.resumeReconfirm = true and the reconfirm completes.
-  // When the agent's Card payment is disabled too, the dedicated
-  // "Booking Cannot Be Completed" modal blocks the action instead.
-  const [showInsufficientModal, setShowInsufficientModal] = useState(false);
-  const [showGatewayModal, setShowGatewayModal] = useState(false);
+  // ── Reconfirm credit pre-check ─────────────────────────────────────
+  // When the operator reconfirms a deferred-credit (Voucher-Later /
+  // On-Request) booking and the agent still has too little credit, the
+  // "Booking Cannot Be Completed" modal blocks the action (there is no
+  // card reconfirm for Long Stay yet).
   const [insufficientAmount, setInsufficientAmount] = useState(0);
-  const [selectedGateway, setSelectedGateway] = useState("");
   const [showNoPaymentPathModal, setShowNoPaymentPathModal] = useState(false);
 
   // Reject (On-Request bookings only)
@@ -444,8 +438,14 @@ export default function LongStayBookingDetailView() {
     detail?.bookingStatus === "CANCELLED" ||
     detail?.cancelStatus === true ||
     normalizedConf === "CANCELLED";
+  // Long Stay voucher email (2026-12-02): a booking made "Voucher Now" starts
+  // with bookingStatus RECONFIRMED and no reconfirmation flag. It is already
+  // reconfirmed and charged, so it gets the final Voucher / Invoice (and the
+  // emailed Voucher), not the Proforma pair and a second RECONFIRM.
   const isReconfirmed =
-    detail?.reconfirmation === true || normalizedConf === "RECONFIRMED";
+    detail?.reconfirmation === true ||
+    normalizedConf === "RECONFIRMED" ||
+    String(detail?.bookingStatus || "").toUpperCase() === "RECONFIRMED";
   const isRejected = normalizedConf === "REJECTED";
 
   // Availability origin captured at booking time. On-Request bookings carry a
@@ -509,6 +509,19 @@ export default function LongStayBookingDetailView() {
     priorStatus.includes("COMPLETED") ||
     isConfirmedOrLater;
 
+  // Mirrors the docs-vs-proforma rule used across the app for the resend-mail
+  // preview: a still-tentative long-stay booking (On Request pending / just
+  // Confirmed) resends the Proforma Voucher; once ReConfirmed / Completed —
+  // or Cancelled — it resends the real Voucher. Kept as derived values so the
+  // modal title, loading copy, iframe title, and the /pdf?type= request all
+  // stay in sync automatically.
+  const resendUsesFinalDoc =
+    isCancelled || isReconfirmed || normalizedConf === "COMPLETED";
+  const resendDocLabel = resendUsesFinalDoc
+    ? "Voucher"
+    : "Long Stay Booking Proforma Voucher";
+  const resendDocType = resendUsesFinalDoc ? "VOUCHER" : "PROFORMA_VOUCHER";
+
   // Status label fed to the badge. When cancelled, surface the prior progression
   // so e.g. a confirmed booking shows "Confirmed/Cancelled" and an on-request
   // one shows "OnRequest/Confirmed/Reconfirmed/Cancelled". cancelledFromStatus
@@ -538,6 +551,13 @@ export default function LongStayBookingDetailView() {
 
   const cancelBooking = async () => {
     if (!bookingId) return;
+    // Cancel reason mandatory (2026-12-03): same as the Hotel page. The button
+    // is already disabled without a reason; this guards any other way to submit.
+    const reason = (cancellationReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     try {
       setCancellingBooking(true);
       // Booking History audit — BE stamps bookingLocation onto
@@ -545,7 +565,9 @@ export default function LongStayBookingDetailView() {
       // the IP-derived fallback also failed; the BE treats null as "no capture"
       // and the "Booking Cancelled" history row renders "-".
       const params = { bookingLocation: operatorLocation };
-      if (cancellationReason.trim()) params.reason = cancellationReason.trim();
+      // Cancel reason mandatory (2026-12-03) — was optional:
+      // if (cancellationReason.trim()) params.reason = cancellationReason.trim();
+      params.reason = reason;
       await axiosInstance.post(
         `/api/longStayBooking/${bookingId}/cancel`,
         null,
@@ -579,14 +601,14 @@ export default function LongStayBookingDetailView() {
     setShowConfirmModal(true);
   };
 
-  // Actual confirm/reconfirm API call. Split out (mirrors BookingDetailedView)
-  // so the same call can be made from (a) the Reconfirm modal's Confirm
-  // button when credit is fine, and (b) the post-payment resume effect
-  // after the operator pays through the gateway picker. The same PATCH
+  // Actual confirm/reconfirm API call, made from the Reconfirm modal's
+  // Confirm button once the credit pre-check passes. The same PATCH
   // drives BOTH On-Request steps — the BE lands step 1 on
   // "OnRequest/Confirmed" and step 2 (and every other booking) on
   // ReConfirmed, and returns the step-appropriate message.
   const runReconfirm = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!bookingId) return;
     try {
       setConfirmingBooking(true);
@@ -634,13 +656,13 @@ export default function LongStayBookingDetailView() {
   // Every other booking (credit already settled at create) calls
   // runReconfirm directly.
   //
-  // Insufficient credit → close the Reconfirm modal, then:
-  //   • Card disabled  → "Booking Cannot Be Completed" (blocked).
-  //   • Card enabled   → "Online Payment Required" → gateway picker →
-  //     back here with state.resumeReconfirm=true → runReconfirm.
-  // Missing agentId/amount or a credit-check API error fail OPEN to the
-  // legacy direct reconfirm so the operator is never trapped.
+  // Insufficient credit → close the Reconfirm modal and show "Booking
+  // Cannot Be Completed" (top up the credit first).
+  // Missing agentId/amount or a credit-check API error fall back to the
+  // direct reconfirm; the server applies its own credit rules.
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (isOnRequestPending) {
       await runReconfirm();
       return;
@@ -661,23 +683,13 @@ export default function LongStayBookingDetailView() {
     }
     try {
       setConfirmingBooking(true);
-      const [credit, agentResp] = await Promise.all([
-        axiosInstance.get(
-          `/api/agent-credit-limit/check-sufficient-credit?agentId=${agentIdNum}&requiredAmount=${amount}`,
-        ),
-        axiosInstance
-          .get(`/api/agent/${agentIdNum}`)
-          .catch(() => ({ data: { cardPaymentEnabled: false } })),
-      ]);
-      const cardEnabled = !!agentResp?.data?.cardPaymentEnabled;
+      const credit = await axiosInstance.get(
+        `/api/agent-credit-limit/check-sufficient-credit?agentId=${agentIdNum}&requiredAmount=${amount}`,
+      );
       if (credit.data === false) {
         setInsufficientAmount(amount);
         setShowConfirmModal(false);
-        if (!cardEnabled) {
-          setShowNoPaymentPathModal(true);
-          return;
-        }
-        setShowInsufficientModal(true);
+        setShowNoPaymentPathModal(true);
         return;
       }
       await runReconfirm();
@@ -688,18 +700,6 @@ export default function LongStayBookingDetailView() {
       setConfirmingBooking(false);
     }
   };
-
-  // Post-payment resume — the gateway page navigates back here with
-  // state.resumeReconfirm = true once the operator finishes the dummy
-  // card-entry flow. Strip the flag from history (so a reload doesn't
-  // re-trigger), then fire runReconfirm to complete the reconfirmation.
-  useEffect(() => {
-    if (!location.state?.resumeReconfirm) return;
-    if (!detail) return;
-    navigate(location.pathname, { replace: true, state: {} });
-    runReconfirm();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [location.state?.resumeReconfirm, detail]);
 
   // ── Reject (On-Request bookings only) ───────────────────────────────
   const openRejectModal = () => {
@@ -716,7 +716,7 @@ export default function LongStayBookingDetailView() {
         `/api/longStayBooking/${bookingId}/confirmation-status`,
         {
           action: "REJECT",
-          rejectedBy: localStorage.getItem("UserName") || "",
+          rejectedBy: sessionStorage.getItem("UserName") || "",
           rejectionRemarks: rejectRemarks.trim() || null,
         }
       );
@@ -846,7 +846,6 @@ export default function LongStayBookingDetailView() {
     try {
       setSavingNote(true);
       const createdBy =
-        localStorage.getItem("UserName") ||
         sessionStorage.getItem("UserName") ||
         "unknown";
       const res = await axiosInstance.post(
@@ -922,7 +921,7 @@ export default function LongStayBookingDetailView() {
       const [docRes, agentRes] = await Promise.all([
         axiosInstance
           .get(`/api/longStayBooking/${bookingId}/pdf`, {
-            params: { type: "VOUCHER" },
+            params: { type: resendDocType },
           })
           .catch(() => null),
         agentId
@@ -1240,11 +1239,14 @@ export default function LongStayBookingDetailView() {
                           value={detail.contractRateCode}
                         />
                         <InfoRow
-                          label="Refundable"
+                          label="Refund Status"
                           value={
-                            detail.refundable
-                              ? "Flexible"
-                              : "Non-Refundable"
+                            detail.refundLabelText ||
+                            refundLabelText(
+                              detail.refundable
+                                ? REFUND_FLEXIBLE
+                                : REFUND_NON_REFUNDABLE,
+                            )
                           }
                         />
                       </Col>
@@ -2284,21 +2286,26 @@ export default function LongStayBookingDetailView() {
                           </div>
                         </div>
                       )}
-                      <Form.Group controlId="cancellationReason">
+                      <Form.Group controlId="cancellationReason" className="text-start">
                         <Form.Label className="fw-semibold">
                           Cancellation Reason{" "}
-                          <span className="text-muted">(optional)</span>
+                          <span className="text-danger">*</span>
                         </Form.Label>
                         <Form.Control
                           as="textarea"
                           rows={3}
-                          placeholder="Add a reason for cancellation (optional)"
+                          placeholder="Add a reason for cancellation"
                           value={cancellationReason}
                           onChange={(e) =>
                             setCancellationReason(e.target.value)
                           }
                           disabled={cancellingBooking}
+                          isInvalid={!cancellationReason.trim()}
+                          required
                         />
+                        <Form.Control.Feedback type="invalid">
+                          Cancellation reason is required.
+                        </Form.Control.Feedback>
                       </Form.Group>
                     </div>
                   </Modal.Body>
@@ -2321,7 +2328,8 @@ export default function LongStayBookingDetailView() {
                     <Button
                       variant="danger"
                       onClick={cancelBooking}
-                      disabled={cancellingBooking}
+                      // Cancel reason mandatory (2026-12-03) — was: disabled={cancellingBooking}
+                      disabled={cancellingBooking || !cancellationReason.trim()}
                     >
                       {cancellingBooking ? (
                         <>
@@ -2431,11 +2439,10 @@ export default function LongStayBookingDetailView() {
                 </Modal>
 
                 {/* ── Booking Cannot Be Completed (Reconfirm) ──
-                    Deferred-credit / On-Request Reconfirm + agent has no
-                    credit AND Card payment is disabled → the operator has no
-                    path to complete this action. Blocks the reconfirm with a
-                    courteous message. Same shape as the hotel detail page's
-                    block modal. */}
+                    Deferred-credit / On-Request Reconfirm + agent has too
+                    little credit → no way to complete this action yet (no
+                    card reconfirm for Long Stay). Same shape as the hotel
+                    detail page's block modal. */}
                 <Modal
                   show={showNoPaymentPathModal}
                   onHide={() => setShowNoPaymentPathModal(false)}
@@ -2446,15 +2453,12 @@ export default function LongStayBookingDetailView() {
                   </Modal.Header>
                   <Modal.Body className="text-center py-4">
                     <p className="mb-2 text-dark">
-                      Sorry — this booking can't be completed because the
-                      agent has no available credit and{" "}
-                      <strong>Card payment is not enabled</strong> for this
-                      account.
+                      Sorry — this booking can't be reconfirmed because the
+                      agent doesn't have enough{" "}
+                      <strong>available credit</strong>.
                     </p>
                     <p className="mb-0 text-muted small">
-                      Please top up the agent's credit limit, or ask an
-                      administrator to enable Card payment on the agent's
-                      profile, then try again.
+                      Please top up the agent's credit limit, then try again.
                     </p>
                     <div className="mt-3">
                       <div className="text-muted small">Payable amount</div>
@@ -2469,117 +2473,6 @@ export default function LongStayBookingDetailView() {
                       onClick={() => setShowNoPaymentPathModal(false)}
                     >
                       OK
-                    </Button>
-                  </Modal.Footer>
-                </Modal>
-
-                {/* ── Online Payment Required (Reconfirm) ──
-                    Surfaced when the operator reconfirms a deferred-credit /
-                    On-Request booking and the agent still has no credit but
-                    CAN pay by card. Same shape as the hotel detail page. */}
-                <Modal
-                  show={showInsufficientModal}
-                  onHide={() => setShowInsufficientModal(false)}
-                  centered
-                >
-                  <Modal.Header closeButton>
-                    <Modal.Title>Online Payment Required</Modal.Title>
-                  </Modal.Header>
-                  <Modal.Body className="text-center py-4">
-                    <p className="mb-2 text-muted">
-                      The agent's available credit is insufficient to
-                      reconfirm this booking. You need to proceed with{" "}
-                      <strong>online payment</strong>.
-                    </p>
-                    <div className="mt-3">
-                      <div className="text-muted small">Payable amount</div>
-                      <div className="fs-4 fw-bold text-dark">
-                        AED {Number(insufficientAmount).toFixed(2)}
-                      </div>
-                    </div>
-                  </Modal.Body>
-                  <Modal.Footer className="justify-content-center border-0">
-                    <Button
-                      variant="danger"
-                      onClick={() => setShowInsufficientModal(false)}
-                    >
-                      Cancel
-                    </Button>
-                    <Button
-                      variant="success"
-                      onClick={() => {
-                        setShowInsufficientModal(false);
-                        setSelectedGateway("");
-                        setShowGatewayModal(true);
-                      }}
-                    >
-                      Pay
-                    </Button>
-                  </Modal.Footer>
-                </Modal>
-
-                {/* ── Select Payment Gateway ──
-                    Identical to the hotel detail picker; on Proceed we hand
-                    off to /payment/<gateway> and stamp returnTo so the gateway
-                    page can send the operator back with resumeReconfirm. */}
-                <Modal
-                  show={showGatewayModal}
-                  onHide={() => setShowGatewayModal(false)}
-                  centered
-                >
-                  <Modal.Header closeButton>
-                    <Modal.Title>Select Payment Gateway</Modal.Title>
-                  </Modal.Header>
-                  <Modal.Body>
-                    <p className="text-muted small mb-3">
-                      Choose a gateway to enter your card details.
-                    </p>
-                    {PAYMENT_GATEWAYS.map((g) => (
-                      <Form.Check
-                        key={g.id}
-                        type="radio"
-                        name="longstay-reconfirm-payment-gateway"
-                        id={`longstay-reconfirm-gw-${g.id}`}
-                        className="mb-2"
-                        checked={selectedGateway === g.id}
-                        onChange={() => setSelectedGateway(g.id)}
-                        label={
-                          <span>
-                            <span className="fw-semibold">{g.name}</span>
-                            <span className="text-muted small ms-2">
-                              {g.desc}
-                            </span>
-                          </span>
-                        }
-                      />
-                    ))}
-                  </Modal.Body>
-                  <Modal.Footer className="border-0">
-                    <Button
-                      variant="secondary"
-                      onClick={() => setShowGatewayModal(false)}
-                    >
-                      Cancel
-                    </Button>
-                    <Button
-                      variant="success"
-                      disabled={!selectedGateway}
-                      onClick={() => {
-                        const gw = PAYMENT_GATEWAYS.find(
-                          (x) => x.id === selectedGateway,
-                        );
-                        setShowGatewayModal(false);
-                        navigate(`/payment/${selectedGateway}`, {
-                          state: {
-                            amountLabel: `AED ${Number(insufficientAmount).toFixed(2)}`,
-                            gatewayName: gw ? gw.name : selectedGateway,
-                            returnTo: location.pathname,
-                            returnState: { resumeReconfirm: true },
-                          },
-                        });
-                      }}
-                    >
-                      Proceed to Pay
                     </Button>
                   </Modal.Footer>
                 </Modal>
@@ -3102,7 +2995,7 @@ export default function LongStayBookingDetailView() {
       >
         <Modal.Header closeButton={!resendingMail}>
           <Modal.Title style={{ fontSize: "1rem", fontWeight: 700 }}>
-            Resend Voucher to Agent
+            Resend {resendDocLabel} to Agent
             {detail?.bookingCode ? ` — ${detail.bookingCode}` : ""}
           </Modal.Title>
         </Modal.Header>
@@ -3111,14 +3004,14 @@ export default function LongStayBookingDetailView() {
             <div className="d-flex align-items-center justify-content-center h-100">
               <Spinner animation="border" variant="primary" />
               <span className="ms-2 text-muted">
-                Preparing voucher attachment…
+                Preparing {resendDocLabel.toLowerCase()} attachment…
               </span>
             </div>
           ) : resendMailPdfUrl ? (
             <iframe
               key={resendMailPdfUrl}
               src={resendMailPdfUrl}
-              title="Voucher preview"
+              title={`${resendDocLabel} preview`}
               style={{
                 width: "100%",
                 height: "100%",

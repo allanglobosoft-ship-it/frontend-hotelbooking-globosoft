@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Card,
   Button,
@@ -18,14 +18,7 @@ import axiosInstance from "../../components/AxiosInstance";
 import { toast } from "react-hot-toast";
 import Swal from "sweetalert2";
 import { formatDateDisplay } from "../../utils/dateUtils";
-import {
-  FaEdit,
-  FaTrash,
-  FaEye,
-  FaSignInAlt,
-  FaCreditCard,
-  FaBan,
-} from "react-icons/fa";
+import { FaEye } from "react-icons/fa";
 
 // Rows per page for the agent list. Sent as `limit` and used to turn the
 // backend's X-Total-Count into a page count, so both always agree.
@@ -242,7 +235,7 @@ const SearchableSelect = ({
   );
 };
 
-const AgentReg = () => {
+const AgentReg = ({ embedded = false, initialEditId = null, onClose = null } = {}) => {
   const navigate = useNavigate();
   const location = useLocation();
   const [items, setItems] = useState([]);
@@ -448,10 +441,14 @@ const AgentReg = () => {
   // /register (/api/agent/check-email against agent.personal_email). In
   // edit mode the agent's own current email is excluded so it isn't
   // wrongly flagged as a duplicate.
+  // The check itself is disabled (commented out below); these stay so it can
+  // be switched back on.
+  // eslint-disable-next-line no-unused-vars
   const emailCheckTimer = useRef(null);
+  // eslint-disable-next-line no-unused-vars
   const [emailExists, setEmailExists] = useState(false);
+  // eslint-disable-next-line no-unused-vars
   const [emailChecking, setEmailChecking] = useState(false);
-  const [currentStep, setCurrentStep] = useState(1);
   const [page, setPage] = useState(0);
   const [totalPages, setTotalPages] = useState(0);
   // Total rows matching the active search, straight from X-Total-Count. The
@@ -459,16 +456,14 @@ const AgentReg = () => {
   // guessing from the current page's length.
   const [totalAgents, setTotalAgents] = useState(0);
   const [search, setSearch] = useState("");
-  const [searchTimeout, setSearchTimeout] = useState(null);
   const [searchTerm, setSearchTerm] = useState("");
-  // Column sort for the agent list. null = no explicit sort (backend keeps
-  // its historical order). First click on a sortable header sets desc
-  // (newest first for Registered Date), second click toggles to asc,
-  // subsequent clicks keep toggling. Only Registered Date is sortable
-  // today — extend `sortField` acceptance in the backend controller +
-  // wire another clickable header here to add more columns.
-  const [sortField, setSortField] = useState(null);
-  const [sortDir, setSortDir] = useState("desc");
+  // Column sort for the agent list. Defaults to Agent Name A→Z. Clicking
+  // Agent Name toggles A→Z / Z→A; clicking Registered Date starts at
+  // newest first, then toggles. To add more sortable columns, extend
+  // `sortField` acceptance in the backend controller + wire another
+  // clickable header here.
+  const [sortField, setSortField] = useState("agentName");
+  const [sortDir, setSortDir] = useState("asc");
   const [showLoginModal, setShowLoginModal] = useState(false);
   // True when /auth/checkRegisteredUserExist already returns a user for the
   // agent. In that case the modal switches to a read-only "Registered
@@ -545,6 +540,7 @@ const AgentReg = () => {
      { code: "RATEHAWK", name: "RATEHAWK" },
      { code: "ATHARVA", name: "ATHARVA" },
      { code: "JUMEIRAH", name: "JUMEIRAH" },
+     { code: "ATHARVA_V2", name: "ATHARVA_V2_API" },
   ];
 
 
@@ -813,6 +809,7 @@ const AgentReg = () => {
     // options yet; the next countries refresh (mount fetch or modal-open
     // reset) will repopulate it.
     setSelectedCountry(found || null);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [formData.countryId, countries]);
 
   useEffect(() => {
@@ -838,6 +835,7 @@ const AgentReg = () => {
         placeId: "",
       }));
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [formData.countryId]);
 
   useEffect(() => {
@@ -859,6 +857,7 @@ const AgentReg = () => {
         placeId: "",
       }));
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [formData.provinceId]);
 
   const handleEdit = async () => {
@@ -915,9 +914,10 @@ const AgentReg = () => {
       if (agentPayload.provinceId) {
         agentPayload.provinceId = parseInt(agentPayload.provinceId);
       }
-      if (agentPayload.placeId) {
-        agentPayload.placeId = parseInt(agentPayload.placeId);
-      }
+      // Location is optional — send null, not "", when none is picked.
+      agentPayload.placeId = agentPayload.placeId
+        ? parseInt(agentPayload.placeId)
+        : null;
       if (agentPayload.agentCategoryId) {
         agentPayload.agentCategoryId = parseInt(agentPayload.agentCategoryId);
       }
@@ -959,6 +959,11 @@ const AgentReg = () => {
     setShowModal(false);
     setEditing(null);
     setIsViewMode(false); // Reset view mode
+    // In embedded mode (rendered inline from AgentView), let the parent know
+    // the edit modal has closed so it can refresh its data / hide the wrapper.
+    if (embedded && typeof onClose === "function") {
+      onClose();
+    }
     setFormData({
       dateOfBirth: "",
       companyName: "",
@@ -1036,9 +1041,9 @@ const AgentReg = () => {
         params.append("search", searchTerm.trim());
       }
 
-      // Only forward sort params when the operator has explicitly picked
-      // a sortable column, so unrelated callers of /api/agent aren't
-      // affected. Backend maps "registeredDate" → entity `createdDate`.
+      // Sort params are opt-in on /api/agent, so other callers keep their
+      // order. Backend maps "agentName" → `companyName` (case-insensitive)
+      // and "registeredDate" → `createdDate`.
       if (sortOverride) {
         params.append("sort", sortOverride);
         params.append("direction", dirOverride || "desc");
@@ -1121,6 +1126,7 @@ const AgentReg = () => {
     markupList();
     currencyList();
     timezoneList();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // When the agent View page sends the admin back here with `?edit=<id>`,
@@ -1138,6 +1144,20 @@ const AgentReg = () => {
     navigate(location.pathname, { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.search]);
+
+  // Embedded mode: when AgentView renders this component inline and passes
+  // `initialEditId`, auto-open the same edit modal without changing the URL
+  // (so the admin stays on /registration/agent/view/{id}). Same sentinel
+  // pattern as the ?edit query above.
+  const autoEmbeddedEditFiredRef = useRef(false);
+  useEffect(() => {
+    if (!embedded) return;
+    if (autoEmbeddedEditFiredRef.current) return;
+    if (!initialEditId) return;
+    autoEmbeddedEditFiredRef.current = true;
+    openEdit({ id: Number(initialEditId) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [embedded, initialEditId]);
 
   // Close roles dropdown when clicking outside
   useEffect(() => {
@@ -1227,7 +1247,6 @@ const AgentReg = () => {
       newErrors.personalEmail = "Email ID is required";
     if (!data.countryId) newErrors.countryId = "Country is required";
     if (!data.provinceId) newErrors.provinceId = "Province is required";
-    if (!data.placeId) newErrors.placeId = "City is required";
     if (!getStringValue(data.address))
       newErrors.address = "Address is required";
     if (!data.markup) newErrors.markup = "Markup is required";
@@ -1383,9 +1402,10 @@ const AgentReg = () => {
       if (agentPayload.provinceId) {
         agentPayload.provinceId = parseInt(agentPayload.provinceId);
       }
-      if (agentPayload.placeId) {
-        agentPayload.placeId = parseInt(agentPayload.placeId);
-      }
+      // Location is optional — send null, not "", when none is picked.
+      agentPayload.placeId = agentPayload.placeId
+        ? parseInt(agentPayload.placeId)
+        : null;
       if (agentPayload.agentCategoryId) {
         agentPayload.agentCategoryId = parseInt(agentPayload.agentCategoryId);
       }
@@ -1437,11 +1457,15 @@ const AgentReg = () => {
     }, 500);
 
     return () => clearTimeout(delayDebounce);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search]);
 
+  // The list-row actions below (Delete, View, Login, Credit Limit, Exclude)
+  // moved to the agent View page; the handlers are kept here unused.
+  // eslint-disable-next-line no-unused-vars
   const handleDelete = (item) => {
     Swal.fire({
-      title: `Are you sure? You want to delete ${item.companyName}`,
+      titleText: `Are you sure? You want to delete ${item.companyName}`,
       icon: "warning",
       showCancelButton: true,
       confirmButtonColor: "#d33",
@@ -1467,6 +1491,7 @@ const AgentReg = () => {
     });
   };
 
+  // eslint-disable-next-line no-unused-vars
   const handleView = async (item) => {
     setIsViewMode(true);
 
@@ -1508,6 +1533,7 @@ const AgentReg = () => {
     }
   };
 
+  // eslint-disable-next-line no-unused-vars
   const handleLogin = async (item) => {
    // console.log("=== LOGIN MODAL OPENED ===");
    // console.log("Agent clicked:", item);
@@ -1644,7 +1670,8 @@ const AgentReg = () => {
       try {
         setIsLoading(true);
 
-        let activeUserRole = localStorage.getItem("currentActiveRole");
+        // eslint-disable-next-line no-unused-vars
+        let activeUserRole = sessionStorage.getItem("currentActiveRole");
        // console.log("currentActiveRole::", activeUserRole);
         console.log("roleslist::", rolesList);
 
@@ -1808,6 +1835,7 @@ const AgentReg = () => {
     setLoginServerError("");
   };
 
+  // eslint-disable-next-line no-unused-vars
   const handleCreditLimit = async (item) => {
    // console.log("Manage credit limit for agent:", item.companyName);
     setEditing(item);
@@ -2111,6 +2139,7 @@ const AgentReg = () => {
   };
 
   // Handle Agent Classification change
+  // eslint-disable-next-line no-unused-vars
   const handleAgentClassificationChange = (e) => {
     const value = e.target.value;
 
@@ -2129,6 +2158,7 @@ const AgentReg = () => {
   };
 
   // Handle Agent Exclude function
+  // eslint-disable-next-line no-unused-vars
   const handleAgentExclude = async (item) => {
    // console.log("Exclude agent:", item.companyName);
    // console.log("item:", item);
@@ -2174,6 +2204,7 @@ const AgentReg = () => {
   };
 
   // Handle exclusion form change
+  // eslint-disable-next-line no-unused-vars
   const handleExclusionChange = (e) => {
     const { name, value } = e.target;
     setExclusionFormData((prev) => ({
@@ -2331,12 +2362,12 @@ const AgentReg = () => {
     setShowApiDropdown(false);
   };
 
-  return (
-    <div className="min-vh-100 bg-light d-flex flex-column">
-      <Topbar />
-      <div className="d-flex flex-grow-1">
-        <Sidebar />
-        <main className="flex-grow-1 p-4">
+  // Everything below (Card list + all Modals) is the shared body of this
+  // page. In embedded mode (rendered inline from AgentView), we skip the
+  // Topbar/Sidebar chrome AND the list Card — the host page already has
+  // its own chrome, and only the Update-Agent modal is relevant there.
+  const listCard = (
+    <>
           <Card className="shadow-sm rounded-xl">
             <Card.Header className="d-flex flex-column flex-sm-row gap-2 justify-content-between align-items-stretch align-items-sm-center">
               <span className="fw-semibold">Agent</span>
@@ -2362,9 +2393,66 @@ const AgentReg = () => {
                 <thead>
                   <tr>
                     <th style={{ width: 100 }}>S/N</th>
-                    <th>Agent Name</th>
                     <th
-                      role="button"
+                      tabIndex={0}
+                      aria-sort={
+                        sortField === "agentName"
+                          ? sortDir === "asc"
+                            ? "ascending"
+                            : "descending"
+                          : "none"
+                      }
+                      style={{
+                        cursor: "pointer",
+                        userSelect: "none",
+                        whiteSpace: "nowrap",
+                      }}
+                      onClick={() => {
+                        // First click sorts A→Z; subsequent clicks toggle.
+                        // Reset to page 0 so results align with the new order.
+                        const nextDir =
+                          sortField === "agentName" && sortDir === "asc"
+                            ? "desc"
+                            : "asc";
+                        setSortField("agentName");
+                        setSortDir(nextDir);
+                        fetchAgentList(0, search, "agentName", nextDir);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          e.currentTarget.click();
+                        }
+                      }}
+                      title={
+                        sortField === "agentName"
+                          ? sortDir === "asc"
+                            ? "Sorted A to Z — click to sort Z to A"
+                            : "Sorted Z to A — click to sort A to Z"
+                          : "Click to sort by Agent Name"
+                      }
+                    >
+                      <span className="d-inline-flex align-items-center gap-1">
+                        Agent Name
+                        {sortField === "agentName" ? (
+                          <span
+                            className="text-primary fw-bold"
+                            aria-hidden="true"
+                          >
+                            {sortDir === "asc" ? "▲" : "▼"}
+                          </span>
+                        ) : (
+                          <span
+                            className="text-muted"
+                            style={{ opacity: 0.55, fontSize: "0.85em" }}
+                            aria-hidden="true"
+                          >
+                            ⇅
+                          </span>
+                        )}
+                      </span>
+                    </th>
+                    <th
                       tabIndex={0}
                       aria-sort={
                         sortField === "registeredDate"
@@ -2540,7 +2628,11 @@ const AgentReg = () => {
               )}
             </Card.Body>
           </Card>
+    </>
+  );
 
+  const modals = (
+    <>
           <Modal
             show={showModal}
             onHide={closeModal}
@@ -2577,7 +2669,7 @@ const AgentReg = () => {
                     <Row>
                       <Col md={3}>
                         <Form.Group className="mb-3">
-                          <Form.Label>Company Name</Form.Label>
+                          <Form.Label>Company Name <span className="text-danger">*</span></Form.Label>
                           <Form.Control
                             value={formData.companyName}
                             placeholder="Enter company name"
@@ -2645,7 +2737,7 @@ const AgentReg = () => {
                           fields grouped, no orphan column. */}
                       <Col md={3}>
                         <Form.Group className="mb-3">
-                          <Form.Label>First Name</Form.Label>
+                          <Form.Label>First Name <span className="text-danger">*</span></Form.Label>
                           <Form.Control
                             value={formData.firstName}
                             placeholder="Enter first name"
@@ -2680,7 +2772,7 @@ const AgentReg = () => {
                       </Col>
                       <Col md={3}>
                         <Form.Group className="mb-3">
-                          <Form.Label>Last Name</Form.Label>
+                          <Form.Label>Last Name <span className="text-danger">*</span></Form.Label>
                           <Form.Control
                             value={formData.lastName}
                             placeholder="Enter last name"
@@ -2831,7 +2923,7 @@ const AgentReg = () => {
                       </Col>
                       <Col md={4}>
                         <Form.Group className="mb-3">
-                          <Form.Label>Company Type</Form.Label>
+                          <Form.Label>Company Type <span className="text-danger">*</span></Form.Label>
                           <Form.Select
                             value={formData.agentCategoryId}
                             onChange={isViewMode ? undefined : (e) => {
@@ -2979,9 +3071,12 @@ const AgentReg = () => {
                     <Row>
                       <Col md={6}>
                         <Form.Group className="mb-3">
-                          <Form.Label>Markup</Form.Label>
+                          <Form.Label>
+                            Markup <span className="text-danger">*</span>
+                          </Form.Label>
                           <Form.Select
                             value={formData.markup}
+                            required
                             className={`form-input ${
                               validationErrors.markup ? "is-invalid" : ""
                             } ${isViewMode ? "bg-light" : ""}`}
@@ -3017,9 +3112,12 @@ const AgentReg = () => {
                       </Col>
                       <Col md={6}>
                         <Form.Group className="mb-3">
-                          <Form.Label>Currency</Form.Label>
+                          <Form.Label>
+                            Currency <span className="text-danger">*</span>
+                          </Form.Label>
                           <Form.Select
                             value={formData.currency}
+                            required
                             className={`form-input ${
                               validationErrors.currency ? "is-invalid" : ""
                             } ${isViewMode ? "bg-light" : ""}`}
@@ -3104,7 +3202,7 @@ const AgentReg = () => {
                         <Row>
                           <Col md={6}>
                             <Form.Group className="mb-3">
-                              <Form.Label>Agent Email</Form.Label>
+                              <Form.Label>Agent Email <span className="text-danger">*</span></Form.Label>
                               <Form.Control
                                 value={formData.personalEmail}
                                 placeholder="Enter email"
@@ -3193,7 +3291,7 @@ const AgentReg = () => {
                         <Row>
                           <Col md={6}>
                             <Form.Group className="mb-3">
-                              <Form.Label>Mobile Number</Form.Label>
+                              <Form.Label>Mobile Number <span className="text-danger">*</span></Form.Label>
                               <Form.Control
                                 type="tel"
                                 inputMode="tel"
@@ -3276,7 +3374,7 @@ const AgentReg = () => {
                           </Col>
                           <Col md={6}>
                             <Form.Group className="mb-3">
-                              <Form.Label>Country</Form.Label>
+                              <Form.Label>Country <span className="text-danger">*</span></Form.Label>
                               <SearchableSelect
                                 name="countryId"
                                 value={formData.countryId}
@@ -3299,14 +3397,21 @@ const AgentReg = () => {
                         <Row>
                           <Col md={6}>
                             <Form.Group className="mb-3">
-                              <Form.Label>City</Form.Label>
+                              <Form.Label>City <span className="text-danger">*</span></Form.Label>
                               <SearchableSelect
                                 name="provinceId"
                                 value={formData.provinceId}
                                 onChange={(e) => {
+                                  // Location is optional, so drop the old location when
+                                  // the city changes — it belongs to the old city and
+                                  // the server would refuse the mismatch if it was left
+                                  // in place unseen. Re-picking the same city keeps it.
+                                  const cityChanged =
+                                    String(e.target.value) !== String(formData.provinceId);
                                   setFormData({
                                     ...formData,
                                     provinceId: e.target.value,
+                                    placeId: cityChanged ? "" : formData.placeId,
                                   });
                                   // Clear validation error when user makes selection
                                   if (validationErrors.provinceId) {
@@ -3339,30 +3444,17 @@ const AgentReg = () => {
                                     ...formData,
                                     placeId: e.target.value,
                                   });
-                                  // Clear validation error when user makes selection
-                                  if (validationErrors.placeId) {
-                                    setValidationErrors(prev => ({
-                                      ...prev,
-                                      placeId: ""
-                                    }));
-                                  }
                                 }}
                                 placeholder="Search and select city"
                                 options={Array.isArray(places) ? places.map(place => ({ id: place.id, name: place.name })) : []}
-                                isInvalid={!!validationErrors.placeId}
                                 disabled={isViewMode || !formData.provinceId}
                               />
-                              {validationErrors.placeId && (
-                                <Form.Control.Feedback type="invalid">
-                                  {validationErrors.placeId}
-                                </Form.Control.Feedback>
-                              )}
                             </Form.Group>
                           </Col>
                         </Row>
                         <Col md={12}>
                           <Form.Group className="mb-3">
-                            <Form.Label>Address</Form.Label>
+                            <Form.Label>Address <span className="text-danger">*</span></Form.Label>
                             <Form.Control
                               as="textarea"
                               rows={3}
@@ -5047,6 +5139,21 @@ const AgentReg = () => {
               </Button>
             </Modal.Footer>
           </Modal>
+    </>
+  );
+
+  if (embedded) {
+    return modals;
+  }
+
+  return (
+    <div className="min-vh-100 bg-light d-flex flex-column">
+      <Topbar />
+      <div className="d-flex flex-grow-1">
+        <Sidebar />
+        <main className="flex-grow-1 p-4">
+          {listCard}
+          {modals}
         </main>
       </div>
     </div>

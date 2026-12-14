@@ -13,7 +13,14 @@ import TopBar from "../../components/TopBar";
 import Select from "react-select";
 import axiosInstance from "../../components/AxiosInstance";
 import AgentBalanceDisplay from "../../components/AgentBalanceDisplay";
+import AgentSelect from "../../components/AgentSelect";
+import { isSupplierLogin, SUPPLIER_CART_ID } from "../../utils/supplierBookingAccess";
 import AdvertisementCarousel from "../../components/AdvertisementCarousel";
+import { getUserId, getUserName, setUserId } from "../../utils/authSession";
+import {
+  packageHotelLegs,
+  startPackageHotelSearches,
+} from "../../utils/packageHotelSearch";
 import {
   FaSearch,
   FaGlobe,
@@ -23,9 +30,13 @@ import {
   FaUsers,
   FaChild,
   FaPlus,
+  FaArrowRight,
 } from "react-icons/fa";
 
 import { useNavigate } from "react-router-dom";
+import MyopV2JourneyStepper from "../../components/myopv2/MyopV2JourneyStepper";
+import MyopV2PackageSuggestions from "../../components/myopv2/MyopV2PackageSuggestions";
+import "../../styles/MakeYourOwnPackageV2.css";
 
 // ── v2 prefetch ────────────────────────────────────────────────────────
 // The next page (MakePkgCombineSearchV2) ships the same hotel/transfer/
@@ -60,16 +71,6 @@ const computeCriteriaKey = (c) => {
   } catch {
     return String(Date.now());
   }
-};
-
-const ensureHotelImage = (imageUrl) => {
-  if (!imageUrl) return "https://b2b.choosenfly.com/assets/details/profilepic/hotel/hoteldefault.jpg";
-  if (/^https?:\/\//i.test(imageUrl)) return imageUrl;
-  if (typeof imageUrl === "string") {
-    const fileName = imageUrl.split(/[/\\]/).pop();
-    if (fileName) return `https://b2b.choosenfly.com/assets/details/profilepic/hotel/${fileName}`;
-  }
-  return "https://b2b.choosenfly.com/assets/details/profilepic/hotel/hoteldefault.jpg";
 };
 
 const ensureTransferImage = (imageUrl) => {
@@ -153,7 +154,8 @@ const prefetchCombinedResults = (criteria) => {
         ? [destinationCityId]
         : [];
 
-  const agentIdFinal = agent || 1;
+  // A Supplier login has no agent; it is never priced as agent 1.
+  const agentIdFinal = agent || (isSupplierLogin() ? "" : 1);
 
   const childAgeNums =
     childAges && childAges.length > 0
@@ -161,28 +163,6 @@ const prefetchCombinedResults = (criteria) => {
       : children > 0
         ? Array(children).fill(0)
         : [];
-
-  const hotelPayload = {
-    nationalityId,
-    nationalityCode,
-    destinationCityId,
-    destinationCityIds,
-    destinationCountryId,
-    checkIn,
-    checkOut,
-    noOfRooms: "1",
-    roomConfigurations: [
-      {
-        roomNo: 1,
-        adultCount: String(adults || 1),
-        childCount: String(children || 0),
-        childAges: childAgeNums.length > 0 ? childAgeNums : [0],
-        adultAges: [25],
-      },
-    ],
-    agentId: agentIdFinal,
-    apiType: ["INHOUSE"],
-  };
 
   const transferPayload = {
     checkIn,
@@ -216,31 +196,35 @@ const prefetchCombinedResults = (criteria) => {
     child: String(children || 0),
   };
 
-  axiosInstance
-    .post("/api/makeYourOwnPackageV2/hotel/search", hotelPayload)
-    .then((res) => {
-      const data = Array.isArray(res.data) ? res.data : [];
-      const mapped = data.map((hotel, index) => ({
-        id: hotel.hotelCode ? `local-${hotel.hotelCode}` : `local-h${index + 1}`,
-        searchId: "local",
-        hotelCode: hotel.hotelCode || null,
-        name: hotel.hotelName || "Unknown Hotel",
-        address: hotel.hotelAddress || "",
-        cityId: hotel.cityId != null ? String(hotel.cityId) : "",
-        city:
-          hotel.cityName ||
-          (hotel.hotelAddress
-            ? hotel.hotelAddress.split(", ").pop() || "Unknown City"
-            : "Unknown City"),
-        price: hotel.baseRate ?? null,
-        badge: hotel.baseRate ? "Rate Available" : "Rate Unavailable",
-        image: ensureHotelImage(hotel.hotelImage),
-        rating: hotel.starRating || 0,
-        hotelType: "hotel",
-        channelType: hotel.apiType?.toLowerCase() || "inhouse",
-      }));
+  // Hotels: one supplier search per destination city — the same search
+  // /new-booking/hotel runs (utils/packageHotelSearch), so in-house AND every
+  // supplier switched on for this agent and company is asked, and each rate
+  // carries this agent's markup. Suppliers take up to ~90 s, so only the
+  // started searches are stored here; the search page reads their hotels as
+  // they arrive.
+  startPackageHotelSearches({
+    legs: packageHotelLegs({ itinerary, destination }),
+    nationalityId,
+    nationalityCode,
+    checkIn,
+    checkOut,
+    rooms: [
+      {
+        adults: adults || 1,
+        children: children || 0,
+        childAges: childAgeNums,
+        adultAges: [25],
+      },
+    ],
+    agentId: agentIdFinal,
+  })
+    .then((handle) => {
+      if (handle.searches.length === 0) {
+        setPrefetchStatus({ hotel: "error" });
+        return;
+      }
       try {
-        sessionStorage.setItem(PREFETCH_KEYS.hotel, JSON.stringify(mapped));
+        sessionStorage.setItem(PREFETCH_KEYS.hotel, JSON.stringify(handle));
       } catch {
         /* ignore */
       }
@@ -326,13 +310,17 @@ export default function MakeUrOwnPackageV2() {
   // agent-required validation is skipped. currentActiveRole isn't set for
   // single-role logins, so fall back to userRole; admin/super-admin/staff
   // keep the picker exactly as before.
-  const activeRole = (localStorage.getItem("currentActiveRole") || "")
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
 
   const [nationalityList, setNationalityList] = useState([]);
   const [selectedNationality, setSelectedNationality] = useState(null);
@@ -483,7 +471,7 @@ export default function MakeUrOwnPackageV2() {
 
   useEffect(() => {
     countryList();
-    agentList();
+    if (!isSupplier) agentList();
   }, []);
 
   const addDestination = () => {
@@ -520,7 +508,7 @@ export default function MakeUrOwnPackageV2() {
       newErrors.travelDate = "Travel Date is required";
     }
 
-    if (!isAgentRole && !agent) {
+    if (!isAgentRole && !isSupplier && !agent) {
       newErrors.agent = "Agent is required";
     }
 
@@ -560,9 +548,33 @@ export default function MakeUrOwnPackageV2() {
       return;
     }
 
-    if (agent) {
-      sessionStorage.setItem("makeYourOwnPackageAgentId", agent);
-      localStorage.setItem("makeYourOwnPackageAgentId", agent);
+    // Agent logins are priced and book as themselves: their own agent id
+    // (primed into the session at login, the same id /new-booking/hotel
+    // uses) drives the hotel markup, the cart and the booking. Without it
+    // every search here ran under agent 1's markup and suppliers.
+    let selectedAgent = agent;
+    if (isAgentRole) {
+      selectedAgent = getUserId() || "";
+      if (!selectedAgent && getUserName()) {
+        try {
+          const profile = await axiosInstance.get(
+            `/api/personalProfile/${getUserName()}`
+          );
+          if (profile?.data?.id != null) {
+            selectedAgent = String(profile.data.id);
+            setUserId(selectedAgent);
+          }
+        } catch {
+          /* the search falls back exactly as before */
+        }
+      }
+    }
+
+    if (selectedAgent) {
+      sessionStorage.setItem("makeYourOwnPackageAgentId", selectedAgent);
+      localStorage.setItem("makeYourOwnPackageAgentId", selectedAgent);
+    } else if (isSupplier) {
+      sessionStorage.setItem("makeYourOwnPackageAgentId", SUPPLIER_CART_ID);
     }
 
     // Store travel date in sessionStorage for use in booking page
@@ -582,7 +594,7 @@ export default function MakeUrOwnPackageV2() {
     // nationality.
     const criteriaPayload = {
       travelDate,
-      agent,
+      agent: selectedAgent,
       nationality: selectedNationality,
       itinerary,
       adults,
@@ -697,16 +709,35 @@ export default function MakeUrOwnPackageV2() {
   //   }
   // };
 
+  // Read-only helpers for the layout below — no business logic lives
+  // here; they only summarise state that already exists so the operator
+  // can see the trip taking shape while filling the form.
+  const totalNights = itinerary.reduce(
+    (acc, curr) => acc + (parseInt(curr.nights) || 0),
+    0
+  );
+  const hasFormErrors = Object.keys(errors).length > 0;
+  // Same rules as the Continue button — the recommended packages appear
+  // only once every mandatory field passes them.
+  const isCriteriaComplete = Object.keys(validateForm()).length === 0;
+
   return (
     <div className="min-vh-100 bg-light d-flex flex-column">
       <TopBar />
       <div className="d-flex flex-grow-1">
         <Sidebar />
-        <main className="flex-grow-1 p-4 hs-page">
+        <main className="flex-grow-1 p-4 hs-page myop-v2">
+          {/* Journey indicator — same component on all three V2 pages so
+              the operator always knows which phase they are in. */}
+          <MyopV2JourneyStepper current={1} />
+
           {/* ── Search Card + Ads ── */}
           <div className="d-flex gap-3 align-items-start mb-4 hs-search-ads-row">
            <div className="flex-grow-1" style={{ minWidth: 0 }}>
-          <Card className="shadow-sm rounded-xl mb-4 h-100" style={{ backgroundColor: '#ffffff' }}>
+          <Card
+            className="shadow-sm rounded-xl myop-v2-static-card"
+            style={{ backgroundColor: '#ffffff' }}
+          >
             <Card.Body className="p-4">
               <div className="d-flex align-items-center mb-4">
                 <div className="me-3">
@@ -719,12 +750,23 @@ export default function MakeUrOwnPackageV2() {
                     Build Your Own Package
                   </h2>
                   <p className="text-muted mb-0">
-                    Plan your perfect vacation package
+                    Tell us when, who and where.
                   </p>
                 </div>
               </div>
 
               <Form onSubmit={handleSearchSubmit}>
+                {/* ── Group 1: travel details ── */}
+                <div className="myop-v2-fieldgroup">
+                  <div className="myop-v2-fieldgroup__title">
+                    <span className="fw-semibold text-dark">
+                      <FaCalendarAlt className="text-primary" />
+                      Travel details
+                    </span>
+                    <span className="text-muted small">
+                      Fields marked <span className="text-danger">*</span> are required
+                    </span>
+                  </div>
                 <Row className="g-4">
                   <Col lg={3} md={6}>
                     <Form.Group>
@@ -751,29 +793,26 @@ export default function MakeUrOwnPackageV2() {
                     </Form.Group>
                   </Col>
 
-                  {!isAgentRole && (
+                    {!isAgentRole && !isSupplier && (
                   <Col lg={3} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">
                         <FaUser className="me-2" />
                         Agent <span className="text-danger">*</span>
                       </Form.Label>
-                      <Form.Select
+                      {/* Type to search: the shared agent picker the hotel
+                          search page uses, filtering the list as the user
+                          types (agent name, city or country). */}
+                      <AgentSelect
+                        agents={agents}
                         value={agent}
-                        onChange={(e) => {
-                          setAgent(e.target.value);
-                          if (e.target.value) clearError("agent");
-                        }}
-                        className="form-control-modern"
+                        placeholder="SELECT"
                         isInvalid={!!errors.agent}
-                      >
-                        <option value="">SELECT</option>
-                        {agents.map((agentItem) => (
-                          <option key={agentItem.id} value={agentItem.id}>
-                            {agentItem.companyName}
-                          </option>
-                        ))}
-                      </Form.Select>
+                        onChange={(v) => {
+                          setAgent(v);
+                          if (v) clearError("agent");
+                        }}
+                      />
                       {errors.agent && (
                         <div className="text-danger small mt-1">
                           {errors.agent}
@@ -833,7 +872,22 @@ export default function MakeUrOwnPackageV2() {
                       )}
                     </Form.Group>
                   </Col>
+                  </Row>
+                </div>
 
+                {/* ── Group 2: travellers ── */}
+                <div className="myop-v2-fieldgroup">
+                  <div className="myop-v2-fieldgroup__title">
+                    <span className="fw-semibold text-dark">
+                      <FaUsers className="text-primary" />
+                      Travellers
+                    </span>
+                    <span className="text-muted small">
+                      {adults} adult{adults === 1 ? "" : "s"}
+                      {children > 0 ? ` · ${children} child${children === 1 ? "" : "ren"}` : ""}
+                    </span>
+                  </div>
+                  <Row className="g-4">
                   <Col lg={3} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">
@@ -855,11 +909,6 @@ export default function MakeUrOwnPackageV2() {
                           </option>
                         ))}
                       </Form.Select>
-                      {errors.adults && (
-                        <div className="text-danger small mt-1">
-                          {errors.adults}
-                        </div>
-                      )}
                     </Form.Group>
                   </Col>
 
@@ -867,7 +916,7 @@ export default function MakeUrOwnPackageV2() {
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">
                         <FaChild className="me-2" />
-                        No of Child <span className="text-danger">*</span>
+                          No of Child
                       </Form.Label>
                       <Form.Select
                         value={children}
@@ -895,19 +944,25 @@ export default function MakeUrOwnPackageV2() {
                           </option>
                         ))}
                       </Form.Select>
-                      {errors.children && (
-                        <div className="text-danger small mt-1">
-                          {errors.children}
-                        </div>
-                      )}
                     </Form.Group>
                   </Col>
 
-                  {/* Child Age Fields */}
+                    {/* Child Age Fields — one per child, on the same grid
+                        rhythm as the other traveller fields. The single
+                        validation message is repeated under every flagged
+                        input so it sits next to the box that is red. */}
                   {children > 0 && (
                     <>
-                      {Array.from({ length: children }, (_, i) => (
-                        <Col key={i} lg={3} md={4} sm={6}>
+                        {Array.from({ length: children }, (_, i) => {
+                          // Display-only: the single validation key flags the
+                          // group; highlight just the boxes that fail the same
+                          // 0–17 rule so the operator sees which one to fix.
+                          const ageValue = childAges[i];
+                          const ageBad =
+                            !!errors.childAges &&
+                            (!ageValue || ageValue < 0 || ageValue > 17);
+                          return (
+                          <Col key={i} lg={3} md={6}>
                           <Form.Group>
                             <Form.Label className="fw-semibold text-dark">
                               <FaChild className="me-2" />
@@ -926,28 +981,50 @@ export default function MakeUrOwnPackageV2() {
                               }}
                               placeholder="Enter age"
                               className="form-control-modern"
-                              isInvalid={!!errors.childAges}
+                                isInvalid={ageBad}
                             />
-                            {errors.childAges && i === 0 && (
+                              {ageBad && (
                               <div className="text-danger small mt-1">
                                 {errors.childAges}
                               </div>
                             )}
                           </Form.Group>
                         </Col>
-                      ))}
+                          );
+                        })}
                     </>
                   )}
+                  </Row>
+                </div>
+
+                {/* ── Group 3: destinations & nights ── */}
+                <div className="myop-v2-fieldgroup">
+                  <div className="myop-v2-fieldgroup__title">
+                    <span className="fw-semibold text-dark">
+                      <FaMapMarkerAlt className="text-primary" />
+                      Destinations &amp; nights
+                    </span>
+                    <span className="text-muted small">
+                      {itinerary.length} destination{itinerary.length === 1 ? "" : "s"} · Total nights:{" "}
+                      <span className="fw-semibold text-dark">{totalNights}</span>
+                    </span>
+                  </div>
 
                   {itinerary.map((item, index) => (
-                    <React.Fragment key={item.id}>
-                      <Col lg={6} md={6}>
+                    <div className="myop-v2-itin-row" key={item.id}>
+                      <Row className="g-3 align-items-start">
+                        <Col lg={7} md={7}>
                         <Form.Group>
                           <Form.Label className="fw-semibold text-dark">
                             <FaMapMarkerAlt className="me-2" />
                             Search Destination {itinerary.length > 1 ? `#${index + 1}` : ""} <span className="text-danger">*</span>
                           </Form.Label>
                           <div className="d-flex align-items-center gap-2">
+                              {itinerary.length > 1 && (
+                                <span className="myop-v2-itin-row__index small text-muted">
+                                  {index + 1}
+                                </span>
+                              )}
                             <div className="flex-grow-1">
                               <Select
                                 options={destinationOptions}
@@ -985,26 +1062,6 @@ export default function MakeUrOwnPackageV2() {
                                 }}
                               />
                             </div>
-                            <Button 
-                              variant="primary" 
-                              className="rounded-circle d-flex align-items-center justify-content-center"
-                              style={{ width: "42px", height: "42px", minWidth: "42px" }}
-                              onClick={addDestination}
-                              title="Add another destination"
-                            >
-                              <FaPlus />
-                            </Button>
-                            {itinerary.length > 1 && (
-                              <Button 
-                                variant="outline-danger" 
-                                className="rounded-circle d-flex align-items-center justify-content-center"
-                                style={{ width: "42px", height: "42px", minWidth: "42px" }}
-                                onClick={() => removeDestination(item.id)}
-                                title="Remove destination"
-                              >
-                                <span className="fw-bold">×</span>
-                              </Button>
-                            )}
                           </div>
                           {errors[`destination_${item.id}`] && (
                             <div className="text-danger small mt-1">
@@ -1014,7 +1071,7 @@ export default function MakeUrOwnPackageV2() {
                         </Form.Group>
                       </Col>
 
-                      <Col lg={3} md={6}>
+                        <Col lg={3} md={3}>
                         <Form.Group>
                           <Form.Label className="fw-semibold text-dark">
                             <FaCalendarAlt className="me-2" />
@@ -1036,13 +1093,77 @@ export default function MakeUrOwnPackageV2() {
                           )}
                         </Form.Group>
                       </Col>
-                      <Col lg={3} className="d-none d-lg-block"></Col> {/* Spacer for alignment */}
-                    </React.Fragment>
-                  ))}
+
+                        {itinerary.length > 1 && (
+                          <Col lg={2} md={2}>
+                            <Form.Group>
+                              {/* Invisible label keeps the button level with
+                                  the inputs beside it. */}
+                              <Form.Label className="fw-semibold text-dark d-none d-md-block">
+                                &nbsp;
+                              </Form.Label>
+                              <div>
+                                <Button
+                                  variant="outline-danger"
+                                  className="rounded-circle myop-v2-icon-btn"
+                                  onClick={() => removeDestination(item.id)}
+                                  title="Remove destination"
+                                  aria-label={`Remove destination ${index + 1}`}
+                                >
+                                  <span className="fw-bold">×</span>
+                                </Button>
+                              </div>
+                            </Form.Group>
+                          </Col>
+                        )}
                 </Row>
+                    </div>
+                  ))}
+
+                  {/* One add action for the whole list instead of a "+"
+                      on every row. Same handler as before. */}
+                  <div className="mt-2">
+                    <Button
+                      variant="outline-primary"
+                      onClick={addDestination}
+                      title="Add another destination"
+                    >
+                      <FaPlus className="me-2" />
+                      Add another destination
+                    </Button>
+                  </div>
+                </div>
+
+                {/* ── Recommended existing packages ──
+                    Shown once every mandatory field above is filled, and
+                    kept in step with the form as it changes: ready-made
+                    packages the operator can book instead of building one.
+                    Read-only — it never changes this form or the build
+                    flow. Values match the criteria payload the Continue
+                    button hands to the search page. */}
+                <MyopV2PackageSuggestions
+                  enabled={isCriteriaComplete}
+                  criteria={{
+                    itinerary,
+                    nationality: selectedNationality,
+                    destination: itinerary[0]?.selectedDestination || null,
+                  }}
+                  checkIn={travelDate}
+                  checkOut={computeCheckOutIso(travelDate, totalNights)}
+                  nightsCount={totalNights}
+                  adultCount={adults}
+                  childCount={children}
+                  childAges={childAges.map((age) => parseInt(age) || 0)}
+                  agentId={agent}
+                />
 
                 <Row className="mt-4">
-                  <Col className="d-flex justify-content-center">
+                  <Col className="d-flex flex-column align-items-center gap-2">
+                    {hasFormErrors && (
+                      <div className="text-danger small fw-semibold">
+                        Please complete the highlighted fields above.
+                      </div>
+                    )}
                     <Button
                       type="submit"
                       // btn-search-modern is the shared red-pill CTA already
@@ -1064,12 +1185,12 @@ export default function MakeUrOwnPackageV2() {
                             size="sm"
                             className="me-2"
                           />
-                          Creating Package...
+                          Preparing your search...
                         </>
                       ) : (
                         <>
-                          <FaSearch className="me-2" />
-                          Make your own trip
+                          Continue to build your package
+                          <FaArrowRight className="ms-2" />
                         </>
                       )}
                     </Button>
@@ -1086,13 +1207,44 @@ export default function MakeUrOwnPackageV2() {
            />
           </div>
 
-          <Card className="shadow-sm rounded-xl">
-            <Card.Body className="text-center text-muted py-5">
-              <FaSearch className="display-4 text-muted mb-3" />
-              <h4>Ready to Create Your Perfect Trip?</h4>
-              <p>
-                Use the search form above to plan your dream vacation package.
-              </p>
+          {/* "What happens next" — replaces the static placeholder card so
+              the space below the form explains the journey instead of
+              looking like an empty results area. */}
+          <Card className="shadow-sm rounded-xl myop-v2-static-card">
+            <Card.Body className="p-4">
+              <h4 className="fw-bold text-dark mb-3">What happens next</h4>
+              <div className="myop-v2-next-steps">
+                <div className="myop-v2-next-steps__item">
+                  <span className="myop-v2-journey__dot small">1</span>
+                  <div>
+                    <div className="fw-semibold text-dark">Choose services</div>
+                    <div className="text-muted small">
+                      Hotel and tours &amp; activities are part of every package;
+                      transfers and add-ons such as visa or meet &amp; greet are optional.
+                    </div>
+                  </div>
+                </div>
+                <div className="myop-v2-next-steps__item">
+                  <span className="myop-v2-journey__dot small">2</span>
+                  <div>
+                    <div className="fw-semibold text-dark">Build the package</div>
+                    <div className="text-muted small">
+                      Add hotel rooms first, then transfers and activities from the
+                      results prepared for these dates and destinations.
+                    </div>
+                  </div>
+                </div>
+                <div className="myop-v2-next-steps__item">
+                  <span className="myop-v2-journey__dot small">3</span>
+                  <div>
+                    <div className="fw-semibold text-dark">Review &amp; book</div>
+                    <div className="text-muted small">
+                      Enter guest details, check prices and policies, then confirm
+                      the booking.
+                    </div>
+                  </div>
+                </div>
+              </div>
             </Card.Body>
           </Card>
         </main>

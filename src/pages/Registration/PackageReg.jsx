@@ -32,10 +32,18 @@ import {
   FaArrowLeft,
   FaArrowRight,
   FaCheck,
+  // FaSearch, // Search button removed (2026-11-27)
+  FaTimes,
 } from "react-icons/fa";
 import DateTimeApplyPicker, {
   parseLocalDateTime,
 } from "../../components/DateTimeApplyPicker";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import {
+  canSeeSupplierNames,
+  parseSupplierProviders,
+} from "../booking/packagebooking/supplierHotels";
+import { getCurrentActiveRole } from "../../utils/authSession";
 
 // Enhanced SearchableSelect Component with loading support
 const SearchableSelect = ({
@@ -53,6 +61,10 @@ const SearchableSelect = ({
   const [isOpen, setIsOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [filteredOptions, setFilteredOptions] = useState(options || []);
+  // The option list is server-searched, so it is replaced after every
+  // keystroke (and reset once a pick clears the search). Keep the picked
+  // option so its label still shows when it is no longer in `options`.
+  const [pickedOption, setPickedOption] = useState(null);
 
   useEffect(() => {
     if (!options || !Array.isArray(options)) {
@@ -77,6 +89,7 @@ const SearchableSelect = ({
       console.log("Selecting option:", option);
       // Ensure we pass a proper value
       const value = option.id !== undefined ? option.id : option;
+      setPickedOption(option);
       onChange({
         target: {
           name: name,
@@ -91,9 +104,11 @@ const SearchableSelect = ({
     }
   };
 
-  const selectedOption = options?.find(
-    (option) => String(option.id) === String(value)
-  );
+  const selectedOption =
+    options?.find((option) => String(option.id) === String(value)) ||
+    (pickedOption && String(pickedOption.id) === String(value)
+      ? pickedOption
+      : undefined);
 
   return (
     <div className="position-relative">
@@ -228,7 +243,13 @@ const PackageReg = () => {
     // Free-text notes captured on the "Information on Package" tab.
     // Persisted as packages.package_information (TEXT) on the backend.
     packageInformation: "",
+    supplierHotelsEnabled: false,
+    supplierHotelProviders: [],
   });
+  // Only admin logins see this option or post its fields, so an edit by anyone
+  // else leaves the package's existing setting alone (the backend keeps it when
+  // the field is absent).
+  const canManageSupplierHotels = canSeeSupplierNames();
 
   // Additional state for itinerary and others
   const [packageItinearyDTOList, setPackageItinearyDTOList] = useState([
@@ -254,6 +275,15 @@ const PackageReg = () => {
   const [selectedOthers, setSelectedOthers] = useState([]);
   const [countries, setCountries] = useState([]);
   const [places, setPlaces] = useState([]);
+  // Full (never search-narrowed) City list for the selected country, used
+  // by every Itinerary day's Place dropdown. Kept apart from `places`
+  // because the Arrive City search narrows that list, which used to blank
+  // the Place already picked on other days.
+  const [itineraryPlaces, setItineraryPlaces] = useState([]);
+  // Cities already saved on the package being edited. `places` only holds
+  // the first 50 (or the current search), so these are fetched by id and
+  // merged in to keep the saved Arrive City / day places labelled.
+  const [pinnedPlaces, setPinnedPlaces] = useState([]);
   const [isLoadingPlaces, setIsLoadingPlaces] = useState(false);
   const [allDestinations, setAllDestinations] = useState([]);
   const [isLoadingDestinations, setIsLoadingDestinations] = useState(false);
@@ -268,6 +298,72 @@ const PackageReg = () => {
   const countryDebounceRef = useRef(null);
   const placeDebounceRef = useRef(null);
   const itineraryPlaceDebounceRef = useRef(null);
+  // Packages list search box: the typing pause before the list reloads, and
+  // the id of the newest list request (an older reply arriving later is
+  // ignored, so the list always matches what is in the box).
+  const packageSearchDebounceRef = useRef(null);
+  const packageListRequestRef = useRef(0);
+
+  // ── Selected-place name cache ────────────────────────────────────────
+  // `places` is ONE list shared by Arrive City and every itinerary day's
+  // Place dropdown, and it is replaced on every search (max 50 rows). The
+  // dropdown resolves the visible label by looking the selected id up in its
+  // options, so as soon as the list reloaded without the picked city (e.g.
+  // the empty-search reload fired right after selecting "Moscow") the field
+  // went blank even though the id was still selected. Remember the name of
+  // every place we have ever loaded and always include the selected one in
+  // that dropdown's options.
+  const [placeNameCache, setPlaceNameCache] = useState({});
+  const requestedPlaceIdsRef = useRef(new Set());
+
+  useEffect(() => {
+    if (!Array.isArray(places) || places.length === 0) return;
+    setPlaceNameCache((prev) => {
+      let next = prev;
+      places.forEach((place) => {
+        const label = place?.name || place?.stateName;
+        if (place?.id == null || !label || prev[place.id] === label) return;
+        if (next === prev) next = { ...prev };
+        next[place.id] = label;
+      });
+      return next;
+    });
+  }, [places]);
+
+  // Edit / view mode: ids loaded from a saved package may not be in the
+  // current 50-row list at all — fetch their names once.
+  useEffect(() => {
+    const selectedIds = [
+      formData.placeId,
+      ...packageItinearyDTOList.map((day) => day.placeId),
+    ].filter((id) => id !== "" && id !== null && id !== undefined);
+    selectedIds.forEach((id) => {
+      const key = String(id);
+      if (placeNameCache[key] !== undefined || requestedPlaceIdsRef.current.has(key)) return;
+      requestedPlaceIdsRef.current.add(key);
+      axiosInstance
+        .get(`/api/province/${encodeURIComponent(key)}`)
+        .then((res) => {
+          const label = res?.data?.name || res?.data?.stateName;
+          if (label) setPlaceNameCache((prev) => ({ ...prev, [key]: label }));
+        })
+        .catch(() => {
+          /* name stays unresolved — dropdown just shows its placeholder */
+        });
+    });
+  }, [formData.placeId, packageItinearyDTOList, placeNameCache]);
+
+  // Options for one place dropdown: the current search list, plus the
+  // dropdown's own selected place when the list doesn't contain it.
+  const placeOptionsFor = (selectedId) => {
+    // placeOptions (defined below) = current search results + the saved
+    // cities pinned when a package is opened for edit/view.
+    const base = placeOptions;
+    if (selectedId === "" || selectedId === null || selectedId === undefined) return base;
+    if (base.some((opt) => String(opt.id) === String(selectedId))) return base;
+    const cached = placeNameCache[String(selectedId)];
+    return cached ? [{ id: selectedId, name: cached }, ...base] : base;
+  };
   const [selectedCountryOption, setSelectedCountryOption] = useState(null);
   const [showStatusModal, setShowStatusModal] = useState(false);
   const [selectedPackage, setSelectedPackage] = useState(null);
@@ -422,6 +518,10 @@ const PackageReg = () => {
         "Please select or enter at least one item in Inclusion, Exclusion, or Terms & Conditions";
     }
 
+    // (The "select at least one supplier" check went with the removed
+    // "Allow supplier hotels" option: there is nothing left on the form to fix
+    // it with, so it could only block a save without a visible reason.)
+
     return errors;
   };
 
@@ -444,6 +544,8 @@ const PackageReg = () => {
       overview: "",
       noOfNights: "1",
       packageInformation: "",
+      supplierHotelsEnabled: false,
+      supplierHotelProviders: [],
     });
     setPackageItinearyDTOList([
       {
@@ -456,6 +558,8 @@ const PackageReg = () => {
     ]);
     setSelectedOthers([]);
     setPlaces([]);
+    setItineraryPlaces([]);
+    setPinnedPlaces([]);
     setPackageValidityDTOList([{ validityFrom: "", validityTo: "" }]);
     setPackageCancellationPolicyDTOList([
       { cancellationFee: "", cancellationFeeType: "PERCENT", noOfNights: "" },
@@ -486,7 +590,10 @@ const PackageReg = () => {
     setShowModal(true);
   };
 
-  const fetchPackageList = async (pageNum = 0, searchTerm = search) => {
+  // freshList: a new Search / clear, so the page count starts over instead of
+  // keeping the previous list's (larger) count.
+  const fetchPackageList = async (pageNum = 0, searchTerm = search, freshList = false) => {
+    const requestId = ++packageListRequestRef.current;
     setIsLoading(true);
     try {
       const params = new URLSearchParams({
@@ -502,13 +609,16 @@ const PackageReg = () => {
         `/api/TravelPackage?${params.toString()}`
       );
       console.log("package  list :::", res);
+      // A newer request (eg. more letters typed in the search box) replaced
+      // this one: leave the list to it.
+      if (requestId !== packageListRequestRef.current) return;
 
       if (res.data && Array.isArray(res.data)) {
         setItems(res.data);
         if (res.data.length < 10) {
           setTotalPages(pageNum + 1);
         } else {
-          setTotalPages(Math.max(totalPages, pageNum + 2));
+          setTotalPages(freshList ? pageNum + 2 : Math.max(totalPages, pageNum + 2));
         }
         setPage(pageNum);
       } else {
@@ -517,14 +627,46 @@ const PackageReg = () => {
         setPage(0);
       }
     } catch (err) {
+      if (requestId !== packageListRequestRef.current) return;
       toast.error("Failed to load cab providers");
       setItems([]);
       setTotalPages(0);
       setPage(0);
     } finally {
-      setIsLoading(false);
+      if (requestId === packageListRequestRef.current) setIsLoading(false);
     }
   };
+
+  // Packages list search box: the list filters by Package Name / Package
+  // Code as the user types (after a short pause), from page 1. The pager then
+  // keeps using that applied term (search). The × clears it and lists every
+  // package. (The Search button was removed: typing is enough.)
+  const handlePackageSearch = (text = searchTerm) => {
+    const term = String(text || "").trim();
+    setSearch(term);
+    fetchPackageList(0, term, true);
+  };
+
+  const handlePackageSearchChange = (value) => {
+    setSearchTerm(value);
+    if (packageSearchDebounceRef.current) clearTimeout(packageSearchDebounceRef.current);
+    packageSearchDebounceRef.current = setTimeout(() => handlePackageSearch(value), 400);
+  };
+
+  const clearPackageSearch = () => {
+    if (packageSearchDebounceRef.current) clearTimeout(packageSearchDebounceRef.current);
+    setSearchTerm("");
+    setSearch("");
+    fetchPackageList(0, "", true);
+  };
+
+  // No list reload after leaving the page mid-typing.
+  useEffect(
+    () => () => {
+      if (packageSearchDebounceRef.current) clearTimeout(packageSearchDebounceRef.current);
+    },
+    []
+  );
 
   useEffect(() => {
     fetchPackageList();
@@ -565,6 +707,26 @@ const PackageReg = () => {
     formDataPayload.append("containHotel", formData.containHotel ? 1 : 0);
     formDataPayload.append("containCab", formData.containCab ? 1 : 0);
     formDataPayload.append("containActivity", formData.containActivity ? 1 : 0);
+
+    // Only sent when the option is on, or was on and is being switched off, so
+    // a package that never used it posts exactly the form it always did.
+    const supplierHotelsWereOn = Number(editing?.supplierHotelsEnabled) === 1;
+    if (
+      canManageSupplierHotels &&
+      formData.containHotel &&
+      (formData.supplierHotelsEnabled || supplierHotelsWereOn)
+    ) {
+      formDataPayload.append(
+        "supplierHotelsEnabled",
+        formData.supplierHotelsEnabled ? 1 : 0
+      );
+      if (formData.supplierHotelsEnabled) {
+        formDataPayload.append(
+          "supplierHotelProviders",
+          formData.supplierHotelProviders.join(",")
+        );
+      }
+    }
 
     formData.packageCategory.forEach((category, index) => {
       formDataPayload.append(`packageCategory[${index}]`, String(category));
@@ -661,7 +823,14 @@ const PackageReg = () => {
       );
     });
 
-    formDataPayload.append("liveStatus", formData.status === "true" ? 1 : 0);
+    // A new package starts as "Enable" (the Status dropdown was removed from
+    // this form), which means Active; it used to be saved as InActive, so it
+    // never showed under New Booking until switched on from the list. Editing
+    // keeps the package's own status ("true" / "false", set on load).
+    formDataPayload.append(
+      "liveStatus",
+      formData.status === "true" || formData.status === "Enable" ? 1 : 0
+    );
 
     // Only send the main package image as a binary when the user picked a new
     // file (File object). On edit, formData.packageImage may be the string
@@ -780,7 +949,7 @@ const PackageReg = () => {
       "packageName", "packageCode", "packageType", "packageCategory",
       "countryId", "placeId", "noOfNights",
     ];
-    if (basicKeys.some((k) => errors[k])) { setActiveTab("basic"); return; }
+    if (basicKeys.some((k) => errors[k]) || errors.supplierHotelProviders) { setActiveTab("basic"); return; }
     if (errors.itinerary) { setActiveTab("itinerary"); return; }
     if (errors.others) { setActiveTab("inclusions"); return; }
   };
@@ -807,20 +976,63 @@ const PackageReg = () => {
     }
   };
 
+  // Arrive City (and Itinerary Place) options — the same country-scoped
+  // City list the "City" dropdown on Hotel Registration shows
+  // (HotelReg.jsx → loadProvinces). The `search` param narrows by
+  // city name/code.
   const cityList = async (countryId, searchTerm = "") => {
     try {
       setIsLoadingPlaces(true);
+      // Only the arriving country's cities. The plain /api/province list (used
+      // before) ignores countryId and returned the first 50 cities of every
+      // country, so the chosen country's cities were missing. getByCountryId
+      // always filters by country (and by name / code when a search is typed);
+      // the dropdown keeps showing at most 50, A to Z, as before.
       const response = await axiosInstance.get(
-        `/api/province?countryId=${countryId}&page=0&limit=50&search=${encodeURIComponent(searchTerm)}`
+        `/api/province/getByCountryId/${encodeURIComponent(countryId)}?search=${encodeURIComponent(searchTerm)}`
       );
-      setPlaces(Array.isArray(response.data) ? response.data : []);
+      const list = Array.isArray(response.data)
+        ? response.data.filter((city) => !city.isDeleted)
+        : [];
+      const byName = (p) => String(p?.name || p?.stateName || "");
+      setPlaces(
+        [...list]
+          .sort((a, b) => byName(a).localeCompare(byName(b)))
+          .slice(0, 50)
+      );
+      // An unfiltered load is the country's full City list — that is what
+      // the Itinerary Place dropdowns search through (client-side).
+      if (!searchTerm) setItineraryPlaces(list);
     } catch (error) {
       console.log("axios call error for city list : ", error);
       setPlaces([]);
+      if (!searchTerm) setItineraryPlaces([]);
     } finally {
       setIsLoadingPlaces(false);
     }
   };
+
+  const loadPinnedPlaces = async (ids) => {
+    const unique = [...new Set(ids.filter((id) => id !== null && id !== undefined && id !== "").map(String))];
+    const results = await Promise.all(
+      unique.map((id) =>
+        axiosInstance
+          .get(`/api/province/${id}`)
+          .then((res) => ({ id: res.data.id, name: res.data.name || res.data.stateName }))
+          .catch(() => null)
+      )
+    );
+    setPinnedPlaces(results.filter(Boolean));
+  };
+
+  // Dropdown options for Arrive City and the itinerary day places: the
+  // current search results plus any saved city that is not among them.
+  const placeOptions = [
+    ...pinnedPlaces.filter((p) => !places.some((pl) => String(pl.id) === String(p.id))),
+    ...(Array.isArray(places)
+      ? places.map((place) => ({ id: place.id, name: place.name || place.stateName }))
+      : []),
+  ];
 
   const loadCurrencies = async () => {
     try {
@@ -929,6 +1141,8 @@ const PackageReg = () => {
 
       // Clear places and place selection when country changes
       setPlaces([]);
+      setItineraryPlaces([]);
+      setPinnedPlaces([]);
       setIsLoadingPlaces(false);
 
       setFormData((prev) => ({
@@ -936,6 +1150,11 @@ const PackageReg = () => {
         countryId: value,
         placeId: "", // Clear place selection
       }));
+      // Itinerary Places belong to the old country's City list too — clear
+      // them so a hidden, stale City id is never saved.
+      setPackageItinearyDTOList((prev) =>
+        prev.map((day) => ({ ...day, placeId: "" }))
+      );
 
       // Fetch cities for the selected country
       if (value) {
@@ -974,7 +1193,7 @@ const PackageReg = () => {
     if (!selectedPackage) return;
     try {
       setIsLoading(true);
-      // Determine the new status (if liveStatus is false, it's currently Active, so toggle to true for InActive)
+      // liveStatus true = Active, so the new status is the opposite of the current one.
       const newStatus = !selectedPackage.liveStatus;
       
       const res = await axiosInstance.patch(
@@ -983,7 +1202,7 @@ const PackageReg = () => {
       );
 
       if (res.data) {
-        toast.success(`Package ${newStatus ? 'deactivated' : 'activated'} successfully`);
+        toast.success(`Package ${newStatus ? 'activated' : 'deactivated'} successfully`);
       }
 
       await fetchPackageList(page, search);
@@ -1069,6 +1288,8 @@ const PackageReg = () => {
         overview: data.overview || "",
         noOfNights: data.noOfNights || "1",
         packageInformation: data.packageInformation || "",
+        supplierHotelsEnabled: Number(data.supplierHotelsEnabled) === 1,
+        supplierHotelProviders: parseSupplierProviders(data.supplierHotelProviders),
       });
 
       // Preload admin-defined "Standard Package Details" for the
@@ -1090,6 +1311,13 @@ const PackageReg = () => {
       } else {
         setSelectedCountryOption(null);
       }
+
+      loadPinnedPlaces([
+        ...(Array.isArray(data.arrivePlace) ? data.arrivePlace : [data.placeId]),
+        ...(Array.isArray(data.packageItinearyDTOList)
+          ? data.packageItinearyDTOList.map((it) => it.placeId)
+          : []),
+      ]);
 
       // Load itinerary data
       if (data.packageItinearyDTOList && Array.isArray(data.packageItinearyDTOList)) {
@@ -1277,6 +1505,17 @@ const PackageReg = () => {
         "containActivity",
         item.containActivity === 1 || item.containActivity === true ? 1 : 0
       );
+      if (
+        canManageSupplierHotels &&
+        Number(item.supplierHotelsEnabled) === 1 &&
+        item.supplierHotelProviders
+      ) {
+        formDataPayload.append("supplierHotelsEnabled", 1);
+        formDataPayload.append(
+          "supplierHotelProviders",
+          item.supplierHotelProviders
+        );
+      }
 
       // Package categories as array with proper indexing
       if (item.packageCategory && Array.isArray(item.packageCategory)) {
@@ -1719,11 +1958,13 @@ const PackageReg = () => {
   const goPrevTab = () => {
     if (!isFirstTab) setActiveTab(TAB_ORDER[currentTabIdx - 1]);
   };
-  const goNextTab = () => {
-    // Light per-tab guardrails: on Basic Details, warn if the required
-    // fields aren't filled but still let the user proceed (final submit
-    // enforces). On other tabs just advance.
-    if (activeTab === "basic") {
+  // Can the user leave `tab` going forward? Basic Details needs its
+  // required fields; Itinerary needs at least one day with a heading, place
+  // or activities. Shows the errors and a toast when not. View mode is never
+  // blocked — there is nothing to fix there.
+  const passesTabCheck = (tab) => {
+    if (isViewMode) return true;
+    if (tab === "basic") {
       const errs = validateForm(formData);
       const basicKeys = [
         "packageName", "packageCode", "packageType", "packageCategory",
@@ -1735,10 +1976,41 @@ const PackageReg = () => {
       if (Object.keys(basicErrs).length > 0) {
         setValidationErrors((prev) => ({ ...prev, ...basicErrs }));
         toast.error("Please fill required fields in Basic Details before continuing.");
-        return;
+        return false;
       }
     }
+    if (tab === "itinerary") {
+      const errs = validateForm(formData);
+      if (errs.itinerary) {
+        setValidationErrors((prev) => ({ ...prev, itinerary: errs.itinerary }));
+        toast.error(errs.itinerary);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const goNextTab = () => {
+    if (!passesTabCheck(activeTab)) return;
     if (!isLastTab) setActiveTab(TAB_ORDER[currentTabIdx + 1]);
+  };
+
+  // Clicking a tab name: going back is always allowed. Going forward runs
+  // the same checks as Next for every tab being skipped, and stops on the
+  // first one that fails so its message is on screen.
+  const handleTabSelect = (key) => {
+    if (!key) return;
+    const targetIdx = TAB_ORDER.indexOf(key);
+    if (targetIdx > currentTabIdx && currentTabIdx >= 0) {
+      for (let i = currentTabIdx; i < targetIdx; i++) {
+        const tab = TAB_ORDER[i];
+        if (!passesTabCheck(tab)) {
+          if (tab !== activeTab) setActiveTab(tab);
+          return;
+        }
+      }
+    }
+    setActiveTab(key);
   };
 
   return (
@@ -1747,9 +2019,24 @@ const PackageReg = () => {
       <div className="d-flex flex-grow-1">
         <Sidebar />
         <main className="flex-grow-1 p-4">
+          {/* Back to the signed-in user's dashboard — top-left, above the page card */}
+          <div className="mb-3">
+            <Button
+              variant="outline-secondary"
+              onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+              className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+            >
+              <FaArrowLeft />
+              Back
+            </Button>
+          </div>
+
           <Card className="shadow-sm rounded-xl">
-            <Card.Header className="d-flex justify-content-between align-items-center">
-              <div>
+            {/* Three parts: title (left), search box (centred), + Create (right).
+                The two sides share the leftover width equally, which keeps the
+                search box in the middle of the header. */}
+            <Card.Header className="d-flex justify-content-between align-items-center gap-3 flex-wrap">
+              <div style={{ flex: "1 1 0" }}>
                 {/* <Button
                   variant="outline-primary"
                   onClick={() => navigate(-1)}
@@ -1764,9 +2051,59 @@ const PackageReg = () => {
                   Packages
                 </span>
               </div>
-              <Button className="btn-green" onClick={handleCreate}>
-                + Create
-              </Button>
+              {/* Search by Package Name or Package Code — the list filters as
+                  the user types; the × clears it. */}
+              <div className="position-relative" style={{ flex: "0 1 380px", minWidth: 240 }}>
+                <Form.Control
+                  type="text"
+                  placeholder="Package Name or Package Code"
+                  value={searchTerm}
+                  onChange={(e) => handlePackageSearchChange(e.target.value)}
+                  // Same 40px height as the "+ Create" button beside it. Set
+                  // inline because other pages' stylesheets (Login.css,
+                  // PackageBooking_Stepper.css) make every .form-control taller
+                  // once they have loaded.
+                  style={{
+                    height: 40,
+                    paddingTop: 0,
+                    paddingBottom: 0,
+                    paddingRight: searchTerm ? 34 : undefined,
+                  }}
+                  aria-label="Search by Package Name or Package Code"
+                />
+                {searchTerm && (
+                  <button
+                    type="button"
+                    className="btn btn-link position-absolute top-50 end-0 translate-middle-y"
+                    style={{ border: "none", background: "none", color: "#6c757d", padding: "0 10px" }}
+                    onClick={clearPackageSearch}
+                    title="Clear search"
+                    aria-label="Clear search"
+                  >
+                    <FaTimes />
+                  </button>
+                )}
+              </div>
+              <div className="d-flex justify-content-end align-items-center gap-2" style={{ flex: "1 1 0" }}>
+                {/* Search button removed (2026-11-27): the list filters as you
+                    type. Kept commented out:
+                <Button
+                  className="btn-green d-inline-flex align-items-center gap-1"
+                  onClick={handlePackageSearch}
+                  disabled={isLoading}
+                >
+                  <FaSearch /> Search
+                </Button>
+                */}
+                {/* Fixed 40px tall, the same as the search box. */}
+                <Button
+                  className="btn-green d-inline-flex align-items-center"
+                  style={{ height: 40 }}
+                  onClick={handleCreate}
+                >
+                  + Create
+                </Button>
+              </div>
             </Card.Header>
             <Card.Body className="p-0">
               <Table responsive hover striped className="mb-0 align-middle">
@@ -1983,7 +2320,7 @@ const PackageReg = () => {
               )} */}
               <Tabs
                 activeKey={activeTab}
-                onSelect={(k) => k && setActiveTab(k)}
+                onSelect={handleTabSelect}
                 id="package-tabs"
                 className="mb-3"
               >
@@ -2014,6 +2351,8 @@ const PackageReg = () => {
                           <Form.Control
                             type="text"
                             placeholder="Enter package name"
+                            // packages.package_name is VARCHAR(255)
+                            maxLength={255}
                             value={formData.packageName}
                             isInvalid={!!validationErrors.packageName}
                             {...getFormControlProps(
@@ -2052,6 +2391,8 @@ const PackageReg = () => {
                           <Form.Control
                             type="text"
                             placeholder="Enter package code"
+                            // packages.package_code is VARCHAR(255)
+                            maxLength={255}
                             value={formData.packageCode}
                             onChange={(e) => {
                               setFormData((prev) => ({
@@ -2248,8 +2589,10 @@ const PackageReg = () => {
                               />
                             )} 
                           </div>
+                          {/* d-block: the message is not a direct sibling of
+                              the red input, so Bootstrap would keep it hidden. */}
                           {validationErrors.packageCategory && (
-                            <Form.Control.Feedback type="invalid">
+                            <Form.Control.Feedback type="invalid" className="d-block">
                               {validationErrors.packageCategory}
                             </Form.Control.Feedback>
                           )}
@@ -2293,6 +2636,11 @@ const PackageReg = () => {
                             </div>
                           )}
                         </Form.Group>
+                        {/* "Allow supplier hotels" was removed from this form:
+                            supplier hotels are no longer set per package. A
+                            package that already has it keeps its saved value
+                            (it is still loaded and posted back unchanged on
+                            save); a new package never gets it. */}
                       </Col>
                       <Col md={6}>
                         <Form.Group className="mb-3">
@@ -2443,6 +2791,14 @@ const PackageReg = () => {
                             isDisabled={isViewMode}
                             className={`react-select-container ${validationErrors.countryId ? "is-invalid" : ""}`}
                             classNamePrefix="react-select"
+                            // Red border on error: the global
+                            // .react-select__control.is-invalid rule
+                            // (custom.scss) needs the class on the control
+                            // itself, not on the outer container.
+                            classNames={{
+                              control: () =>
+                                validationErrors.countryId ? "is-invalid" : "",
+                            }}
                           />
                           {validationErrors.countryId && (
                             <div className="text-danger small mt-1">
@@ -2474,24 +2830,18 @@ const PackageReg = () => {
                                   ? "Loading places..."
                                   : "Search and select place"
                               }
-                              options={
-                                Array.isArray(places)
-                                  ? places.map((place) => ({
-                                    id: place.id,
-                                    name: place.name || place.stateName,
-                                  }))
-                                  : []
-                              }
+                              options={placeOptionsFor(formData.placeId)}
                               isInvalid={!!validationErrors.placeId}
-                              disabled={
-                                isViewMode ||
-                                !formData.countryId ||
-                                isLoadingPlaces
-                              }
+                              // Not disabled while a search is loading: that
+                              // dropped focus mid-typing. The dropdown shows
+                              // its own spinner instead.
+                              disabled={isViewMode || !formData.countryId}
                               isLoading={isLoadingPlaces}
                             />
+                            {/* d-block: SearchableSelect wraps the red input,
+                                so Bootstrap would keep this message hidden. */}
                             {validationErrors.placeId && (
-                              <Form.Control.Feedback type="invalid">
+                              <Form.Control.Feedback type="invalid" className="d-block">
                                 {validationErrors.placeId}
                               </Form.Control.Feedback>
                             )}
@@ -2545,7 +2895,7 @@ const PackageReg = () => {
                         </Form.Group>
                         <Form.Group className="mb-3">
                           <Form.Label>
-                            No of nights <span className="text-danger">*</span>
+                            No of nights 
                           </Form.Label>
                           <Form.Select
                             value={formData.noOfNights}
@@ -2617,6 +2967,14 @@ const PackageReg = () => {
                     )}
                   </div>
                   {console.log("packageItinearyDTOList::" , packageItinearyDTOList)}
+                  {/* Itinerary error — set by Next or the final save; it
+                      clears as soon as a day gets a heading, place or
+                      activities (see updateItineraryDay). */}
+                  {validationErrors.itinerary && (
+                    <div className="alert alert-danger py-2 small mb-3" role="alert">
+                      {validationErrors.itinerary}
+                    </div>
+                  )}
                   {packageItinearyDTOList.map((day, index) => (
                     <Card key={index} className="mb-3">
                       <Card.Header className="d-flex justify-content-between align-items-center">
@@ -2641,6 +2999,10 @@ const PackageReg = () => {
                           <Col md={6}>
                             <Form.Group className="mb-3">
                               <Form.Label>Place</Form.Label>
+                              {/* Searches the country's full City list in
+                                  the browser — no server call per keystroke,
+                                  so the field never disables itself (and
+                                  drops focus) while the user is typing. */}
                               <SearchableSelect
                                 name={`placeId_${index}`}
                                 value={day.placeId}
@@ -2651,31 +3013,23 @@ const PackageReg = () => {
                                     e.target.value
                                   )
                                 }
-                                onInputChange={(inputValue) => {
-                                  if (itineraryPlaceDebounceRef.current) {
-                                    clearTimeout(itineraryPlaceDebounceRef.current);
-                                  }
-                                  itineraryPlaceDebounceRef.current = setTimeout(() => {
-                                    if (formData.countryId) {
-                                      cityList(formData.countryId, inputValue);
-                                    }
-                                  }, 400);
-                                }}
                                 placeholder={
-                                  isLoadingPlaces
+                                  !formData.countryId
+                                    ? "Select Arriving Destination in Basic Details first"
+                                    : isLoadingPlaces && itineraryPlaces.length === 0
                                     ? "Loading places..."
                                     : "Search and select destination"
                                 }
                                 options={
-                                  Array.isArray(places)
-                                    ? places.map((place) => ({
+                                  Array.isArray(itineraryPlaces)
+                                    ? itineraryPlaces.map((place) => ({
                                       id: place.id,
                                       name: place.name || place.stateName,
                                     }))
                                     : []
                                 }
-                                disabled={isViewMode || !formData.countryId || isLoadingPlaces}
-                                isLoading={isLoadingPlaces}
+                                disabled={isViewMode || !formData.countryId}
+                                isLoading={isLoadingPlaces && itineraryPlaces.length === 0}
                               />
                             </Form.Group>
                           </Col>

@@ -20,12 +20,21 @@ import {
   FaUser,
   FaUsers,
   FaInbox,
+  FaArrowLeft,
+  FaExclamationCircle,
 } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
 import Sidebar from "../../components/Sidebar";
 import Topbar from "../../components/TopBar";
 import { toast } from "react-hot-toast";
+import RoomCountSummary, { countRoomTypes } from "../../components/RoomCountSummary";
 import "../../styles/HotelBookingListModern.css";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import { getCurrentActiveRole } from "../../utils/authSession";
+// .pagination-modern — the orange rounded pager used on /new-booking/hotel and
+// the report pages. Every rule in this stylesheet is namespaced under its own
+// class names, so importing it here changes nothing else on this page.
+import "../../styles/HotelSearch.css";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 
@@ -50,6 +59,7 @@ const COLUMN_WIDTHS = {
   // Slightly trimmed to fund the wider Payment Status + Notification
   // columns below. Hotel names still wrap cleanly at word boundary.
   bookingDetails: "210px",
+  noOfRooms: "120px",
   deadlineDate: "105px",
   paymentMode: "110px",
   // Widened so "Payment Pending" stays on one line.
@@ -89,87 +99,91 @@ const getPaymentModeLabel = (booking) => {
   return "-";
 };
 
-// Resolve the Payment Status label from the booking's DISPLAYED status — same
-// mapping as /booking-details/hotel-booking-list:
-//   Confirmed                      → Payment Pending
-//   ReConfirmed                    → Paid
-//   ReConfirmed/Cancelled          → Paid
-//   Confirmed/Cancelled            → Un-Paid
-//   On Request/Confirmed/Cancelled → Un-Paid
-// plus one Day-Stay-specific rule: an On Request booking — whether or not
-// step-1 Confirm has landed — reads "Payment Pending", because the money has
-// not been collected yet.
-// Anything else — Not Confirmed, Rejected, or an unknown/empty status — has no
-// defined mapping and renders "-".
+// Notification + Payment Status follow the same configurations as
+// /booking-details/hotel-booking-list:
 //
-// A cancelled booking reports whether the money had already been collected at
-// the point of cancellation rather than the cancellation itself: a history that
-// reached ReConfirmed was paid, one that stopped at On Request / Confirmed
-// never was.
+//   Booking state                      Notification          Payment Status
+//   Confirmed                          Confirmed (green)     Payment Pending
+//   On Request, step-1 Confirm pending On Request (orange)   Payment Pending
+//   ReConfirmed                        ReConfirmed (green)   Paid
+//   Cancelled after ReConfirmed        Cancelled (red)       Paid
+//   Cancelled before ReConfirmed       Cancelled (red)       Un-Paid
+//   Not Confirmed                      Not Confirmed (red)   -
+//   anything else / empty              raw text              -
 //
-// It is fed the same `statusText` the Notification cell renders, so the two
-// columns can never disagree.
-const getPaymentStatusLabel = (booking, displayStatus) => {
-  const segments = String(displayStatus || "")
-    .split("/")
-    .map((seg) => seg.replace(/\s+/g, "").toLowerCase())
-    .filter(Boolean);
+// The hotel engine stamps confirmationStatus = "Cancelled" on cancellation and
+// keeps the prior state on cancelledFromStatus. Day Stay instead sets the
+// `isCancelled` flag and leaves confirmationStatus at its prior value, so the
+// flag is folded in here to land on the same "Cancelled" display, and the
+// prior state is read from the fields that survive the cancellation.
 
-  // Cancelled histories are settled by what the booking reached BEFORE the
-  // cancellation, so check this ahead of the confirm-history collapse — and
-  // ahead of the On Request branch, matching how the Notification cell orders
-  // its pills (a cancelled On Request row shows "Cancelled", not "On Request").
-  const latest = segments.length > 0 ? segments[segments.length - 1] : "";
-  if (latest === "cancelled" || latest === "canceled") {
-    // Day Stay has no `cancelledFromStatus` column (unlike the hotel booking),
-    // and `statusText` collapses to "Cancelled" once isCancelled is set — so the
-    // prior state is recovered from the fields that survive the cancellation:
+// Displayed status label — the single source both columns read, so they can
+// never disagree.
+const resolveDisplayStatus = (booking) => {
+  if (booking?.isCancelled) return "Cancelled";
+
+  // `confirmationStatus` first, then the legacy `status`. A confirm-history
+  // compound ("Confirmed / ReConfirmed") collapses to its LATEST segment.
+  const rawStatus = String(
+    booking?.confirmationStatus || booking?.status || "",
+  ).trim();
+  const rawSegments = rawStatus.split("/").map((seg) => seg.trim());
+  const isConfirmHistoryCompound =
+    rawSegments.length > 1 &&
+    rawSegments.every((seg) =>
+      ["confirmed", "reconfirmed"].includes(seg.replace(/\s+/g, "").toLowerCase()),
+    );
+  const effective = isConfirmHistoryCompound
+    ? rawSegments[rawSegments.length - 1]
+    : rawStatus;
+  const norm = effective.replace(/\s+/g, "").toLowerCase();
+
+  if (norm === "cancelled" || norm === "canceled") return "Cancelled";
+  if (norm === "rejected") return "Rejected";
+  if (norm === "reconfirmed") return "ReConfirmed";
+
+  // On Request room: a day-stay On Request booking is CREATED on flow
+  // REQUESTED (confirmationStatus "Not Confirmed"), so this is keyed off
+  // `roomStatus`, not the status text. It reads "On Request" until step-1
+  // Confirm lands (onRequestConfirmed), then plain "Confirmed" — same as the
+  // hotel list.
+  const isOnRequestRoom = /^on\s*request$/i.test(
+    String(booking?.roomStatus || "").trim(),
+  );
+  if (isOnRequestRoom) {
+    return booking?.onRequestConfirmed ? "Confirmed" : "On Request";
+  }
+
+  if (norm === "confirmed") return "Confirmed";
+  if (norm === "notconfirmed") return "Not Confirmed";
+  return effective;
+};
+
+// Payment Status for the label resolveDisplayStatus returned.
+const getPaymentStatusLabel = (booking, displayStatus) => {
+  switch (displayStatus) {
+    case "Confirmed":
+    case "On Request":
+      // Money not collected yet.
+      return "Payment Pending";
+    case "ReConfirmed":
+      return "Paid";
+    case "Cancelled": {
+      // Settled by what the booking had reached BEFORE the cancellation:
     // confirmationStatus still holds "Confirmed" / "ReConfirmed", and
-    // reconfirmation / reconfirmedAt record that a reconfirm actually happened.
+      // reconfirmation / reconfirmedAt record that a reconfirm happened.
     const priorNormalized = String(booking?.confirmationStatus || "")
       .replace(/\s+/g, "")
       .toLowerCase();
     const wasReconfirmedBeforeCancel =
       booking?.reconfirmation === true ||
       !!booking?.reconfirmedAt ||
-      segments.includes("reconfirmed") ||
       priorNormalized.includes("reconfirmed");
     return wasReconfirmedBeforeCancel ? "Paid" : "Un-Paid";
   }
-
-  if (latest === "rejected") return "-";
-
-  // On Request → Payment Pending: the booking is live but the money has not
-  // been collected yet.
-  //
-  // This is keyed off `roomStatus`, NOT the status text, because a day-stay On
-  // Request booking is CREATED on flow REQUESTED — which the backend maps to
-  // confirmationStatus "Not Confirmed" (DayStayBookingServiceImpl's flow switch),
-  // so the status text never reads "On Request". The Notification cell resolves
-  // its own On Request pill the same way, which keeps the two columns in
-  // lockstep. Covers both "On Request" and, after step-1 Confirm,
-  // "On Request/Confirmed" (onRequestConfirmed = true).
-  //
-  // Cancelled and Rejected are handled above so they keep precedence, exactly
-  // as in the Notification cell; a reconfirmed row falls through to "Paid".
-  const isOnRequestRoom = /^on\s*request$/i.test(
-    String(booking?.roomStatus || "").trim(),
-  );
-  if (isOnRequestRoom && latest !== "reconfirmed") return "Payment Pending";
-
-  if (segments.length === 0) return "-";
-
-  // Collapse a confirm-history compound ("Confirmed / ReConfirmed") to its
-  // LATEST segment, exactly as the hotel list does.
-  const isConfirmHistoryCompound =
-    segments.length > 1 &&
-    segments.every((seg) => ["confirmed", "reconfirmed"].includes(seg));
-  const effective = isConfirmHistoryCompound ? latest : segments.join("/");
-
-  if (effective === "reconfirmed") return "Paid";
-  if (effective === "confirmed") return "Payment Pending";
-
+    default:
   return "-";
+  }
 };
 
 // Every customer/guest name on a day-stay booking. The list payload
@@ -197,6 +211,16 @@ const getGuestNames = (booking) => {
     if (n) names.push(n);
   }
   return names;
+};
+
+// No. of Rooms column — one `rooms[]` entry per booked room, grouped by
+// category. Falls back to the stored `noOfRooms` when no room rows exist.
+const getRoomSummary = (booking) => {
+  const rooms = Array.isArray(booking?.rooms) ? booking.rooms : [];
+  return {
+    total: rooms.length || booking?.noOfRooms || 0,
+    lines: countRoomTypes(rooms, (r) => r.roomCategory),
+  };
 };
 
 // "dd/mm/yyyy" — same shape HotelBookingList uses in the table cells.
@@ -227,14 +251,14 @@ export default function DayStayBookingList() {
   // Reads currentActiveRole first (multi-role logins), then falls back to
   // userRole (single-role logins).
   const [role, setRole] = useState(() => {
-    return localStorage.getItem("currentActiveRole")?.toLowerCase() || null;
+    return sessionStorage.getItem("currentActiveRole")?.toLowerCase() || null;
   });
   useEffect(() => {
-    const storedRole = localStorage.getItem("currentActiveRole")?.toLowerCase();
+    const storedRole = sessionStorage.getItem("currentActiveRole")?.toLowerCase();
     if (storedRole && storedRole !== role) {
       setRole(storedRole);
     } else if (!storedRole) {
-      const userRoles = (localStorage.getItem("userRole") || "")
+      const userRoles = (sessionStorage.getItem("userRole") || "")
         .toLowerCase()
         .split(",");
       if (userRoles.includes("agent")) setRole("agent");
@@ -299,7 +323,28 @@ export default function DayStayBookingList() {
     try {
       setLoading(true);
       const res = await axiosInstance.get("/api/day-stay-booking");
-      setBookings(Array.isArray(res.data) ? res.data : []);
+      const dayStayRows = Array.isArray(res.data) ? res.data : [];
+      // Supplier hotels booked from the Day Stay page live in hotel_booking, so
+      // they come from their own endpoint (empty unless that feature is on).
+      // If that call fails the day-stay bookings still show, exactly as before.
+      let supplierRows = [];
+      try {
+        const supplierRes = await axiosInstance.get(
+          "/api/day-stay-booking/supplier-bookings",
+        );
+        if (Array.isArray(supplierRes.data)) supplierRows = supplierRes.data;
+      } catch (err) {
+        console.warn("Could not load Day Stay supplier bookings.", err);
+      }
+      setBookings(
+        supplierRows.length === 0
+          ? dayStayRows
+          : [...dayStayRows, ...supplierRows].sort(
+              (a, b) =>
+                new Date(b.createdAt || b.bookingDate || 0) -
+                new Date(a.createdAt || a.bookingDate || 0),
+            ),
+      );
     } catch {
       toast.error("Failed to load Day Stay bookings");
       setBookings([]);
@@ -311,6 +356,18 @@ export default function DayStayBookingList() {
   useEffect(() => {
     fetchBookings();
   }, []);
+
+  // A supplier booking opens the standard hotel booking page, which cancels with
+  // the supplier. A day-stay booking opens its own page, as always.
+  const openBookingDetails = (b) => {
+    if (b.source === "API") {
+      navigate(`/booking-details/hotel-booking/${b.hotelBookingId}`);
+      return;
+    }
+    navigate(`/booking-details/day-stay-booking/${b.id}`, {
+      state: { booking: b },
+    });
+  };
 
   // Apply search + status + time-period + check-in-date filters in one pass.
   const filteredBookings = useMemo(() => {
@@ -394,6 +451,26 @@ export default function DayStayBookingList() {
     setPage(1);
   }, [search, status, checkInDateFilter, selectedMonth, selectedYear, perPage]);
 
+  // "Clear" next to the Check-in Date filter resets every filter on the
+  // page — search, Booking Type, Check-in Date and the Time Period month /
+  // year — back to their defaults (the effect above then returns to page 1).
+  // It is enabled as soon as any one of them is set (it used to clear only
+  // the date). Same behaviour as the Hotel / Last Minute / Long Stay lists.
+  const hasActiveFilters =
+    Boolean(search.trim()) ||
+    status !== "all" ||
+    Boolean(checkInDateFilter) ||
+    Boolean(selectedMonth) ||
+    Boolean(selectedYear);
+
+  const handleClearFilters = () => {
+    setSearch("");
+    setStatus("all");
+    setCheckInDateFilter("");
+    setSelectedMonth("");
+    setSelectedYear("");
+  };
+
   // Pagination derived from the filtered list (single client-side window).
   const totalEntries = filteredBookings.length;
   const safeTotalPages = Math.max(1, Math.ceil(totalEntries / perPage));
@@ -408,6 +485,30 @@ export default function DayStayBookingList() {
   const displayEnd = hasResults
     ? Math.min(serialNumberBase + pageBookings.length, totalEntries)
     : 0;
+
+  // Page buttons, as on /booking-details/hotel-booking-list and the report
+  // pages: always the first 3 and last 3 pages, plus the current page and its
+  // neighbours; "…" fills each gap. A gap of a single page shows that page
+  // instead — an ellipsis there would hide nothing. 30 pages on page 1 →
+  // 1 2 3 … 28 29 30.
+  const pageNumbers = useMemo(() => {
+    const EDGE_PAGES = 3;
+    const shown = new Set();
+    for (let i = 1; i <= Math.min(EDGE_PAGES, safeTotalPages); i++) shown.add(i);
+    for (let i = Math.max(1, safeTotalPages - EDGE_PAGES + 1); i <= safeTotalPages; i++) shown.add(i);
+    for (let i = Math.max(1, currentPage - 1); i <= Math.min(safeTotalPages, currentPage + 1); i++) {
+      shown.add(i);
+    }
+    const sorted = Array.from(shown).sort((a, b) => a - b);
+    const nums = [];
+    sorted.forEach((n, idx) => {
+      const prev = sorted[idx - 1];
+      if (prev !== undefined && n - prev === 2) nums.push(prev + 1);
+      else if (prev !== undefined && n - prev > 2) nums.push(`ellipsis-${prev}`);
+      nums.push(n);
+    });
+    return nums;
+  }, [safeTotalPages, currentPage]);
 
   const baseCellStyle = {
     padding: "0.5rem 0.6rem",
@@ -440,6 +541,18 @@ export default function DayStayBookingList() {
           style={{ width: "100%", overflow: "hidden" }}
         >
           <Container fluid className="px-0">
+            {/* Back to the signed-in user's dashboard — top-left, above the header row */}
+            <div className="mb-3">
+              <Button
+                variant="outline-secondary"
+                onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+                className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+              >
+                <FaArrowLeft />
+                Back
+              </Button>
+            </div>
+
             {/* Header: Title + Search (left) | Time Period (right) */}
             <div className="d-flex justify-content-between align-items-end mb-3 hbl-header">
               <div className="hbl-header-left">
@@ -568,9 +681,9 @@ export default function DayStayBookingList() {
                           <Button
                             variant="outline-secondary"
                             size="sm"
-                            onClick={() => setCheckInDateFilter("")}
-                            disabled={!checkInDateFilter}
-                            aria-label="Clear check-in date filter"
+                            onClick={handleClearFilters}
+                            disabled={!hasActiveFilters}
+                            aria-label="Clear all filters"
                             style={{ fontSize: "0.85rem", height: "46px", whiteSpace: "nowrap" }}
                           >
                             Clear
@@ -697,6 +810,15 @@ export default function DayStayBookingList() {
                             style={{
                               ...baseHeaderStyle,
                               textAlign: "center",
+                              width: COLUMN_WIDTHS.noOfRooms,
+                            }}
+                          >
+                            No. of Rooms
+                          </th>
+                          <th
+                            style={{
+                              ...baseHeaderStyle,
+                              textAlign: "center",
                               width: COLUMN_WIDTHS.deadlineDate,
                             }}
                           >
@@ -747,7 +869,7 @@ export default function DayStayBookingList() {
                         {pageBookings.length === 0 ? (
                           <tr>
                             <td
-                              colSpan={role === "admin" ? 11 : 10}
+                              colSpan={role === "admin" ? 13 : 12}
                               className="text-center py-5 text-muted"
                               style={{
                                 border: "1px solid #dee2e6",
@@ -768,12 +890,9 @@ export default function DayStayBookingList() {
                           </tr>
                         ) : (
                           pageBookings.map((b, i) => {
-                            // Notification pill sources: `confirmationStatus`
-                            // first (matches Hotel exactly), then falls back to
-                            // legacy `status`; `isCancelled` overrides both.
-                            const statusText = b.isCancelled
-                              ? "Cancelled"
-                              : (b.confirmationStatus || b.status || "");
+                            // Displayed status — hotel-booking-list
+                            // configurations, see resolveDisplayStatus.
+                            const statusText = resolveDisplayStatus(b);
                             const timeRange =
                               trimTime(b.checkInTime) && trimTime(b.checkOutTime)
                                 ? `${trimTime(b.checkInTime)} – ${trimTime(b.checkOutTime)}`
@@ -973,6 +1092,15 @@ export default function DayStayBookingList() {
                                   </div>
                                 </td>
                                 <td
+                                  style={{
+                                    ...baseCellStyle,
+                                    textAlign: "center",
+                                    width: COLUMN_WIDTHS.noOfRooms,
+                                  }}
+                                >
+                                  <RoomCountSummary {...getRoomSummary(b)} />
+                                </td>
+                                <td
                                   className="text-muted"
                                   style={{
                                     ...baseCellStyle,
@@ -1071,23 +1199,14 @@ export default function DayStayBookingList() {
                                     whiteSpace: "nowrap",
                                   }}
                                 >
-                                  {/* Notification — mirrors HotelBookingList's
-                                      per-row status pill (Confirmed / ReConfirmed
-                                      green, On Request orange, Not Confirmed
-                                      red, Cancelled red). Read-only here —
-                                      the click-to-confirm affordance is on the
+                                  {/* Notification — same pills as
+                                      HotelBookingList (Confirmed / ReConfirmed
+                                      green, On Request orange, Not Confirmed /
+                                      Cancelled red). Read-only here — the
+                                      click-to-confirm affordance is on the
                                       detail view. */}
                                   {(() => {
                                     const raw = statusText || "-";
-                                    const norm = String(raw)
-                                      .replace(/\s+/g, "")
-                                      .toLowerCase();
-                                    const isConfirmed = norm === "confirmed";
-                                    const isReconfirmed = norm === "reconfirmed";
-                                    const isCancelled = norm === "cancelled";
-                                    const isOnRequestRoom = /^on\s*request$/i.test(
-                                      String(b.roomStatus || "").trim(),
-                                    );
                                     const pill = (color, text) => (
                                       <span
                                         style={{
@@ -1104,38 +1223,25 @@ export default function DayStayBookingList() {
                                         {text}
                                       </span>
                                     );
-                                    // On Request chain — mirrors the detail
-                                    // view's breadcrumb. Day-stay On Request
-                                    // bookings are CREATED as "Not Confirmed"
-                                    // (flow REQUESTED), so key on the room
-                                    // status, not on a Confirmed text match:
-                                    //   created            → orange "On Request"
-                                    //   after step-1 Confirm → green "Confirmed"
-                                    //
-                                    // Only the LATEST status is shown in the
-                                    // list; the compound "On Request/Confirmed"
-                                    // breadcrumb stays on the detail view.
-                                    // Once step-1 Confirm has happened the
-                                    // room is functionally Confirmed, so it
-                                    // gets the green Confirmed pill — same
-                                    // treatment a genuinely-confirmed row
-                                    // would receive. ReConfirmed / Cancelled /
-                                    // Rejected fall through to the standard
-                                    // pills below.
-                                    const isRejected = norm === "rejected";
-                                    if (
-                                      isOnRequestRoom &&
-                                      !isReconfirmed &&
-                                      !isCancelled &&
-                                      !isRejected
-                                    ) {
-                                      return b.onRequestConfirmed
-                                        ? pill("#06a301", "Confirmed")
-                                        : pill("#e67e22", "On Request");
+                                    if (raw === "On Request") return pill("#e67e22", raw);
+                                    if (raw === "Confirmed" || raw === "ReConfirmed") {
+                                      return pill("#06a301", raw);
                                     }
-                                    if (isConfirmed) return pill("#06a301", "Confirmed");
-                                    if (isReconfirmed) return pill("#06a301", "ReConfirmed");
-                                    if (isCancelled) return pill("#dc3545", "Cancelled");
+                                    if (raw === "Cancelled" || raw === "Rejected") {
+                                      return pill("#dc3545", raw);
+                                    }
+                                    if (raw === "Not Confirmed") {
+                                      return pill(
+                                        "#dc3545",
+                                        <>
+                                          {raw}
+                                          <FaExclamationCircle
+                                            style={{ fontSize: "15px", color: "#ff9800" }}
+                                            title="Non-refundable booking."
+                                          />
+                                        </>,
+                                      );
+                                    }
                                     return (
                                       <span className="text-muted" style={{ fontSize: "0.82rem" }}>
                                         {raw}
@@ -1160,22 +1266,14 @@ export default function DayStayBookingList() {
                                         color: "#007bff",
                                         cursor: "pointer",
                                       }}
-                                      onClick={() =>
-                                        navigate(
-                                          `/booking-details/day-stay-booking/${b.id}`,
-                                          { state: { booking: b } },
-                                        )
-                                      }
+                                      onClick={() => openBookingDetails(b)}
                                       onKeyDown={(e) => {
                                         if (
                                           e.key === "Enter" ||
                                           e.key === " "
                                         ) {
                                           e.preventDefault();
-                                          navigate(
-                                            `/booking-details/day-stay-booking/${b.id}`,
-                                            { state: { booking: b } },
-                                          );
+                                          openBookingDetails(b);
                                         }
                                       }}
                                     />
@@ -1238,49 +1336,34 @@ export default function DayStayBookingList() {
                         ))}
                       </Form.Select>
                     </div>
-                    <Pagination className="mb-0">
+                    {/* The /new-booking/hotel pager (pagination-modern) —
+                        same as /booking-details/hotel-booking-list. */}
+                    <Pagination className="mb-0 pagination-modern">
                       <Pagination.Prev
                         disabled={currentPage === 1}
                         onClick={() =>
                           currentPage > 1 && setPage(currentPage - 1)
                         }
-                        style={{
-                          cursor:
-                            currentPage === 1 ? "not-allowed" : "pointer",
-                          opacity: currentPage === 1 ? 0.5 : 1,
-                        }}
                       />
-                      {Array.from(
-                        { length: safeTotalPages },
-                        (_, i) => i + 1,
-                      ).map((pageNumber) => (
-                        <Pagination.Item
-                          key={pageNumber}
-                          active={currentPage === pageNumber}
-                          onClick={() => setPage(pageNumber)}
-                          style={{
-                            cursor: "pointer",
-                            minWidth: "38px",
-                            textAlign: "center",
-                          }}
-                        >
-                          {pageNumber}
-                        </Pagination.Item>
-                      ))}
+                      {pageNumbers.map((n) =>
+                        typeof n === "number" ? (
+                          <Pagination.Item
+                            key={n}
+                            active={n === currentPage}
+                            onClick={() => setPage(n)}
+                          >
+                            {n}
+                          </Pagination.Item>
+                        ) : (
+                          <Pagination.Ellipsis key={n} disabled />
+                        ),
+                      )}
                       <Pagination.Next
-                        disabled={currentPage === safeTotalPages}
+                        disabled={currentPage >= safeTotalPages}
                         onClick={() =>
                           currentPage < safeTotalPages &&
                           setPage(currentPage + 1)
                         }
-                        style={{
-                          cursor:
-                            currentPage === safeTotalPages
-                              ? "not-allowed"
-                              : "pointer",
-                          opacity:
-                            currentPage === safeTotalPages ? 0.5 : 1,
-                        }}
                       />
                     </Pagination>
                   </div>

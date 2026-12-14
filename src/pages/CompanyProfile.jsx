@@ -401,7 +401,7 @@ export default function CompanyProfile() {
 
   const handleDelete = (item) => {
     Swal.fire({
-      title: `Are you sure? You want to delete ${item.companyName}`,
+      titleText: `Are you sure? You want to delete ${item.companyName}`,
       icon: "warning",
       showCancelButton: true,
       confirmButtonColor: "#d33",
@@ -420,8 +420,12 @@ export default function CompanyProfile() {
             toast.success("Company Profile deleted successfully");
             fetchCompanyList(page, searchTerm);
           })
-          .catch(() => {
-            toast.error("Failed to delete company profile");
+          .catch((error) => {
+            // The server says why, e.g. the company still has logins.
+            toast.error(
+              error?.response?.data?.message ||
+                "Failed to delete company profile",
+            );
           });
       }
     });

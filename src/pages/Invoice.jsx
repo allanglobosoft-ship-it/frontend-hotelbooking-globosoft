@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import {
   Card,
   Button,
@@ -15,6 +15,9 @@ import Sidebar from "../components/Sidebar";
 import Topbar from "../components/TopBar";
 import axiosInstance from "../components/AxiosInstance";
 import { toast } from "react-hot-toast";
+import jsPDF from "jspdf";
+import autoTable from "jspdf-autotable";
+import { csvCell } from "../utils/csvSafe";
 import {
   FaPrint,
   FaFileExcel,
@@ -30,6 +33,11 @@ import {
   FaInbox,
 } from "react-icons/fa";
 import "../styles/Invoice.css";
+// .pagination-modern — the rounded brand-colour pager used on /new-booking/hotel,
+// Online Daily Sales, Time Limit Online Sales and Hotel Booking History.
+// Every rule in that stylesheet is namespaced under its own class names, so
+// importing it here changes nothing else on this page.
+import "../styles/HotelSearch.css";
 
 // Shared invoice-table cell styling. Identical to the per-cell inline
 // styles used previously — only the repetition has been removed.
@@ -66,6 +74,13 @@ const TABLE_CHROME_PX = 88; // column header row + pagination bar
 const MIN_ROWS_PER_PAGE = 3;
 const MAX_ROWS_PER_PAGE = 10; // the list shows at most 10 invoices per page
 
+// The Excel export and the Print PDF pull every invoice, not just the rows on
+// screen, in pages of this size.
+const EXPORT_PAGE_SIZE = 500;
+
+// Brand red (#EC0B43, the page title colour) as RGB, for the PDF header row.
+const PRINT_BRAND_RGB = [236, 11, 67];
+
 // Proportional column widths — they add up to 100% so the grid always spans
 // exactly the available width, whatever the window size.
 const COLUMN_WIDTHS = {
@@ -99,6 +114,24 @@ export default function Invoice() {
   const [totalElements, setTotalElements] = useState(0);
   const [totalPages, setTotalPages] = useState(0);
   const [hasAppliedFilters, setHasAppliedFilters] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [isPrinting, setIsPrinting] = useState(false);
+  const [pdfTitle, setPdfTitle] = useState("Invoice PDF");
+
+  // The source and criteria the list was last loaded with, so the Excel export
+  // and the Print PDF fetch the same invoices the page shows (criteria edited
+  // afterwards without pressing Search are not applied).
+  const lastQueryRef = useRef({ filtered: false });
+
+  // The Print PDF is a local blob: its URL is released when the viewer
+  // closes, or when the page unmounts with the viewer still open.
+  const printBlobUrlRef = useRef("");
+  useEffect(
+    () => () => {
+      if (printBlobUrlRef.current) URL.revokeObjectURL(printBlobUrlRef.current);
+    },
+    [],
+  );
 
   // The page size is derived from the viewport rather than fixed, so the grid
   // always shows as many rows as fit and never needs a scrollbar. 0 means
@@ -107,10 +140,10 @@ export default function Invoice() {
   const tableAreaRef = useRef(null);
   const measuredRowsRef = useRef(0);
 
-  const activeRole = (localStorage.getItem("currentActiveRole") || "")
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
@@ -191,6 +224,7 @@ export default function Invoice() {
   };
 
   const fetchInitialInvoiceData = async (pageNumber = 0) => {
+    lastQueryRef.current = { filtered: false };
     setIsLoading(true);
     setError("");
     try {
@@ -214,6 +248,7 @@ export default function Invoice() {
   };
 
   const fetchFilteredInvoiceData = async (pageNumber = 0) => {
+    lastQueryRef.current = { filtered: true, agent, fromDate, toDate };
     setIsLoading(true);
     setError("");
     try {
@@ -301,6 +336,36 @@ export default function Invoice() {
       window.removeEventListener("resize", handleResize);
     };
   }, []);
+
+  // Page buttons, as on Online Daily Sales, Time Limit and Hotel Booking
+  // History: always the first 3 and last 3 pages, plus the current page and
+  // its neighbours; "…" fills each gap. A gap of a single page shows that
+  // page instead — an ellipsis there would hide nothing.
+  // 30 pages on page 1 → 1 2 3 … 28 29 30.
+  const pageNumbers = useMemo(() => {
+    const EDGE_PAGES = 3;
+    const shown = new Set();
+    for (let i = 1; i <= Math.min(EDGE_PAGES, totalPages); i++) shown.add(i);
+    for (let i = Math.max(1, totalPages - EDGE_PAGES + 1); i <= totalPages; i++) {
+      shown.add(i);
+    }
+    for (
+      let i = Math.max(1, currentPage - 1);
+      i <= Math.min(totalPages, currentPage + 1);
+      i++
+    ) {
+      shown.add(i);
+    }
+    const sorted = Array.from(shown).sort((a, b) => a - b);
+    const nums = [];
+    sorted.forEach((n, idx) => {
+      const prev = sorted[idx - 1];
+      if (prev !== undefined && n - prev === 2) nums.push(prev + 1);
+      else if (prev !== undefined && n - prev > 2) nums.push(`ellipsis-${prev}`);
+      nums.push(n);
+    });
+    return nums;
+  }, [totalPages, currentPage]);
 
   // Load all invoice records by default, then keep pagination on the current
   // data source: initial list until filters are applied, filtered list after.
@@ -405,28 +470,360 @@ export default function Invoice() {
   // Shows the booking amount in the currency it was confirmed in: when the
   // row carries a non-AED display currency + converted amount, render that;
   // otherwise fall back to the AED total.
-  const formatBookingAmount = (invoice) => {
-    if (!invoice) return "-";
+  //
+  // billed = true shows what is still invoiced: the backend's invoiceAmount
+  // (invoiceDisplayAmount in the display currency) is 0 — or only the
+  // non-refundable rooms' share — for a booking cancelled on or before its
+  // deadline, in-house or supplier. Rows without it (other booking types,
+  // older API) show the booking total.
+  //
+  // bookingAmountParts holds the rule; formatBookingAmount renders it for the
+  // grid and the Excel export writes the currency and number separately.
+  const bookingAmountParts = (invoice, billed = true) => {
+    const hasInvoiceAmount =
+      billed &&
+      invoice.invoiceAmount !== null &&
+      invoice.invoiceAmount !== undefined;
     const code = invoice.displayCurrencyCode;
     const amt = Number(invoice.displayAmount);
     if (code && code !== "AED" && Number.isFinite(amt) && amt > 0) {
-      return `${code} ${amt.toLocaleString("en-US", {
+      const shown =
+        hasInvoiceAmount &&
+        invoice.invoiceDisplayAmount !== null &&
+        invoice.invoiceDisplayAmount !== undefined
+          ? Number(invoice.invoiceDisplayAmount)
+          : amt;
+      return { code, amount: shown };
+    }
+    return {
+      code: "AED",
+      amount: hasInvoiceAmount ? invoice.invoiceAmount : invoice.totalRate,
+    };
+  };
+
+  const formatBookingAmount = (invoice, billed = true) => {
+    if (!invoice) return "-";
+    const { code, amount } = bookingAmountParts(invoice, billed);
+    if (code !== "AED") {
+      return `${code} ${amount.toLocaleString("en-US", {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
       })}`;
     }
-    return formatCurrency(invoice.totalRate); // existing AED formatter
+    // existing AED formatter
+    return formatCurrency(amount);
   };
 
-  const handlePrint = () => {
-    window.print();
+  // Tooltip on the amount cell, so a 0.00 (or reduced) amount explains itself.
+  const amountTitle = (invoice) =>
+    invoice?.cancelledBeforeDeadline
+      ? `Cancelled before the deadline. Booking value: ${formatBookingAmount(
+          invoice,
+          false,
+        )}`
+      : formatBookingAmount(invoice);
+
+  // Every invoice for the source and criteria the list was last loaded with —
+  // all pages, not only the rows on screen. Same endpoints as the grid.
+  const fetchAllInvoicesForExport = async () => {
+    const query = lastQueryRef.current;
+    const rows = [];
+
+    for (let page = 0; ; page++) {
+      let response;
+      if (query.filtered) {
+        const params = { page, limit: EXPORT_PAGE_SIZE };
+        if (query.agent) params.agent = query.agent;
+        if (query.fromDate) params.fromDate = query.fromDate;
+        if (query.toDate) params.toDate = query.toDate;
+        response = await axiosInstance.get("/api/bookings/full-list", {
+          params,
+          timeout: 120000,
+        });
+        if (response.data && response.data.success === false) {
+          const failure = new Error(
+            response.data.message || "Failed to fetch bookings",
+          );
+          failure.response = response;
+          throw failure;
+        }
+      } else {
+        response = await axiosInstance.get("/api/unified-bookings/list", {
+          params: { page, size: EXPORT_PAGE_SIZE },
+          timeout: 120000,
+        });
+      }
+
+      const data = response.data;
+      const pageData = data?.bookings || data?.data || data;
+      if (Array.isArray(pageData)) {
+        // An unpaged answer already holds every row.
+        rows.push(...pageData);
+        break;
+      }
+      const content = pageData?.content || pageData?.bookings || [];
+      rows.push(...content);
+
+      const totalPages = pageData?.totalPages ?? data?.totalPages;
+      if (
+        content.length < EXPORT_PAGE_SIZE ||
+        (totalPages !== null &&
+          totalPages !== undefined &&
+          page + 1 >= totalPages)
+      ) {
+        break;
+      }
+    }
+
+    return rows.map(normalizeInvoiceRow);
   };
 
-  const handleExcel = () => {
-    // TODO: Implement Excel export functionality
-    toast("Excel export functionality coming soon", {
-      icon: "ℹ️",
+  // Downloads the whole TAX INVOICE LIST (every page, current criteria) as a
+  // UTF-8 CSV that opens in Excel — the same export format as the report
+  // pages, with cells neutralised by csvCell.
+  const handleExcel = async () => {
+    if (isExporting) return;
+    if (!totalElements) {
+      toast.error("No invoices to export");
+      return;
+    }
+
+    setIsExporting(true);
+    let rows;
+    try {
+      rows = await fetchAllInvoicesForExport();
+    } catch (err) {
+      console.error("Error exporting invoices:", err);
+      toast.error(
+        err.response?.data?.message || "Could not export the invoice list",
+      );
+      return;
+    } finally {
+      setIsExporting(false);
+    }
+
+    if (!rows.length) {
+      toast.error("No invoices to export");
+      return;
+    }
+
+    // "-" is the grid's placeholder for a missing value; the file leaves
+    // the cell empty instead.
+    const blankIfDash = (text) => (text === "-" ? "" : text);
+
+    const headers = [
+      "S.N",
+      "Customer",
+      "Agent",
+      "Booking Code",
+      "Booking Date",
+      "Hotel Name",
+      "Check-In",
+      "Check-Out",
+      "Currency",
+      "Total Amount",
+      "Confirmation Code",
+    ];
+
+    const lines = rows.map((invoice, index) => {
+      // Same amount and currency the grid shows, written as a plain number
+      // so the column can be summed in Excel.
+      const { code, amount } = bookingAmountParts(invoice);
+      const value = Number(amount);
+      const hasAmount =
+        amount !== null &&
+        amount !== undefined &&
+        amount !== "" &&
+        Number.isFinite(value);
+
+      return [
+        index + 1,
+        invoice.customerName,
+        invoice.agentName,
+        invoice.bookingCode,
+        blankIfDash(formatDateTime(invoice.bookingDate)),
+        invoice.hotelName,
+        blankIfDash(formatDateShort(invoice.checkInDate)),
+        blankIfDash(formatDateShort(invoice.checkOutDate)),
+        hasAmount ? code : "",
+        hasAmount ? value.toFixed(2) : "",
+        // Filtered list: confirmationCode; default list: referenceNumber
+        // (the same booking reference).
+        firstNonEmpty(invoice.confirmationCode, invoice.referenceNumber),
+      ]
+        .map(csvCell)
+        .join(",");
     });
+
+    const csvContent = [headers.map(csvCell).join(","), ...lines].join("\n");
+
+    // BOM so Excel reads the file as UTF-8.
+    const BOM = "﻿";
+    const blob = new Blob([BOM + csvContent], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const today = new Date();
+    const stamp = [
+      today.getFullYear(),
+      String(today.getMonth() + 1).padStart(2, "0"),
+      String(today.getDate()).padStart(2, "0"),
+    ].join("-");
+
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `tax-invoice-list-${stamp}.csv`;
+    link.click();
+    window.URL.revokeObjectURL(url);
+
+    toast.success(
+      `Exported ${rows.length} ${rows.length === 1 ? "invoice" : "invoices"}`,
+    );
+  };
+
+  // Print: the whole TAX INVOICE LIST (every page, current criteria — the
+  // same invoices as the Excel export) as a PDF, shown in the PDF viewer with
+  // the print dialog opened on it. window.print() only reached the rows on
+  // screen.
+  const handlePrint = async () => {
+    if (isPrinting) return;
+    if (!totalElements) {
+      toast.error("No invoices to print");
+      return;
+    }
+
+    setIsPrinting(true);
+    let rows;
+    try {
+      rows = await fetchAllInvoicesForExport();
+    } catch (err) {
+      console.error("Error printing invoices:", err);
+      toast.error(
+        err.response?.data?.message || "Could not print the invoice list",
+      );
+      return;
+    } finally {
+      setIsPrinting(false);
+    }
+
+    if (!rows.length) {
+      toast.error("No invoices to print");
+      return;
+    }
+
+    // The criteria the rows were fetched with, for the line under the title.
+    const query = lastQueryRef.current;
+    const criteria = [];
+    if (query.filtered) {
+      if (query.fromDate) criteria.push(`From: ${formatDate(query.fromDate)}`);
+      if (query.toDate) criteria.push(`To: ${formatDate(query.toDate)}`);
+      if (query.agent) {
+        const match = agents.find(
+          (agentItem) => String(agentItem.id) === String(query.agent),
+        );
+        criteria.push(`Agent: ${match?.companyName || query.agent}`);
+      }
+    }
+
+    const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+    doc.setProperties({ title: "Tax Invoice List" });
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const MARGIN = 10;
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(14);
+    doc.setTextColor(...PRINT_BRAND_RGB);
+    doc.text("TAX INVOICE LIST", MARGIN, 14);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(9);
+    doc.setTextColor(73, 80, 87);
+    doc.text(
+      criteria.length ? criteria.join("     ") : "All invoices",
+      MARGIN,
+      20,
+    );
+    doc.text(
+      `${rows.length} ${rows.length === 1 ? "invoice" : "invoices"}  |  Printed ${formatDateTime(
+        new Date().toISOString(),
+      )}`,
+      pageWidth - MARGIN,
+      20,
+      { align: "right" },
+    );
+
+    // Same columns as the grid (without the on-screen buttons) plus the
+    // confirmation code the Excel file carries; amounts read as on screen.
+    autoTable(doc, {
+      head: [
+        [
+          "S.N",
+          "Customer",
+          "Agent",
+          "Booking Code",
+          "Booking Date",
+          "Hotel Name",
+          "Check-In",
+          "Check-Out",
+          "Total Amount",
+          "Confirmation Code",
+        ],
+      ],
+      body: rows.map((invoice, index) => [
+        index + 1,
+        invoice.customerName || "-",
+        invoice.agentName || "-",
+        invoice.bookingCode || "-",
+        formatDateTime(invoice.bookingDate),
+        invoice.hotelName || "-",
+        formatDateShort(invoice.checkInDate),
+        formatDateShort(invoice.checkOutDate),
+        formatBookingAmount(invoice),
+        firstNonEmpty(invoice.confirmationCode, invoice.referenceNumber) || "-",
+      ].map((value) => String(value ?? ""))),
+      startY: 24,
+      margin: { left: MARGIN, right: MARGIN, bottom: 14 },
+      styles: {
+        fontSize: 7.5,
+        cellPadding: 1.5,
+        overflow: "linebreak",
+        lineColor: [222, 226, 230],
+        lineWidth: 0.1,
+        textColor: [33, 37, 41],
+      },
+      headStyles: {
+        fillColor: PRINT_BRAND_RGB,
+        textColor: 255,
+        fontStyle: "bold",
+      },
+      alternateRowStyles: { fillColor: [248, 249, 250] },
+      columnStyles: {
+        0: { halign: "center", cellWidth: 10 },
+        8: { halign: "right" },
+      },
+    });
+
+    const pageCount = doc.getNumberOfPages();
+    doc.setFontSize(8);
+    doc.setTextColor(108, 117, 125);
+    for (let page = 1; page <= pageCount; page++) {
+      doc.setPage(page);
+      doc.text(`Page ${page} of ${pageCount}`, pageWidth - MARGIN, pageHeight - 6, {
+        align: "right",
+      });
+    }
+
+    // Opens the print dialog as soon as the viewer has loaded the PDF; the
+    // viewer's own print and download buttons stay available afterwards.
+    doc.autoPrint();
+
+    if (printBlobUrlRef.current) URL.revokeObjectURL(printBlobUrlRef.current);
+    const url = URL.createObjectURL(doc.output("blob"));
+    printBlobUrlRef.current = url;
+    setPdfTitle("Tax Invoice List");
+    setPdfUrl(url);
+    setShowPdfModal(true);
   };
 
   // Booking extras live in a popover rather than an expanding row: an inline
@@ -458,13 +855,28 @@ export default function Invoice() {
     </Popover>
   );
 
+  // Offline rows carry the offline booking's own id (offline bookings are
+  // numbered in their own table), which the hotel invoice endpoint would read
+  // as a different, hotel booking — INV-GLB-0036 (id 36) opened hotel booking
+  // 36's invoice. They use the offline booking's PDF instead: the same
+  // invoice its detail page (/booking-details/offline-booking/:id) shows.
+  const isOfflineRow = (invoice) =>
+    String(invoice?.bookingType || "").trim().toLowerCase() === "offline";
+
+  const offlineInvoicePdf = (invoice, type) =>
+    axiosInstance.get(`/api/offline_booking/${invoice.bookingId}/pdf`, {
+      params: { type },
+    });
+
   const handleInvoiceVoucherClick = async (invoice) => {
     try {
-      const invoiceId =
-        invoice.bookingId ||
-        invoice.hotelId ||
-        invoice.id ||
-        invoice.bookingCode;
+      const offline = isOfflineRow(invoice);
+      const invoiceId = offline
+        ? invoice.bookingId
+        : invoice.bookingId ||
+          invoice.hotelId ||
+          invoice.id ||
+          invoice.bookingCode;
 
       if (!invoiceId) {
         toast.error("Invoice ID not found");
@@ -472,9 +884,11 @@ export default function Invoice() {
       }
 
       setPdfLoading(true);
-      const response = await axiosInstance.post(
-        `/api/invoice-generation/generate/${invoiceId}?invoiceType=PROFORMA`,
-      );
+      const response = offline
+        ? await offlineInvoicePdf(invoice, "INVOICE")
+        : await axiosInstance.post(
+            `/api/invoice-generation/generate/${invoiceId}?invoiceType=PROFORMA`,
+          );
 
       if (response.data && response.data.status === "SUCCESS") {
         setPdfUrl(response.data.pdfUrl);
@@ -495,11 +909,13 @@ export default function Invoice() {
 
   const handleTaxVoucherClick = async (invoice) => {
     try {
-      const invoiceId =
-        invoice.bookingId ||
-        invoice.hotelId ||
-        invoice.id ||
-        invoice.bookingCode;
+      const offline = isOfflineRow(invoice);
+      const invoiceId = offline
+        ? invoice.bookingId
+        : invoice.bookingId ||
+          invoice.hotelId ||
+          invoice.id ||
+          invoice.bookingCode;
 
       if (!invoiceId) {
         toast.error("Invoice ID not found");
@@ -507,9 +923,11 @@ export default function Invoice() {
       }
 
       setPdfLoading(true);
-      const response = await axiosInstance.post(
-        `/api/invoice-generation/generate/${invoiceId}?invoiceType=TAX`,
-      );
+      const response = offline
+        ? await offlineInvoicePdf(invoice, "TAX")
+        : await axiosInstance.post(
+            `/api/invoice-generation/generate/${invoiceId}?invoiceType=TAX`,
+          );
 
       if (response.data && response.data.status === "SUCCESS") {
         setPdfUrl(response.data.pdfUrl);
@@ -533,6 +951,11 @@ export default function Invoice() {
   const handleClosePdfModal = () => {
     setShowPdfModal(false);
     setPdfUrl("");
+    setPdfTitle("Invoice PDF");
+    if (printBlobUrlRef.current) {
+      URL.revokeObjectURL(printBlobUrlRef.current);
+      printBlobUrlRef.current = "";
+    }
   };
 
   return (
@@ -560,13 +983,23 @@ export default function Invoice() {
                 )}
               </div>
               <div className="d-flex gap-2 invoice-no-print">
-                <Button variant="secondary" onClick={handlePrint}>
+                <Button
+                  variant="secondary"
+                  onClick={handlePrint}
+                  disabled={isPrinting || isLoading}
+                  title="Print every invoice in the list"
+                >
                   <FaPrint className="me-2" />
-                  Print
+                  {isPrinting ? "Preparing..." : "Print"}
                 </Button>
-                <Button variant="secondary" onClick={handleExcel}>
+                <Button
+                  variant="secondary"
+                  onClick={handleExcel}
+                  disabled={isExporting || isLoading}
+                  title="Download every invoice in the list"
+                >
                   <FaFileExcel className="me-2" />
-                  Excel
+                  {isExporting ? "Exporting..." : "Excel"}
                 </Button>
               </div>
             </Card.Header>
@@ -713,6 +1146,7 @@ export default function Invoice() {
                               Customer
                             </th>
                             <th
+                              className="invoice-col-details"
                               style={{
                                 ...headerCellStyle,
                                 textAlign: "center",
@@ -779,6 +1213,7 @@ export default function Invoice() {
                               Total Amount
                             </th>
                             <th
+                              className="invoice-col-action"
                               style={{
                                 ...headerCellStyle,
                                 textAlign: "center",
@@ -825,6 +1260,7 @@ export default function Invoice() {
                                     {serialNumber}
                                   </td>
                                   <td
+                                    className="invoice-col-wrap"
                                     style={baseCellStyle}
                                     title={invoice.customerName || "-"}
                                   >
@@ -833,6 +1269,7 @@ export default function Invoice() {
                                     </span>
                                   </td>
                                   <td
+                                    className="invoice-col-details"
                                     style={{
                                       ...baseCellStyle,
                                       textAlign: "center",
@@ -861,6 +1298,7 @@ export default function Invoice() {
                                     </OverlayTrigger>
                                   </td>
                                   <td
+                                    className="invoice-col-wrap"
                                     style={baseCellStyle}
                                     title={invoice.agentName || "-"}
                                   >
@@ -882,6 +1320,7 @@ export default function Invoice() {
                                     </span>
                                   </td>
                                   <td
+                                    className="invoice-col-wrap"
                                     style={baseCellStyle}
                                     title={invoice.hotelName || "-"}
                                   >
@@ -904,12 +1343,14 @@ export default function Invoice() {
                                       ...baseCellStyle,
                                       textAlign: "right",
                                     }}
+                                    title={amountTitle(invoice)}
                                   >
                                     <span className="fw-bold text-dark">
                                       {formatBookingAmount(invoice)}
                                     </span>
                                   </td>
                                   <td
+                                    className="invoice-col-action"
                                     style={{
                                       ...baseCellStyle,
                                       textAlign: "center",
@@ -979,41 +1420,28 @@ export default function Invoice() {
                         </small>
                       </div>
                       <div>
-                        <Pagination className="mb-0">
+                        {/* The /new-booking/hotel pager (pagination-modern) */}
+                        <Pagination className="mb-0 pagination-modern">
                           <Pagination.Prev
                             onClick={() =>
                               setCurrentPage((prev) => Math.max(1, prev - 1))
                             }
                             disabled={currentPage === 1 || isLoading}
                           />
-                          {Array.from(
-                            { length: totalPages },
-                            (_, i) => i + 1,
-                          ).map((pageNum) => {
-                            if (
-                              pageNum === 1 ||
-                              pageNum === totalPages ||
-                              (pageNum >= currentPage - 1 &&
-                                pageNum <= currentPage + 1)
-                            ) {
-                              return (
-                                <Pagination.Item
-                                  key={pageNum}
-                                  active={pageNum === currentPage}
-                                  onClick={() => setCurrentPage(pageNum)}
-                                  disabled={isLoading}
-                                >
-                                  {pageNum}
-                                </Pagination.Item>
-                              );
-                            } else if (
-                              pageNum === currentPage - 2 ||
-                              pageNum === currentPage + 2
-                            ) {
-                              return <Pagination.Ellipsis key={pageNum} />;
-                            }
-                            return null;
-                          })}
+                          {pageNumbers.map((n) =>
+                            typeof n === "number" ? (
+                              <Pagination.Item
+                                key={n}
+                                active={n === currentPage}
+                                onClick={() => setCurrentPage(n)}
+                                disabled={isLoading}
+                              >
+                                {n}
+                              </Pagination.Item>
+                            ) : (
+                              <Pagination.Ellipsis key={n} disabled />
+                            ),
+                          )}
                           <Pagination.Next
                             onClick={() =>
                               setCurrentPage((prev) =>
@@ -1078,7 +1506,7 @@ export default function Invoice() {
             fullscreen="lg-down"
           >
             <Modal.Header closeButton>
-              <Modal.Title>Invoice PDF</Modal.Title>
+              <Modal.Title>{pdfTitle}</Modal.Title>
             </Modal.Header>
             <Modal.Body style={{ padding: 0, height: "80vh" }}>
               {pdfLoading ? (
@@ -1106,7 +1534,7 @@ export default function Invoice() {
                     border: "none",
                     minHeight: "80vh",
                   }}
-                  title="Invoice PDF"
+                  title={pdfTitle}
                 />
               ) : (
                 <div

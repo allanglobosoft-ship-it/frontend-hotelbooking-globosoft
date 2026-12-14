@@ -196,7 +196,7 @@ export default function MeetAndSpaceBookingDetailView() {
     setDocPdfUrl("");
     try {
       const res = await axiosInstance.get(
-        `api/meet_and_space_booking/${data.id}/pdf?type=${type}`,
+        `/api/meet_and_space_booking/${data.id}/pdf?type=${type}`,
       );
       if (res.data && res.data.status === "SUCCESS" && res.data.pdfUrl) {
         setDocPdfUrl(res.data.pdfUrl);
@@ -271,11 +271,20 @@ export default function MeetAndSpaceBookingDetailView() {
 
   const handleCancelSubmit = async () => {
     if (!data) return;
+    // Cancel reason mandatory (2026-12-03): same as the Hotel page. The button
+    // is already disabled without a reason; this guards any other way to submit.
+    const reason = (cancelReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     setCancelSaving(true);
     try {
       await axiosInstance.put(
         `/api/meet-and-space/booking/${data.id}/cancel`,
-        { reason: cancelReason || "Cancelled by user" },
+        // Cancel reason mandatory (2026-12-03) — was:
+        // { reason: cancelReason || "Cancelled by user" },
+        { reason },
       );
       toast.success("Booking cancelled");
       setShowCancel(false);
@@ -436,7 +445,6 @@ export default function MeetAndSpaceBookingDetailView() {
     try {
       setNoteSaving(true);
       const createdBy =
-        localStorage.getItem("UserName") ||
         sessionStorage.getItem("UserName") ||
         "unknown";
       const res = await axiosInstance.post(
@@ -1075,14 +1083,26 @@ export default function MeetAndSpaceBookingDetailView() {
           <p>
             Cancel booking <strong>{data?.bookingNumber}</strong>?
           </p>
-          <Form.Label>Reason</Form.Label>
-          <Form.Control
-            as="textarea"
-            rows={3}
-            value={cancelReason}
-            onChange={(e) => setCancelReason(e.target.value)}
-            placeholder="Optional reason for cancellation"
-          />
+          {/* Cancel reason mandatory (2026-12-03) — was: <Form.Label>Reason</Form.Label>
+              with placeholder "Optional reason for cancellation" */}
+          <Form.Group controlId="meetSpaceCancellationReason">
+            <Form.Label>
+              Reason <span className="text-danger">*</span>
+            </Form.Label>
+            <Form.Control
+              as="textarea"
+              rows={3}
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+              placeholder="Reason for cancellation"
+              disabled={cancelSaving}
+              isInvalid={!cancelReason.trim()}
+              required
+            />
+            <Form.Control.Feedback type="invalid">
+              Cancellation reason is required.
+            </Form.Control.Feedback>
+          </Form.Group>
         </Modal.Body>
         <Modal.Footer>
           <Button
@@ -1095,7 +1115,8 @@ export default function MeetAndSpaceBookingDetailView() {
           <Button
             variant="danger"
             onClick={handleCancelSubmit}
-            disabled={cancelSaving}
+            // Cancel reason mandatory (2026-12-03) — was: disabled={cancelSaving}
+            disabled={cancelSaving || !cancelReason.trim()}
           >
             {cancelSaving ? (
               <>

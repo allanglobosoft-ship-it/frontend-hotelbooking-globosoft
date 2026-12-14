@@ -24,8 +24,23 @@ import TopBar from "../../components/TopBar";
 import AgentBalanceDisplay from "../../components/AgentBalanceDisplay";
 import "../../styles/HotelBookingPage.css";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import toast from "react-hot-toast";
 import { toLocalDateTime } from "../../utils/dateUtils";
+import QuotationPdfCard from "../../components/quotation/QuotationPdfCard";
+import RefundBadge from "../../components/RefundBadge";
+import {
+  REFUND_FLEXIBLE,
+  REFUND_NON_REFUNDABLE,
+  refundLabelText,
+  uaeToday,
+} from "../../utils/refundLabel";
+import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
+import { chargesFromLine } from "../../utils/rateDeadline";
 
 /**
  * LastMinuteBookingForm — booking creation page for the Last Minute flow.
@@ -140,9 +155,7 @@ const isRateNonRefundable = (rate, checkInDate) => {
   const deadline = new Date(cin);
   deadline.setDate(deadline.getDate() - Math.max(...days));
   deadline.setHours(0, 0, 0, 0);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  return today > deadline;
+  return uaeToday() > deadline;
 };
 
 export default function LastMinuteBookingForm() {
@@ -221,7 +234,7 @@ export default function LastMinuteBookingForm() {
   // render it as "Contact: <value>/<agentName>". The input is ADMIN-only.
   const [bookingDoneFor, setBookingDoneFor] = useState("");
   const isAdmin =
-    String(localStorage.getItem("currentActiveRole") || "").toUpperCase() ===
+    String(sessionStorage.getItem("currentActiveRole") || "").toUpperCase() ===
     "ADMIN";
 
   // Client location snapshot for the booking-history audit trail, resolved
@@ -400,16 +413,26 @@ export default function LastMinuteBookingForm() {
     if (!cinRaw) return null;
     const cin = new Date(cinRaw);
     if (isNaN(cin.getTime())) return null;
+    const days = (ctx?.room?.cancellationPolicies || [])
+      .map((p) => Number(p?.daysBeforeArrival))
+      .filter((n) => Number.isFinite(n));
     const deadline = new Date(cin);
+    if (days.length > 0) {
+      deadline.setDate(deadline.getDate() - Math.max(...days));
+    }
     deadline.setHours(0, 0, 0, 0);
     return deadline;
   })();
   const isOutsideDeadline = (() => {
     if (!cancellationDeadline) return false;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return today > cancellationDeadline;
+    return uaeToday() > cancellationDeadline;
   })();
+  // Policy popup: "From 9th Jun 2027, cancellation charges will be applied" —
+  // the day after cancellationDeadline, shown only where the confirm modal
+  // shows that deadline (not for a non-refundable room).
+  const policyChargesFromLine = isNonRefundableRoom
+    ? null
+    : chargesFromLine(cancellationDeadline);
   // The voucher-choice flag sent to the backend: forced for the auto cases,
   // otherwise driven by the selected radio.
   const isBookAndVoucherNow = isNonRefundableRoom
@@ -548,24 +571,19 @@ export default function LastMinuteBookingForm() {
     navigate(location.pathname, { replace: true, state: {} });
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
       try {
         setSubmitting(true);
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
+        // Waits out a "verifying" return (bank said paid, CC Avenue's
+        // status API not yet) instead of showing "Payment was not completed".
+        const outcome = await confirmCCAvenuePayment(
+          ccavenueOrderId,
+          ccavenueStatus,
         );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+        if (outcome !== CCAVENUE_OUTCOME.PAID) {
           return;
         }
         const res = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize-lastminute/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize-lastminute/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         if (res.data?.success) {
           toast.success(
@@ -800,6 +818,8 @@ export default function LastMinuteBookingForm() {
   // and on success redirect to the new last-minute booking list page.
   const handleConfirmFromModal = async () => {
     setError(null);
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
 
     if (!acceptedTerms || !acceptedCancellations) {
       toast.error("Please accept Terms & Conditions and Cancellation Policies to continue booking.");
@@ -808,11 +828,11 @@ export default function LastMinuteBookingForm() {
 
     const agentId =
       (ctx?.agentId && String(ctx.agentId)) ||
-      localStorage.getItem("userId") ||
-      localStorage.getItem("agentId") ||
+      sessionStorage.getItem("userId") ||
+      sessionStorage.getItem("agentId") ||
       "0";
     const createdByRole =
-      localStorage.getItem("currentActiveRole") || "agent";
+      sessionStorage.getItem("currentActiveRole") || "agent";
 
     // Primary Guest Details card is hidden — derive customer from
     // the Lead-marked guest in the Guest Details grid above. Email
@@ -1025,6 +1045,132 @@ export default function LastMinuteBookingForm() {
     (tourismDirham !== "" && !isNaN(Number(tourismDirham))
       ? Number(tourismDirham)
       : 0);
+
+  // ── Quotation PDF ─────────────────────────────────────────────────────
+  // Quotes what this page shows: the Booking Summary and the Price Details
+  // total, with one price line per room computed exactly like totalPrice
+  // (the lines add up to the Selling Price), all in the display currency
+  // like formatPrice. Policy lines use the same wording as the policy modal.
+  const buildLastMinuteQuotationPayload = () => {
+    const toDisplay = (aed) =>
+      Math.round((Number(aed) || 0) * curFactor * 100) / 100;
+    const nightsText = `${nights} Night${nights !== 1 ? "s" : ""}`;
+    const describeGuests = (r) => {
+      const adults = Number(r?.adults) || 0;
+      const children = Number(r?.children) || 0;
+      return `${adults} Adult${adults !== 1 ? "s" : ""}${
+        children ? `, ${children} Child${children !== 1 ? "ren" : ""}` : ""
+      }`;
+    };
+    const roomLabel = (rr) => {
+      const cat =
+        rr.roomCategoryName ||
+        (rr.roomCategoryId ? `Category #${rr.roomCategoryId}` : "");
+      return `${cat || "Room"}${rr.roomTypeName ? ` (${rr.roomTypeName})` : ""}`;
+    };
+
+    const priceItems = rooms.map((r, idx) => {
+      const a = Number(r.adults) || 1;
+      const c = Number(r.children) || 0;
+      const xa = Math.max(0, a - 2);
+      const rate = getRoomRate(idx);
+      const mk = rate?.markup || 0;
+      const perNightI = applyMarkup(rate?.lastMinuteRate || 0, mk);
+      const adultRateI = applyMarkup(rate?.adultRate || 0, mk);
+      const childRateI = applyMarkup(rate?.childRate || 0, mk);
+      const roomTotal =
+        perNightI * nights + xa * adultRateI * nights + c * childRateI * nights;
+      return {
+        description: `Room ${idx + 1} - ${roomLabel(rate)}`,
+        details: [rate.mealPlanName, describeGuests(r), nightsText]
+          .filter(Boolean)
+          .join(", "),
+        amount: toDisplay(roomTotal),
+      };
+    });
+    const tdAmount = payableTotal - Number(totalPrice || 0);
+    if (tdAmount > 0) {
+      priceItems.push({
+        description: "Tourism Dirham",
+        details: "",
+        amount: toDisplay(tdAmount),
+      });
+    }
+
+    const lead = rooms?.[leadIndex.roomIdx]?.guests?.[leadIndex.guestIdx];
+    const leadNames = [lead?.firstName, lead?.middleName, lead?.lastName]
+      .map((p) => (p ? String(p).trim() : ""))
+      .filter(Boolean);
+    const leadName = leadNames.length
+      ? [lead?.salutation ? String(lead.salutation).trim() : "", ...leadNames]
+          .filter(Boolean)
+          .join(" ")
+      : "";
+
+    const ruleLines = (list, label) =>
+      Array.isArray(list)
+        ? list.map((item) => formatLastMinuteRule(item, label)).filter(Boolean)
+        : [];
+    const textLines = (list) =>
+      Array.isArray(list)
+        ? list.filter((t) => typeof t === "string" && t.trim())
+        : [];
+
+    return {
+      bookingType: "LAST_MINUTE",
+      agentId: Number(ctx.agentId) || null,
+      currency: curCode,
+      serviceName: hotel.hotelName || "",
+      serviceSubtitle: hotel.address || "",
+      customerName: leadName || null,
+      details: [
+        { label: "Check-in", value: ctx.checkInDate || "" },
+        { label: "Check-out", value: ctx.checkOutDate || "" },
+        { label: "Nights", value: String(nights) },
+        { label: "Rooms", value: String(totalRoomCount) },
+        {
+          label: "Guests",
+          value: rooms
+            .map((r, i) => `Room ${i + 1}: ${describeGuests(r)}`)
+            .join("\n"),
+        },
+        {
+          label: "Room",
+          value: rooms
+            .map((r, i) => `Room ${i + 1}: ${roomLabel(getRoomRate(i))}`)
+            .join("\n"),
+        },
+        {
+          label: "Meal Plan",
+          value: rooms
+            .map((r, i) => getRoomRate(i).mealPlanName || "")
+            .filter(Boolean)
+            .join("\n"),
+        },
+        {
+          label: "Star Rating",
+          value: hotel.starRating != null ? `${hotel.starRating} Star` : "",
+        },
+        { label: "Room Status", value: room.roomStatus || "Available" },
+        {
+          label: "Refund Status",
+          value: isNonRefundableRoom ? "Non-Refundable" : "Flexible",
+        },
+      ],
+      priceItems,
+      totalAmount: toDisplay(payableTotal),
+      cancellationPolicy: [
+        ...(isNonRefundableRoom ? ["Non-refundable rate."] : []),
+        ...ruleLines(room.cancellationPolicies, "Cancellation fee of"),
+        ...ruleLines(room.noShowPolicies, "No-show fee of"),
+      ],
+      notes: [
+        ...ruleLines(room.amendmentPolicies, "Amendment fee of"),
+        ...textLines(room.paymentPolicies),
+        ...textLines(room.termsAndConditions),
+      ],
+    };
+  };
 
   return (
     <Layout>
@@ -1362,11 +1508,9 @@ export default function LastMinuteBookingForm() {
                             ⭐ {hotel.starRating} Star
                           </Badge>
                         )}
-                        {isNonRefundableRoom ? (
-                          <Badge bg="danger">Non-Refundable</Badge>
-                        ) : (
-                          <Badge bg="success">Flexible</Badge>
-                        )}
+                        <RefundBadge
+                          label={isNonRefundableRoom ? REFUND_NON_REFUNDABLE : REFUND_FLEXIBLE}
+                        />
                         {room.rateCode && (
                           <Badge bg="secondary">{room.rateCode}</Badge>
                         )}
@@ -1489,6 +1633,11 @@ export default function LastMinuteBookingForm() {
                   </Card.Body>
                 </Card>
 
+                {/* Quotation — under the Price Details it quotes, above the
+                    booking decision and Confirm Booking (a type="button", so
+                    it never submits this form). */}
+                <QuotationPdfCard buildPayload={buildLastMinuteQuotationPayload} />
+
                 {/* Booking-confirmation choice — only for refundable rates
                     whose free-cancellation deadline hasn't passed. When the
                     rate is effectively non-refundable the prompt is skipped
@@ -1586,15 +1735,20 @@ export default function LastMinuteBookingForm() {
 
                 <section className="policy-section">
                   <h6 className="policy-section-title">Cancellation Policy</h6>
+                  {policyChargesFromLine && (
+                    <div className="policy-item">
+                      <div className="policy-text">{policyChargesFromLine}</div>
+                    </div>
+                  )}
                   {hotelCancellationPolicies.length > 0 ? (
                     hotelCancellationPolicies.map((item, idx) => (
                       <div key={`lm-cancel-${idx}`} className="policy-item">
                         <div className="policy-text">{item}</div>
                       </div>
                     ))
-                  ) : (
+                  ) : !policyChargesFromLine ? (
                     <div className="policy-empty">No cancellation policy configured for this Last Minute rate.</div>
-                  )}
+                  ) : null}
                 </section>
 
                 <section className="policy-section">
@@ -1824,7 +1978,7 @@ export default function LastMinuteBookingForm() {
                         className="badge bg-danger"
                         style={{ fontSize: "0.7rem" }}
                       >
-                        Non-refundable
+                        {refundLabelText(REFUND_NON_REFUNDABLE)}
                       </span>
                     </p>
                     <p
@@ -1848,7 +2002,7 @@ export default function LastMinuteBookingForm() {
                             month: "short",
                             year: "numeric",
                           })}
-                          , 02:00 PM (UAE)
+                          , 11:59 PM (UAE)
                         </span>
                         {isOutsideDeadline ? (
                           <span

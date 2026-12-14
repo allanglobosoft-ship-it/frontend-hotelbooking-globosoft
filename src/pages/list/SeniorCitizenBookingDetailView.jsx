@@ -25,6 +25,9 @@ import { useParams, useNavigate, useLocation } from "react-router-dom";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
+import { labelOfRate, refundLabelText, statusText } from "../../utils/refundLabel";
+import { DEADLINE_TIME_EOD } from "../../utils/rateDeadline";
 import toast from "react-hot-toast";
 import {
   FaHistory, FaMapMarkerAlt, FaNetworkWired, FaCalendarAlt, FaClock,
@@ -35,6 +38,11 @@ import {
 // senior-citizen detail picker renders identically to the hotel detail
 // picker.
 import "../../styles/HotelBookingPage.css";
+import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
 
 // Reverse-geocode browser coordinates to a readable address for the
 // Booking History audit trail. Tries OpenStreetMap Nominatim first
@@ -214,18 +222,18 @@ export default function SeniorCitizenBookingDetailView() {
   // Role gate for admin-only actions — currently gates the "Send Email"
   // affordance inside the PDF preview modal. Matches HotelBookingPage's
   // convention.
-  const activeUserRole = localStorage.getItem("currentActiveRole");
+  const activeUserRole = sessionStorage.getItem("currentActiveRole");
   const isAdmin = String(activeUserRole || "").toUpperCase() === "ADMIN";
   // Agent-role gate (UI visibility only) — hides internal/admin-facing actions
   // (Booking Remark, Notes, Confirmation No.) for Agent logins.
   // currentActiveRole isn't set for single-role logins, so fall back to
   // userRole (same convention as HotelSearch.jsx). Visibility only — no
   // API/flow/permission change.
-  const activeRole = String(localStorage.getItem("currentActiveRole") || "")
+  const activeRole = String(sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
   const storedRoles = String(
-    localStorage.getItem("userRole") || "",
+    sessionStorage.getItem("userRole") || "",
   ).toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
@@ -401,12 +409,28 @@ export default function SeniorCitizenBookingDetailView() {
     .replace(/\s+/g, "")
     .toUpperCase();
   const isCancelled = !!booking?.cancelled;
+  // Today's label for an open booking. A cancelled one keeps its stored status.
+  const refundWordsNow =
+    (!isCancelled && booking?.refundLabelText) || statusText(booking?.refundStatus);
   const isConfirmedOrLater =
     normalizedStatus === "CONFIRMED" ||
     normalizedStatus === "RECONFIRMED" ||
     normalizedStatus === "COMPLETED";
   // Final docs available once the booking is reconfirmed/completed.
   const showsFinalDocs = normalizedStatus === "RECONFIRMED" || normalizedStatus === "COMPLETED";
+
+  // Mirrors the docs-vs-proforma rule used across the app for the resend-mail
+  // preview: a still-tentative senior-citizen booking (CONFIRMED / On Request)
+  // resends the Proforma Voucher; once ReConfirmed / Completed — or Cancelled
+  // — it resends the real Voucher.
+  const resendUsesFinalDoc =
+    isCancelled ||
+    normalizedStatus === "RECONFIRMED" ||
+    normalizedStatus === "COMPLETED";
+  const resendDocLabel = resendUsesFinalDoc
+    ? "Voucher"
+    : "Senior Citizen Booking Proforma Voucher";
+  const resendDocType = resendUsesFinalDoc ? "VOUCHER" : "PROFORMA_VOUCHER";
 
   // On-Request flow mirror (degrades gracefully — senior-citizen backend
   // does not currently expose roomStatus="On Request" or
@@ -422,10 +446,14 @@ export default function SeniorCitizenBookingDetailView() {
 
   // For a cancelled booking the doc variant (final vs proforma) and whether
   // Agent Reference / Confirmation No. can be added are governed by the
-  // status the booking held BEFORE cancellation. Senior-citizen backend may
-  // not expose cancelledFromStatus; missing values keep these branches
-  // inert.
-  const priorStatus = String(booking?.cancelledFromStatus || "")
+  // status the booking held BEFORE cancellation — same rule as
+  // BookingDetailedView. The senior-citizen backend does not send
+  // cancelledFromStatus: its cancel only flips `cancelled` and KEEPS the prior
+  // confirmationStatus (SeniorCitizenBookingService.cancelBooking), so that
+  // stored status already is the pre-cancellation state.
+  const priorStatus = String(
+    booking?.cancelledFromStatus || booking?.confirmationStatus || "",
+  )
     .replace(/\s+/g, "")
     .toUpperCase();
   const cancelledShowsFinalDocs =
@@ -577,6 +605,14 @@ export default function SeniorCitizenBookingDetailView() {
   };
 
   const cancelBooking = async () => {
+    // Cancel reason mandatory (2026-12-03): same as the Student, Govt/Airlines,
+    // Hotel and Day Stay pages. The button is already disabled without a
+    // reason; this guards any other way to submit (Enter key, a programmatic call).
+    const reason = (cancellationReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     try {
       setCancellingBooking(true);
       const res = await axiosInstance.delete(`/api/senior-citizen-booking/${id}`, {
@@ -585,7 +621,9 @@ export default function SeniorCitizenBookingDetailView() {
         // and the IP-derived fallback also failed; the BE treats null as "no
         // capture" and the "Booking Cancelled" row renders "-".
         params: {
-          ...(cancellationReason ? { reason: cancellationReason } : {}),
+          // Cancel reason mandatory (2026-12-03) — was optional:
+          // ...(cancellationReason ? { reason: cancellationReason } : {}),
+          reason,
           bookingLocation: operatorLocation,
         },
       });
@@ -612,6 +650,8 @@ export default function SeniorCitizenBookingDetailView() {
   // "On Request/Confirmed" and step 2 (and every other booking) on
   // ReConfirmed, and returns the step-appropriate message.
   const runReconfirm = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     try {
       setConfirmingBooking(true);
       const res = await axiosInstance.patch(
@@ -665,6 +705,8 @@ export default function SeniorCitizenBookingDetailView() {
   // Missing agentId/amount or a credit-check API error fail OPEN to the
   // legacy direct reconfirm so the operator is never trapped.
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (isOnRequestPending) {
       await runReconfirm();
       return;
@@ -746,26 +788,21 @@ export default function SeniorCitizenBookingDetailView() {
     navigate(location.pathname, { replace: true, state: {} });
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
       try {
         setConfirmingBooking(true);
         // Re-verify server-side before finalizing — never trust the
         // redirect's own query string alone.
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
+        // Waits out a "verifying" return (bank said paid, CC Avenue's
+        // status API not yet) instead of showing "Payment was not completed".
+        const outcome = await confirmCCAvenuePayment(
+          ccavenueOrderId,
+          ccavenueStatus,
         );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+        if (outcome !== CCAVENUE_OUTCOME.PAID) {
           return;
         }
         const response = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize-seniorcitizen-reconfirm/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize-seniorcitizen-reconfirm/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         if (response.data?.success) {
           toast.success(
@@ -894,7 +931,6 @@ export default function SeniorCitizenBookingDetailView() {
     try {
       setSavingNote(true);
       const createdBy =
-        localStorage.getItem("UserName") ||
         sessionStorage.getItem("UserName") ||
         "unknown";
       const res = await axiosInstance.post(
@@ -990,7 +1026,7 @@ export default function SeniorCitizenBookingDetailView() {
       const [docRes, agentRes] = await Promise.all([
         axiosInstance
           .get(`/api/senior-citizen-booking/${id}/document`, {
-            params: { type: "VOUCHER" },
+            params: { type: resendDocType },
           })
           .catch(() => null),
         agentId
@@ -1216,7 +1252,9 @@ export default function SeniorCitizenBookingDetailView() {
                         />
                       </Col>
                       <Col md={6}>
-                        <InfoRow label="Agent" value={booking.agentId} />
+                        {/* Senior agent name (2026-12-03): company name, falling back to the id. Old line:
+                        <InfoRow label="Agent" value={booking.agentId} /> */}
+                        <InfoRow label="Agent" value={booking.agentName || booking.agentId} />
                         {booking.employeeName && (
                           <InfoRow label="Booked By Employee" value={booking.employeeName} />
                         )}
@@ -1225,7 +1263,11 @@ export default function SeniorCitizenBookingDetailView() {
                           value={
                             booking.deadlineDate ? (
                               <span style={{ color: "#dc3545", fontWeight: 600 }}>
-                                {booking.deadlineDate.replace("T", " ")}
+                                {/* Senior deadline time (2026-12-03): the backend counts the
+                                    whole deadline day as "by the deadline", so show its end
+                                    (as the Hotel and Govt pages do), not the stored 00:00:00.
+                                    Old line: {booking.deadlineDate.replace("T", " ")} */}
+                                {`${booking.deadlineDate.slice(0, 10)} ${DEADLINE_TIME_EOD}`}
                               </span>
                             ) : (
                               "-"
@@ -1238,7 +1280,7 @@ export default function SeniorCitizenBookingDetailView() {
                         {booking.confirmationNumber && (
                           <InfoRow label="Confirmation No." value={booking.confirmationNumber} />
                         )}
-                        <InfoRow label="Refund Status" value={booking.refundStatus} />
+                        <InfoRow label="Refund Status" value={refundWordsNow || null} />
                         <InfoRow label="Voucher" value={booking.voucherGenerated} />
                         <InfoRow label="Payment Mode" value={booking.paymentMode} />
                         <InfoRow label="Total" value={money(booking.totalRate)} />
@@ -1325,7 +1367,7 @@ export default function SeniorCitizenBookingDetailView() {
                             <td>{r.mealPlan || "-"}</td>
                             <td>{r.adults || 0}</td>
                             <td>{r.children || 0}</td>
-                            <td>{r.nonRefundable ? "Non-Refundable" : "Flexible"}</td>
+                            <td>{refundLabelText(labelOfRate(r))}</td>
                             <td className="text-end">{money(r.rate)}</td>
                           </tr>
                         ))}
@@ -1368,9 +1410,11 @@ export default function SeniorCitizenBookingDetailView() {
                 <div style={card}>
                   <div style={SECTION_HEADER}>Cancellation Policy</div>
                   <div style={{ padding: "12px 16px", fontSize: "0.82rem", color: "#333" }}>
-                    {String(booking.refundStatus || "").toLowerCase().includes("non")
-                      ? "Non-Refundable — this booking cannot be cancelled for a refund once confirmed."
-                      : "Flexible — cancellation is allowed per the hotel's refund terms."}
+                    {refundWordsNow === "Non Refundable"
+                      ? "Non Refundable — this booking cannot be cancelled for a refund once confirmed."
+                      : refundWordsNow === "Flexible - Partial"
+                        ? "Flexible - Partial — cancelling now keeps part of the booking under the hotel's refund terms."
+                        : "Flexible — cancellation is allowed per the hotel's refund terms."}
                     {isCancelled && booking.cancellationReason && (
                       <div className="text-danger mt-2">Cancelled — {booking.cancellationReason}</div>
                     )}
@@ -1508,18 +1552,21 @@ export default function SeniorCitizenBookingDetailView() {
                     the CONFIRM/RECONFIRM split (driven by isOnRequestPending),
                     Proforma vs final docs (driven by showsFinalDocs), and
                     Agent Reference / Confirmation No. guards. Cancelled
-                    bookings drop CANCEL and CONFIRM/RECONFIRM but keep
-                    every applicable read-only / docs action. */}
+                    bookings show the same set as a cancelled hotel booking:
+                    no ADD NEW ITEM / CANCEL / CONFIRM / RECONFIRM, and only
+                    the INVOICE (or the Proforma pair) for docs. */}
                 <div style={{ marginBottom: "10px", display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                  <button
-                    style={BTN_PRIMARY}
-                    onClick={() => {
-                      setSelectedAddItemType(ADD_NEW_ITEM_TYPES[0].key);
-                      setShowAddItemModal(true);
-                    }}
-                  >
-                    ADD NEW ITEM
-                  </button>
+                  {!isCancelled && (
+                    <button
+                      style={BTN_PRIMARY}
+                      onClick={() => {
+                        setSelectedAddItemType(ADD_NEW_ITEM_TYPES[0].key);
+                        setShowAddItemModal(true);
+                      }}
+                    >
+                      ADD NEW ITEM
+                    </button>
+                  )}
 
                   {!isCancelled && (
                     <button
@@ -1606,25 +1653,19 @@ export default function SeniorCitizenBookingDetailView() {
                     </>
                   )}
 
-                  {/* Cancelled booking docs: pick the final or proforma pair
-                      based on the pre-cancellation status. */}
+                  {/* Cancelled booking docs — keyed off the pre-cancellation
+                      status, as in BookingDetailedView. A booking that was
+                      ReConfirmed/Completed keeps only the INVOICE (the final
+                      Voucher is hidden once cancelled); otherwise the
+                      Proforma pair. */}
                   {isCancelled && cancelledShowsFinalDocs && (
-                    <>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingDocType === "VOUCHER"}
-                        onClick={() => handleDocument("VOUCHER", "Voucher")}
-                      >
-                        {generatingDocType === "VOUCHER" ? "GENERATING..." : "VOUCHER"}
-                      </button>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingDocType === "COMPLETED"}
-                        onClick={() => handleDocument("COMPLETED", "Invoice")}
-                      >
-                        {generatingDocType === "COMPLETED" ? "GENERATING..." : "INVOICE"}
-                      </button>
-                    </>
+                    <button
+                      style={BTN_INFO}
+                      disabled={generatingDocType === "COMPLETED"}
+                      onClick={() => handleDocument("COMPLETED", "Invoice")}
+                    >
+                      {generatingDocType === "COMPLETED" ? "GENERATING..." : "INVOICE"}
+                    </button>
                   )}
                   {isCancelled && !cancelledShowsFinalDocs && (
                     <>
@@ -1772,8 +1813,11 @@ export default function SeniorCitizenBookingDetailView() {
         </Modal.Header>
         <Modal.Body>
           <p className="text-muted small">
-            Are you sure you want to cancel this booking? Refundable bookings will have their agent
-            credit restored.
+            Are you sure you want to cancel this booking?{" "}
+            {booking?.refundAmountNow != null &&
+            Number(booking.refundAmountNow) < Number(booking.totalRate)
+              ? `Cancelling now keeps ${money(Number(booking.totalRate) - Number(booking.refundAmountNow))} as the cancellation charge.`
+              : "Refundable bookings will have their agent credit restored."}
           </p>
           {/* Informational only — booking value warning. Reuses the same
               money() helper used elsewhere on the page so the currency and
@@ -1798,22 +1842,37 @@ export default function SeniorCitizenBookingDetailView() {
               </div>
             </div>
           )}
-          <Form.Group>
-            <Form.Label>Cancellation Reason (optional)</Form.Label>
+          {/* Cancel reason mandatory (2026-12-03) — was:
+              <Form.Label>Cancellation Reason (optional)</Form.Label> */}
+          <Form.Group controlId="seniorCitizenCancellationReason">
+            <Form.Label>
+              Cancellation Reason <span className="text-danger">*</span>
+            </Form.Label>
             <Form.Control
               as="textarea"
               rows={3}
               value={cancellationReason}
               onChange={(e) => setCancellationReason(e.target.value)}
               placeholder="Reason for cancellation"
+              disabled={cancellingBooking}
+              isInvalid={!cancellationReason.trim()}
+              required
             />
+            <Form.Control.Feedback type="invalid">
+              Cancellation reason is required.
+            </Form.Control.Feedback>
           </Form.Group>
         </Modal.Body>
         <Modal.Footer>
           <Button variant="outline-secondary" onClick={() => setShowCancelModal(false)} disabled={cancellingBooking}>
             Close
           </Button>
-          <Button variant="danger" onClick={cancelBooking} disabled={cancellingBooking}>
+          <Button
+            variant="danger"
+            onClick={cancelBooking}
+            // Cancel reason mandatory (2026-12-03) — was: disabled={cancellingBooking}
+            disabled={cancellingBooking || !cancellationReason.trim()}
+          >
             {cancellingBooking ? <Spinner size="sm" /> : "Cancel Booking"}
           </Button>
         </Modal.Footer>
@@ -2665,7 +2724,7 @@ export default function SeniorCitizenBookingDetailView() {
       >
         <Modal.Header closeButton={!resendingMail}>
           <Modal.Title style={{ fontSize: "1rem", fontWeight: 700 }}>
-            Resend Voucher to Agent
+            Resend {resendDocLabel} to Agent
             {booking?.bookingCode ? ` — ${booking.bookingCode}` : ""}
           </Modal.Title>
         </Modal.Header>
@@ -2674,14 +2733,14 @@ export default function SeniorCitizenBookingDetailView() {
             <div className="d-flex align-items-center justify-content-center h-100">
               <Spinner animation="border" variant="primary" />
               <span className="ms-2 text-muted">
-                Preparing voucher attachment…
+                Preparing {resendDocLabel.toLowerCase()} attachment…
               </span>
             </div>
           ) : resendMailPdfUrl ? (
             <iframe
               key={resendMailPdfUrl}
               src={resendMailPdfUrl}
-              title="Voucher preview"
+              title={`${resendDocLabel} preview`}
               style={{
                 width: "100%",
                 height: "100%",

@@ -4,10 +4,12 @@ import { FaCar, FaSearch, FaClock, FaRoad, FaEye } from "react-icons/fa";
 import { useLocation, useNavigate } from "react-router-dom";
 import Select from "react-select";
 import axiosInstance from "../../../components/AxiosInstance";
+import { logAgentSearch } from "../../../utils/agentSearchLog";
 import { toast } from "react-hot-toast";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import AgentBalanceDisplay from "../../../components/AgentBalanceDisplay";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 import AdvertisementCarousel from "../../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import MapModal from "../../../components/map/MapModal";
@@ -107,11 +109,15 @@ export const SchefferDriverSearch = () => {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const activeRole = (localStorage.getItem("currentActiveRole") || "").trim().toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "").trim().toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one, never with an agent another login left in storage.
+  const isSupplier = isSupplierLogin();
+  const showAgentPicker = !isAgentRole && !isSupplier;
 
   const prior = location.state || {};
 
@@ -284,7 +290,7 @@ export const SchefferDriverSearch = () => {
 
   useEffect(() => {
     loadRentalLookup();
-    loadAgents();
+    if (!isSupplier) loadAgents();
     loadCountries();
     fetchLocationLookup("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -319,7 +325,7 @@ export const SchefferDriverSearch = () => {
     if (!pickupDate) errs.pickupDate = "Pickup date is required.";
     if (!pickupTime) errs.pickupTime = "Pickup time is required.";
     if (!nationality) errs.nationality = "Nationality is required.";
-    if (!isAgentRole && !agent) errs.agent = "Agent is required.";
+    if (showAgentPicker && !agent) errs.agent = "Agent is required.";
     return errs;
   };
 
@@ -335,11 +341,12 @@ export const SchefferDriverSearch = () => {
     setResults([]);
 
     try {
-      const agentId =
-        (agent && String(agent)) ||
-        sessionStorage.getItem("makeYourOwnPackageAgentId") ||
-        localStorage.getItem("makeYourOwnPackageAgentId") ||
-        null;
+      const agentId = isSupplier
+        ? null
+        : (agent && String(agent)) ||
+          sessionStorage.getItem("makeYourOwnPackageAgentId") ||
+          localStorage.getItem("makeYourOwnPackageAgentId") ||
+          null;
 
       const payload = {
         cityId: city?.value || null,
@@ -356,6 +363,18 @@ export const SchefferDriverSearch = () => {
         nationality: nationality?.label || null,
         agentId: agentId ? Number(agentId) : null,
       };
+
+      // Agent search log (Unbooked Opportunities → Searches tab) —
+      // chauffeur / limo has a city and pickup date, no check-out.
+      logAgentSearch({
+        agentId: agentId ? Number(agentId) : null,
+        destinationId: city?.value,
+        destinationLabel: city?.label,
+        nationalityLabel: nationality?.label,
+        checkIn: pickupDate,
+        checkOut: pickupDate,
+        source: "chauffeur",
+      });
 
       const res = await axiosInstance.post("/api/scheffer-rental-search/search", payload);
       const data = Array.isArray(res.data) ? res.data : [];
@@ -803,7 +822,7 @@ export const SchefferDriverSearch = () => {
 
                     {/* Row 1 — Agent (admin-only) + City / Location + Nationality */}
                     <Row className="g-3 mb-3">
-                      {!isAgentRole && (
+                      {showAgentPicker && (
                         <Col md={4}>
                           <Form.Label className="fw-semibold text-dark">
                             Agent <span className="text-danger">*</span>
@@ -849,7 +868,7 @@ export const SchefferDriverSearch = () => {
                           {agent && <AgentBalanceDisplay agentId={agent} />}
                         </Col>
                       )}
-                      <Col md={!isAgentRole ? 4 : 6}>
+                      <Col md={showAgentPicker ? 4 : 6}>
                         <Form.Label className="fw-semibold text-dark">
                           City / Location <span className="text-danger">*</span>
                         </Form.Label>
@@ -877,7 +896,7 @@ export const SchefferDriverSearch = () => {
                           <div className="text-danger small mt-1">{validationErrors.city}</div>
                         )}
                       </Col>
-                      <Col md={!isAgentRole ? 4 : 6}>
+                      <Col md={showAgentPicker ? 4 : 6}>
                         <Form.Label className="fw-semibold text-dark">
                           Nationality <span className="text-danger">*</span>
                         </Form.Label>

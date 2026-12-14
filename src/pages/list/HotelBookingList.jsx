@@ -25,12 +25,22 @@ import {
   FaDownload,
   FaUser,
   FaUsers,
+  FaArrowLeft,
 } from "react-icons/fa";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import toast from "react-hot-toast";
+import RoomCountSummary from "../../components/RoomCountSummary";
+import { getPaginationItems } from "../../utils/paginationItems";
 import "../../styles/HotelBookingListModern.css";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import { getCurrentActiveRole } from "../../utils/authSession";
+// .pagination-modern — the orange rounded pager used on /new-booking/hotel and
+// the report pages. Every rule in this stylesheet is namespaced under its own
+// class names, so importing it here changes nothing else on this page.
+import "../../styles/HotelSearch.css";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 // When the user has an active client-side filter (search or Check-in Date),
@@ -58,6 +68,7 @@ const COLUMN_WIDTHS = {
   referenceCode: "160px",
   bookDate: "90px",
   bookingDetails: "210px",
+  noOfRooms: "120px",
   deadlineDate: "105px",
   paymentMode: "110px",
   paymentStatus: "115px",
@@ -237,10 +248,10 @@ const HotelBookingList = ({
 } = {}) => {
   const navigate = useNavigate();
   const [role, setRole] = useState(() => {
-    return localStorage.getItem("currentActiveRole")?.toLowerCase() || null;
+    return sessionStorage.getItem("currentActiveRole")?.toLowerCase() || null;
   });
   const [userId, setUserId] = useState(() => {
-    const stored = localStorage.getItem("userId");
+    const stored = sessionStorage.getItem("userId");
     return stored && stored !== "null" ? stored : null;
   });
 
@@ -329,9 +340,35 @@ const HotelBookingList = ({
   // we fetch the entire dataset for the active Booking Type and let the
   // client-side filter run across everything, so a search isn't limited to
   // the rows currently on screen.
-  const isClientFiltering = Boolean(
-    (search || "").trim() || (checkInDateFilter || "").trim(),
-  );
+  //
+  // The Religious Booking List (religiousOnly) is always in this mode. The API
+  // has no religious filter, so paging on the server and keeping only the
+  // religious rows of each page gave wrong totals and empty pages (1 entry
+  // spread over 5 page buttons). Loading the whole bucket and paging the
+  // religious rows in the browser makes the count, "Showing X to Y of Z" and
+  // the page buttons come from religious rows alone.
+  //
+  // The regular Hotel Bookings list is in this mode too, for the same reason:
+  // it hides religious rows (they have their own list) and the API cannot
+  // leave them out, so a server page of 10 showed fewer rows, "of N entries"
+  // counted only that page and the page buttons counted every booking
+  // ("1 to 9 of 9" next to 26 pages). 24-hour rows are left out by the
+  // server (is24HourCheckin=false). Only the 24-Hour list, which the server
+  // filters exactly, still pages on the server.
+  const isClientFiltering =
+    religiousOnly ||
+    !force24HourOnly ||
+    Boolean((search || "").trim() || (checkInDateFilter || "").trim());
+  // Page state each fetch depends on — null while the browser pages the rows,
+  // so a page click there doesn't re-download the whole Booking Type.
+  const upcomingPaging = isClientFiltering ? null : pagination.upcoming;
+  const completedPaging = isClientFiltering ? null : pagination.completed;
+  const cancelledPaging = isClientFiltering ? null : pagination.cancelled;
+  const onrequestPaging = isClientFiltering ? null : pagination.onrequest;
+  const reconfirmedPaging = isClientFiltering ? null : pagination.reconfirmed;
+  const confirmedPaging = isClientFiltering ? null : pagination.confirmed;
+  const invoicedPaging = isClientFiltering ? null : pagination.invoiced;
+  const allPaging = isClientFiltering ? null : pagination.all;
   const statusOptions = useMemo(
     () => [
       { value: "all", label: "All" },
@@ -368,12 +405,12 @@ const HotelBookingList = ({
 
   // Handle role sync if it's missing from localStorage initially
   useEffect(() => {
-    const storedRole = localStorage.getItem("currentActiveRole")?.toLowerCase();
+    const storedRole = sessionStorage.getItem("currentActiveRole")?.toLowerCase();
     if (storedRole && storedRole !== role) {
       setRole(storedRole);
     } else if (!storedRole) {
       // Fallback to userRole if currentActiveRole is missing
-      const userRoles = (localStorage.getItem("userRole") || "")
+      const userRoles = (sessionStorage.getItem("userRole") || "")
         .toLowerCase()
         .split(",");
       if (userRoles.includes("agent")) setRole("agent");
@@ -389,7 +426,7 @@ const HotelBookingList = ({
       if (userId && userId !== "null") return;
 
       const userName =
-        localStorage.getItem("UserName") || sessionStorage.getItem("UserName");
+        sessionStorage.getItem("UserName");
       if (!userName) {
         console.warn("No UserName found in storage, cannot fetch profile ID");
         return;
@@ -404,7 +441,7 @@ const HotelBookingList = ({
           const id = String(response.data.id);
           console.log(`Successfully retrieved ID: ${id} for user: ${userName}`);
           setUserId(id);
-          localStorage.setItem("userId", id);
+          sessionStorage.setItem("userId", id);
         } else {
           console.warn(
             "Profile fetch successful but no ID found in response",
@@ -457,12 +494,12 @@ const HotelBookingList = ({
             cancelledSize: SEARCH_ALL_PAGE_SIZE,
           }
         : {
-            upcomingPage: pagination.upcoming.page - 1,
-            upcomingSize: pagination.upcoming.perPage,
-            completedPage: pagination.completed.page - 1,
-            completedSize: pagination.completed.perPage,
-            cancelledPage: pagination.cancelled.page - 1,
-            cancelledSize: pagination.cancelled.perPage,
+            upcomingPage: upcomingPaging.page - 1,
+            upcomingSize: upcomingPaging.perPage,
+            completedPage: completedPaging.page - 1,
+            completedSize: completedPaging.perPage,
+            cancelledPage: cancelledPaging.page - 1,
+            cancelledSize: cancelledPaging.perPage,
           };
 
       if (selectedMonth) params.month = selectedMonth;
@@ -470,6 +507,7 @@ const HotelBookingList = ({
       // 24-hour list page: filter at the source so pagination + totals
       // reflect 24-hour bookings only (backend ignores the param when omitted).
       if (force24HourOnly) params.is24HourCheckin = true;
+      else if (!religiousOnly) params.is24HourCheckin = false; // regular list
 
       // Role-based filtering
       if (role === "agent" && userId) {
@@ -507,7 +545,7 @@ const HotelBookingList = ({
     } finally {
       setLoading(false);
     }
-  }, [pagination, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly]);
+  }, [upcomingPaging, completedPaging, cancelledPaging, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly, religiousOnly]);
 
   // Fetch On Request bookings from dedicated endpoint
   const fetchOnRequestBookings = useCallback(async () => {
@@ -522,8 +560,8 @@ const HotelBookingList = ({
       const params = isClientFiltering
         ? { page: 0, size: SEARCH_ALL_PAGE_SIZE }
         : {
-            page: pagination.onrequest.page - 1,
-            size: pagination.onrequest.perPage,
+            page: onrequestPaging.page - 1,
+            size: onrequestPaging.perPage,
           };
       if (selectedMonth) params.month = selectedMonth;
       if (selectedYear) params.year = selectedYear;
@@ -531,6 +569,7 @@ const HotelBookingList = ({
       else if (role === "staff" && userId) params.staffId = userId;
       // 24-hour list page: server-side filter so pagination/totals are correct.
       if (force24HourOnly) params.is24HourCheckin = true;
+      else if (!religiousOnly) params.is24HourCheckin = false; // regular list
       const response = await axiosInstance.get(
         "/api/bookings/list/on-request",
         { params },
@@ -550,7 +589,7 @@ const HotelBookingList = ({
     } finally {
       setLoading(false);
     }
-  }, [pagination.onrequest, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly]);
+  }, [onrequestPaging, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly, religiousOnly]);
 
   // Fetch Reconfirmed bookings from dedicated endpoint
   const fetchReconfirmedBookings = useCallback(async () => {
@@ -565,8 +604,8 @@ const HotelBookingList = ({
       const params = isClientFiltering
         ? { page: 0, size: SEARCH_ALL_PAGE_SIZE }
         : {
-            page: pagination.reconfirmed.page - 1,
-            size: pagination.reconfirmed.perPage,
+            page: reconfirmedPaging.page - 1,
+            size: reconfirmedPaging.perPage,
           };
       if (selectedMonth) params.month = selectedMonth;
       if (selectedYear) params.year = selectedYear;
@@ -574,6 +613,7 @@ const HotelBookingList = ({
       else if (role === "staff" && userId) params.staffId = userId;
       // 24-hour list page: server-side filter so pagination/totals are correct.
       if (force24HourOnly) params.is24HourCheckin = true;
+      else if (!religiousOnly) params.is24HourCheckin = false; // regular list
       const response = await axiosInstance.get(
         "/api/bookings/list/reconfirmed",
         { params },
@@ -593,7 +633,7 @@ const HotelBookingList = ({
     } finally {
       setLoading(false);
     }
-  }, [pagination.reconfirmed, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly]);
+  }, [reconfirmedPaging, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly, religiousOnly]);
 
   // Fetch Confirmed bookings (intermediate "Confirmed" status, not yet
   // Reconfirmed). Mirrors the on-request / reconfirmed pattern so the new
@@ -610,14 +650,15 @@ const HotelBookingList = ({
       const params = isClientFiltering
         ? { page: 0, size: SEARCH_ALL_PAGE_SIZE }
         : {
-            page: pagination.confirmed.page - 1,
-            size: pagination.confirmed.perPage,
+            page: confirmedPaging.page - 1,
+            size: confirmedPaging.perPage,
           };
       if (selectedMonth) params.month = selectedMonth;
       if (selectedYear) params.year = selectedYear;
       if (role === "agent" && userId) params.agentId = userId;
       else if (role === "staff" && userId) params.staffId = userId;
       if (force24HourOnly) params.is24HourCheckin = true;
+      else if (!religiousOnly) params.is24HourCheckin = false; // regular list
       const response = await axiosInstance.get(
         "/api/bookings/list/confirmed",
         { params },
@@ -637,7 +678,7 @@ const HotelBookingList = ({
     } finally {
       setLoading(false);
     }
-  }, [pagination.confirmed, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly]);
+  }, [confirmedPaging, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly, religiousOnly]);
 
   // Fetch Invoiced bookings from dedicated endpoint
   const fetchInvoicedBookings = useCallback(async () => {
@@ -652,8 +693,8 @@ const HotelBookingList = ({
       const params = isClientFiltering
         ? { page: 0, size: SEARCH_ALL_PAGE_SIZE }
         : {
-            page: pagination.invoiced.page - 1,
-            size: pagination.invoiced.perPage,
+            page: invoicedPaging.page - 1,
+            size: invoicedPaging.perPage,
           };
       if (selectedMonth) params.month = selectedMonth;
       if (selectedYear) params.year = selectedYear;
@@ -661,6 +702,7 @@ const HotelBookingList = ({
       else if (role === "staff" && userId) params.staffId = userId;
       // 24-hour list page: server-side filter so pagination/totals are correct.
       if (force24HourOnly) params.is24HourCheckin = true;
+      else if (!religiousOnly) params.is24HourCheckin = false; // regular list
       const response = await axiosInstance.get("/api/bookings/list/invoiced", {
         params,
       });
@@ -679,7 +721,7 @@ const HotelBookingList = ({
     } finally {
       setLoading(false);
     }
-  }, [pagination.invoiced, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly]);
+  }, [invoicedPaging, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly, religiousOnly]);
 
   // Fetch ALL bookings (every status) from dedicated endpoint
   const fetchAllBookings = useCallback(async () => {
@@ -694,8 +736,8 @@ const HotelBookingList = ({
       const params = isClientFiltering
         ? { page: 0, size: SEARCH_ALL_PAGE_SIZE }
         : {
-            page: pagination.all.page - 1,
-            size: pagination.all.perPage,
+            page: allPaging.page - 1,
+            size: allPaging.perPage,
           };
       if (selectedMonth) params.month = selectedMonth;
       if (selectedYear) params.year = selectedYear;
@@ -703,6 +745,7 @@ const HotelBookingList = ({
       else if (role === "staff" && userId) params.staffId = userId;
       // 24-hour list page: server-side filter so pagination/totals are correct.
       if (force24HourOnly) params.is24HourCheckin = true;
+      else if (!religiousOnly) params.is24HourCheckin = false; // regular list
       const response = await axiosInstance.get("/api/bookings/list/all", {
         params,
       });
@@ -721,7 +764,7 @@ const HotelBookingList = ({
     } finally {
       setLoading(false);
     }
-  }, [pagination.all, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly]);
+  }, [allPaging, isClientFiltering, selectedMonth, selectedYear, role, userId, force24HourOnly, religiousOnly]);
 
   // Fetch booking details
   const fetchBookingDetails = async (bookingId) => {
@@ -768,6 +811,8 @@ const HotelBookingList = ({
 
   // Update confirmation status
   const updateConfirmationStatus = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!bookingToUpdateStatus) return;
 
     // Agent LPO is required — show inline error, keep the modal open.
@@ -821,6 +866,8 @@ const HotelBookingList = ({
 
   // Confirm booking API call
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!bookingToConfirm) return;
 
     try {
@@ -1035,10 +1082,10 @@ const HotelBookingList = ({
       !!(b && (b.religiousBooking || b.isReligiousBooking || b.IsReligiousBooking));
 
     if (religiousOnly) {
-      // Religious Booking List: keep ONLY religious rows. Pagination is
-      // still server-side today (no is_religious_booking filter on the
-      // API), so the client-side filter is both the primary gate and the
-      // safety net. Totals reflect the filtered visible count.
+      // Religious Booking List: keep ONLY religious rows. The API has no
+      // religious filter, so this page always loads the whole bucket
+      // (isClientFiltering is true for religiousOnly) and pages the
+      // religious rows in the browser — see safeTotalPages / displayedBookings.
       const filtered = (currentBookings || []).filter(isRel);
       setBookings(filtered);
       setTotalPages(paginationMeta.totalPages || 0);
@@ -1150,6 +1197,26 @@ const HotelBookingList = ({
     [resetAllPages],
   );
 
+  // "Clear" next to the Check-in Date filter resets every filter on the
+  // page — search, Booking Type, Check-in Date and the Time Period month /
+  // year — back to their defaults, and returns to page 1. It is enabled as
+  // soon as any one of them is set (it used to clear only the date).
+  const hasActiveFilters =
+    Boolean((search || "").trim()) ||
+    status !== "all" ||
+    Boolean(checkInDateFilter) ||
+    Boolean(selectedMonth) ||
+    Boolean(selectedYear);
+
+  const handleClearFilters = useCallback(() => {
+    setSearch("");
+    setStatus("all");
+    setCheckInDateFilter("");
+    setSelectedMonth("");
+    setSelectedYear("");
+    resetAllPages();
+  }, [resetAllPages]);
+
   // Filter bookings based on search term and Check-in Date filter.
   const filteredBookings = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -1233,6 +1300,16 @@ const HotelBookingList = ({
     : totalPages > 0
       ? totalPages
       : Math.max(1, Math.ceil((totalEntries || 0) / currentPerPage));
+
+  // Page buttons, as on the report pages: always the first 3 and last 3
+  // pages, plus the current page and its neighbours; "…" fills each gap. A
+  // gap of a single page shows that page instead — an ellipsis there would
+  // hide nothing. 30 pages on page 1 → 1 2 3 … 28 29 30. Same shared helper
+  // the senior-citizen, package and MYOP lists use.
+  const pageNumbers = useMemo(
+    () => getPaginationItems(safeTotalPages, currentPage),
+    [safeTotalPages, currentPage],
+  );
 
   // Colour each "/"-separated segment of a confirmation status independently,
   // mirroring the booking detail view's StatusBadge so the list and the detail
@@ -1331,6 +1408,18 @@ const HotelBookingList = ({
           style={{ width: "100%", overflow: "hidden" }}
         >
           <Container fluid className="px-0">
+            {/* Back to the signed-in user's dashboard — top-left, above the header row */}
+            <div className="mb-3">
+              <Button
+                variant="outline-secondary"
+                onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+                className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+              >
+                <FaArrowLeft />
+                Back
+              </Button>
+            </div>
+
             {/* Header: Title + Search (left) | Time Period (right) */}
             <div className="d-flex justify-content-between align-items-end mb-3 hbl-header">
               <div className="hbl-header-left">
@@ -1475,12 +1564,9 @@ const HotelBookingList = ({
                           <Button
                             variant="outline-secondary"
                             size="sm"
-                            onClick={() => {
-                              setCheckInDateFilter("");
-                              resetAllPages();
-                            }}
-                            disabled={!checkInDateFilter}
-                            aria-label="Clear check-in date filter"
+                            onClick={handleClearFilters}
+                            disabled={!hasActiveFilters}
+                            aria-label="Clear all filters"
                             style={{ fontSize: "0.85rem", height: "46px", whiteSpace: "nowrap" }}
                           >
                             Clear
@@ -1652,6 +1738,23 @@ const HotelBookingList = ({
                           >
                             Booking Details
                           </th>
+                          {/* No. of Rooms — total rooms on the booking with
+                              the per-room-type breakdown beneath it. */}
+                          <th
+                            style={{
+                              padding: "0.45rem 0.6rem",
+                              fontWeight: "600",
+                              textTransform: "uppercase",
+                              color: "#495057",
+                              textAlign: "center",
+                              border: "1px solid #dee2e6",
+                              whiteSpace: "normal",
+                              lineHeight: 1.2,
+                              width: COLUMN_WIDTHS.noOfRooms,
+                            }}
+                          >
+                            No. of Rooms
+                          </th>
                           <th
                             style={{
                               padding: "0.45rem 0.6rem",
@@ -1739,7 +1842,7 @@ const HotelBookingList = ({
                         {displayedBookings.length === 0 ? (
                           <tr>
                             <td
-                              colSpan={11}
+                              colSpan={role === "admin" ? 13 : 12}
                               className="text-center py-5 text-muted"
                               style={{
                                 border: "1px solid #dee2e6",
@@ -1971,9 +2074,22 @@ const HotelBookingList = ({
                                     width: COLUMN_WIDTHS.bookingDetails,
                                   }}
                                 >
+                                  {/* On the dedicated 24-Hour page every row is
+                                      24-hour, so the "24H" badge is dropped and
+                                      the stay dates sit on their own line under
+                                      the hotel name. The regular list keeps the
+                                      badge and the inline layout. */}
                                   <div
-                                    className="d-flex align-items-center"
-                                    style={{ gap: "0.35rem", flexWrap: "wrap" }}
+                                    className={
+                                      force24HourOnly
+                                        ? "d-flex flex-column align-items-start"
+                                        : "d-flex align-items-center"
+                                    }
+                                    style={
+                                      force24HourOnly
+                                        ? { gap: "0.15rem" }
+                                        : { gap: "0.35rem", flexWrap: "wrap" }
+                                    }
                                   >
                                     <span
                                       className="fw-semibold text-dark"
@@ -1981,7 +2097,7 @@ const HotelBookingList = ({
                                     >
                                       {b.hotelName || "-"}
                                     </span>
-                                    {b.is24HourCheckin && (
+                                    {b.is24HourCheckin && !force24HourOnly && (
                                       <span
                                         className="badge bg-warning-subtle text-warning border border-warning-subtle"
                                         style={{ fontSize: "0.65rem", padding: "2px 6px" }}
@@ -2001,6 +2117,18 @@ const HotelBookingList = ({
                                         </span>
                                       )}
                                   </div>
+                                </td>
+                                <td
+                                  style={{
+                                    ...baseCellStyle,
+                                    textAlign: "center",
+                                    width: COLUMN_WIDTHS.noOfRooms,
+                                  }}
+                                >
+                                  <RoomCountSummary
+                                    total={b.totalRooms}
+                                    lines={b.roomSummary}
+                                  />
                                 </td>
                                 <td
                                   className="text-muted"
@@ -2384,65 +2512,36 @@ const HotelBookingList = ({
                         ))}
                       </Form.Select>
                     </div>
-                    <Pagination className="mb-0">
+                    {/* The /new-booking/hotel pager (pagination-modern) */}
+                    <Pagination className="mb-0 pagination-modern">
                       <Pagination.Prev
                         disabled={currentPage === 1}
                         onClick={() =>
                           currentPage > 1 && handlePageChange(currentPage - 1)
                         }
-                        style={{
-                          cursor: currentPage === 1 ? "not-allowed" : "pointer",
-                          opacity: currentPage === 1 ? 0.5 : 1,
-                        }}
                       />
-                      {(() => {
-                        // Sliding window: show at most 5 page tabs at a time,
-                        // centered on the current page. Prev/Next behavior is
-                        // unchanged and continues to move one page at a time,
-                        // shifting the window as needed (e.g. 1..5, 2..6, ...).
-                        const windowSize = 5;
-                        const startPage = Math.max(
-                          1,
-                          Math.min(
-                            currentPage - Math.floor(windowSize / 2),
-                            safeTotalPages - windowSize + 1,
-                          ),
-                        );
-                        const endPage = Math.min(
-                          safeTotalPages,
-                          startPage + windowSize - 1,
-                        );
-                        return Array.from(
-                          { length: endPage - startPage + 1 },
-                          (_, i) => startPage + i,
-                        ).map((pageNumber) => (
+                      {/* First 3 … current ±1 … last 3 on every list —
+                          regular, 24-hour and Religious — from the shared
+                          getPaginationItems helper (see pageNumbers). */}
+                      {pageNumbers.map((n) =>
+                        typeof n === "number" ? (
                           <Pagination.Item
-                            key={pageNumber}
-                            active={currentPage === pageNumber}
-                            onClick={() => handlePageChange(pageNumber)}
-                            style={{
-                              cursor: "pointer",
-                              minWidth: "38px",
-                              textAlign: "center",
-                            }}
+                            key={n}
+                            active={n === currentPage}
+                            onClick={() => handlePageChange(n)}
                           >
-                            {pageNumber}
+                            {n}
                           </Pagination.Item>
-                        ));
-                      })()}
+                        ) : (
+                          <Pagination.Ellipsis key={n} disabled />
+                        ),
+                      )}
                       <Pagination.Next
-                        disabled={currentPage === safeTotalPages}
+                        disabled={currentPage >= safeTotalPages}
                         onClick={() =>
                           currentPage < safeTotalPages &&
                           handlePageChange(currentPage + 1)
                         }
-                        style={{
-                          cursor:
-                            currentPage === safeTotalPages
-                              ? "not-allowed"
-                              : "pointer",
-                          opacity: currentPage === safeTotalPages ? 0.5 : 1,
-                        }}
                       />
                     </Pagination>
                   </div>

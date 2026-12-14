@@ -12,12 +12,15 @@ import {
   Row,
   Col,
 } from "react-bootstrap";
-import { FaEye, FaTimesCircle, FaSearch, FaSpa, FaUserMd, FaBookOpen, FaTrashAlt } from "react-icons/fa";
+import { FaEye, FaTimesCircle, FaSearch, FaSpa, FaUserMd, FaBookOpen, FaTrashAlt, FaArrowLeft } from "react-icons/fa";
 import toast from "react-hot-toast";
+import { useNavigate } from "react-router-dom";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
 import "../../styles/Ayurveda.css";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import { getCurrentActiveRole } from "../../utils/authSession";
 
 const AYURVEDA_API = "/api/v1/ayurveda";
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
@@ -59,37 +62,38 @@ const TYPE_META = {
   COURSE:       { bg: "#fff7ed", color: "#c2410c" },
 };
 
+// Status / Notification text — plain coloured words with no pill background,
+// matching the Notification column on /booking-details/24hr-booking-list.
+// Each "/"-separated segment is coloured on its own so a compound label like
+// "Confirmed / Cancelled" reads green then red. Labels outside the shared
+// palette keep their STATUS_META colour. The Payment column reuses this, so
+// Paid / Unpaid / Failed follow the 24hr list's Payment Status palette.
+const statusSegColor = (part, fallback) => {
+  const p = (part || "").replace(/\s+/g, "").toLowerCase();
+  if (p.startsWith("reconfirmed") || p.startsWith("confirmed") || p === "paid") return "#06a301";
+  if (p.includes("cancelled") || p.includes("canceled") || p.startsWith("rejected")) return "#dc3545";
+  if (p === "unpaid" || p === "un-paid" || p === "failed") return "#dc3545";
+  if (p === "onrequest" || p === "requested" || p === "notconfirmed" || p.startsWith("pending")) return "#e67e22";
+  return fallback;
+};
+
 const StatusPill = ({ meta, raw }) => {
   if (!meta) return <span className="text-muted">{raw || "-"}</span>;
+  const parts = String(meta.label ?? "-").split("/");
   return (
-    <span
-      className="d-inline-flex align-items-center gap-1 px-2 py-1 rounded-pill"
-      style={{
-        backgroundColor: meta.bg,
-        color: meta.color,
-        fontSize: "0.7rem",
-        fontWeight: 600,
-        lineHeight: 1,
-        whiteSpace: "nowrap",
-      }}
-    >
-      {meta.dot && (
-        <span
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: "50%",
-            backgroundColor: meta.dot,
-            display: "inline-block",
-          }}
-        />
-      )}
-      {meta.label}
+    <span style={{ fontSize: "0.82rem", fontWeight: 600, whiteSpace: "nowrap" }}>
+      {parts.map((part, i) => (
+        <React.Fragment key={i}>
+          {i > 0 && <span style={{ color: "#6c757d" }}>/</span>}
+          <span style={{ color: statusSegColor(part, meta.color) }}>{part}</span>
+        </React.Fragment>
+      ))}
     </span>
   );
 };
 
 const AyurvedaBookingList = () => {
+  const navigate = useNavigate();
   const [bookings, setBookings] = useState([]);
   const [loading, setLoading] = useState(false);
   const [page, setPage] = useState(0);
@@ -165,11 +169,20 @@ const AyurvedaBookingList = () => {
 
   const submitCancel = async () => {
     if (!cancelBooking) return;
+    // Cancel reason mandatory (2026-12-03): same as the Hotel page. The button
+    // is already disabled without a reason; this guards any other way to submit.
+    const reason = (cancelReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     setCancelling(true);
     try {
       await axiosInstance.post(
         `${AYURVEDA_API}/bookings/${cancelBooking.id}/cancel`,
-        { reason: cancelReason || "Cancelled by user" }
+        // Cancel reason mandatory (2026-12-03) — was:
+        // { reason: cancelReason || "Cancelled by user" }
+        { reason }
       );
       toast.success("Booking cancelled");
       setCancelBooking(null);
@@ -209,6 +222,18 @@ const AyurvedaBookingList = () => {
               paddingRight: "0.5rem",
             }}
           >
+            {/* Back to the signed-in user's dashboard — top-left, above the header row */}
+            <div className="mb-3">
+              <Button
+                variant="outline-secondary"
+                onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+                className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+              >
+                <FaArrowLeft />
+                Back
+              </Button>
+            </div>
+
             <div className="d-flex justify-content-between align-items-center mb-4">
               <h5 className="mb-0 text-dark fw-semibold">Ayurveda Booking</h5>
             </div>
@@ -637,14 +662,23 @@ const AyurvedaBookingList = () => {
                 Are you sure you want to cancel booking{" "}
                 <strong>{cancelBooking.bookingReference}</strong>?
               </p>
-              <Form.Group>
-                <Form.Label>Reason</Form.Label>
+              {/* Cancel reason mandatory (2026-12-03) — was: <Form.Label>Reason</Form.Label> */}
+              <Form.Group controlId="ayurvedaCancellationReason">
+                <Form.Label>
+                  Reason <span className="text-danger">*</span>
+                </Form.Label>
                 <Form.Control
                   as="textarea"
                   rows={3}
                   value={cancelReason}
                   onChange={(e) => setCancelReason(e.target.value)}
+                  disabled={cancelling}
+                  isInvalid={!cancelReason.trim()}
+                  required
                 />
+                <Form.Control.Feedback type="invalid">
+                  Cancellation reason is required.
+                </Form.Control.Feedback>
               </Form.Group>
             </>
           )}
@@ -653,7 +687,12 @@ const AyurvedaBookingList = () => {
           <Button variant="secondary" onClick={() => setCancelBooking(null)} disabled={cancelling}>
             Close
           </Button>
-          <Button variant="danger" onClick={submitCancel} disabled={cancelling}>
+          <Button
+            variant="danger"
+            onClick={submitCancel}
+            // Cancel reason mandatory (2026-12-03) — was: disabled={cancelling}
+            disabled={cancelling || !cancelReason.trim()}
+          >
             {cancelling ? <Spinner size="sm" animation="border" /> : "Confirm Cancel"}
           </Button>
         </Modal.Footer>

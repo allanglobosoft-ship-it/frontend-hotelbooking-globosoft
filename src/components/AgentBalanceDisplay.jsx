@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import axiosInstance from "./AxiosInstance";
+import { isSupplierLogin } from "../utils/supplierBookingAccess";
 
 /**
  * Renders the "Available Balance: X" line beneath an agent dropdown.
@@ -13,7 +14,9 @@ import axiosInstance from "./AxiosInstance";
  * Matches the styling used in HotelSearch.jsx so the whole app stays
  * consistent.
  */
-const AgentBalanceDisplay = ({ agentId }) => {
+const AgentBalanceDisplay = ({ agentId: requestedAgentId }) => {
+  // A Supplier login has no agent, so it has no balance to show.
+  const agentId = isSupplierLogin() ? "" : requestedAgentId;
   const [balance, setBalance] = useState(null);
   const [loading, setLoading] = useState(false);
 

@@ -16,12 +16,16 @@ import { useLocation, useNavigate } from "react-router-dom";
 import Select from "react-select";
 import AgentSelect from "../../../components/AgentSelect";
 import axiosInstance from "../../../components/AxiosInstance";
+import { logAgentSearch } from "../../../utils/agentSearchLog";
 import { toast } from "react-hot-toast";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import AgentBalanceDisplay from "../../../components/AgentBalanceDisplay";
 import AdvertisementCarousel from "../../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
+import { sanitizeRichHtml } from "../../../utils/safeHtml";
+import { isAgentLogin } from "../../../utils/supplierDisplay";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 
 function LazyImage({ src, alt, className }) {
   const containerRef = useRef(null);
@@ -148,13 +152,17 @@ const ActivitySearch = () => {
   // agent-required validation is skipped. currentActiveRole isn't set for
   // single-role logins, so fall back to userRole; admin/super-admin/staff
   // keep the picker exactly as before.
-  const activeRole = (localStorage.getItem("currentActiveRole") || "")
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one, never with an agent another login left in storage.
+  const isSupplier = isSupplierLogin();
 
   // Try to use state from previous page if available
   const searchCriteria = location.state || {};
@@ -302,7 +310,7 @@ const ActivitySearch = () => {
   };
 
   useEffect(() => {
-    loadAgents();
+    if (!isSupplier) loadAgents();
   }, []);
 
   // Fetch the selected agent's available credit balance for the
@@ -515,7 +523,7 @@ const ActivitySearch = () => {
     // surfaces its inline message at once (not one toast per field).
     const errs = {};
     if (!nationality) errs.nationality = "Nationality is required.";
-    if (!isAgentRole && !agent) errs.agent = "Agent is required.";
+    if (!isAgentRole && !isSupplier && !agent) errs.agent = "Agent is required.";
     if (!destinations || destinations.length === 0)
       errs.destinations = "Select at least one destination.";
     if (!tourDate) errs.tourDate = "Tour date is required.";
@@ -555,7 +563,9 @@ const ActivitySearch = () => {
     setTourResults([]);
 
     try {
-      const agentId = (agent && String(agent))
+      const agentId = isSupplier
+        ? ""
+        : (agent && String(agent))
                    || sessionStorage.getItem("makeYourOwnPackageAgentId")
                    || localStorage.getItem("makeYourOwnPackageAgentId")
                    || "1";
@@ -581,6 +591,24 @@ const ActivitySearch = () => {
         adult: String(tourAdults || 1),
         child: String(tourChildren || 0),
       };
+
+      // Agent search log (Unbooked Opportunities → Searches tab) —
+      // tours & activities uses tourDate and multi-city destinations.
+      logAgentSearch({
+        agentId: agentId ? Number(agentId) : null,
+        destinationId: firstDest?.value,
+        destinationLabel: firstDest?.label,
+        nationalityLabel: nationality?.label,
+        checkIn: tourDate,
+        checkOut: tourDate,
+        rooms: [
+          {
+            adults: Number(tourAdults) || 1,
+            children: Number(tourChildren) || 0,
+          },
+        ],
+        source: "tours-and-activities",
+      });
 
       const response = await axiosInstance.post(
         "/api/makeYourOwnPackage/getActivityInhouse",
@@ -921,7 +949,7 @@ const ActivitySearch = () => {
     {/* 🔷 Row 1 — Nationality + Destinations (both required). */}
     <Row className="g-3 mb-3">
 
-       {!isAgentRole && (
+       {!isAgentRole && !isSupplier && (
       <Col md={4}>
         <Form.Label className="fw-semibold">
           Agent <span className="text-danger">*</span>
@@ -1513,9 +1541,10 @@ const ActivitySearch = () => {
                                       className="text-secondary small mb-2"
                                       style={{ lineHeight: 1.5 }}
                                       dangerouslySetInnerHTML={{
-                                        __html:
+                                        __html: sanitizeRichHtml(
                                           activity.activityDetails.substring(0, 220) +
-                                          (activity.activityDetails.length > 220 ? "…" : ""),
+                                            (activity.activityDetails.length > 220 ? "…" : ""),
+                                        ),
                                       }}
                                     />
                                   )}
@@ -1751,7 +1780,7 @@ const ActivitySearch = () => {
                     ) : (
                       <Badge bg="success">Private</Badge>
                     )}
-                    {selectedActivity.apiType && (
+                    {selectedActivity.apiType && !isAgentLogin() && (
                       <Badge bg="dark">{selectedActivity.apiType}</Badge>
                     )}
                   </div>
@@ -1824,7 +1853,7 @@ const ActivitySearch = () => {
                         className="text-secondary small"
                         style={{ lineHeight: 1.6 }}
                         dangerouslySetInnerHTML={{
-                          __html: selectedActivity.activityDetails,
+                          __html: sanitizeRichHtml(selectedActivity.activityDetails),
                         }}
                       />
                     </div>

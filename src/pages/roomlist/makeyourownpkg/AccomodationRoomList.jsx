@@ -33,6 +33,10 @@ import {
 import { useLocation, useNavigate } from "react-router-dom";
 import "../../../styles/RoomList.css";
 import axiosInstance from "../../../components/AxiosInstance";
+import { SUPPLIER_SEARCH_TIMEOUT_MS } from "../../../config/apiTimeouts";
+import { RATE_CHECK_TIMEOUT_MESSAGE, isRateCheckTimeout } from "../../../utils/rateCheckErrors";
+import RefundBadge from "../../../components/RefundBadge";
+import { REFUND_NON_REFUNDABLE, labelOfRate } from "../../../utils/refundLabel";
 import axios from "axios";
 import toast from "react-hot-toast";
 
@@ -51,7 +55,7 @@ const AccomodationRoomList = () => {
   const [showUnavailableModal, setShowUnavailableModal] = useState(false);
   const [policyList, setPolicyList] = useState(null);
 
-  let activeUserRole = localStorage.getItem("currentActiveRole");
+  let activeUserRole = sessionStorage.getItem("currentActiveRole");
   // console.log("currentActiveRole::", activeUserRole);
 
   // Trigger API call on page load with state passed from HotelSearch
@@ -91,7 +95,8 @@ const AccomodationRoomList = () => {
 
         const res = await axiosInstance.post(
           "/api/hotel-rooms/search",
-          payload
+          payload,
+          { timeout: SUPPLIER_SEARCH_TIMEOUT_MS }
         );
 
         // console.log("room search res::", res);
@@ -199,6 +204,7 @@ const AccomodationRoomList = () => {
         nationality : String(payload.nationality || ""),
         noOfRoom: String(hotelsdetail.numberOfRooms || payload.noOfRoom || "1"),
         refundstatus: refundstatus,
+        refundTerms: rate.refundTerms,
         searchRoomDTOs: searchRoomDTOs,
         agentId: String(payload.agentId || ""),
         totalRate: Number(rate.totalRate) || 0,
@@ -266,14 +272,14 @@ const AccomodationRoomList = () => {
           let endpoint = "";
           switch (payload.apiId) {
             case 12:
-              endpoint = "/api/iwtx/hotel/availability";
+              endpoint = "/api/hotel-rates/12/availability";
               break;
             case 15:
-              endpoint = "/api/x3/hotel/availability";
+              endpoint = "/api/hotel-rates/15/availability";
               break;
           }
 
-          const response = await axiosInstance.post(endpoint, priceCheckReq);
+          const response = await axiosInstance.post(endpoint, priceCheckReq, { timeout: SUPPLIER_SEARCH_TIMEOUT_MS });
           const hotel = response.data.hotels.hotel[0];
           const rooms = hotel.roomTypeDetails.rooms.room;
           // console.log("Accurate room details::", rooms);
@@ -288,6 +294,11 @@ const AccomodationRoomList = () => {
               mealPlan: room.mealPlan,
               contractLabel: room.contractLabel,
               nonRefundable: room.nonRefundable,
+              // The chosen rate's terms, unless this fresh check now says non-refundable.
+              refundTerms:
+                labelOfRate({ nonRefundable: room.nonRefundable }) === REFUND_NON_REFUNDABLE
+                  ? undefined
+                  : rate.refundTerms,
               rate: room.rateDetails.rate,
               currency: room.currCode
               
@@ -300,7 +311,11 @@ const AccomodationRoomList = () => {
         } catch (err) {
           console.error("Accurate rate fetch failed:", err);
           setLoadingRate(false);
-          alert("Unable to fetch accurate rate. Please try again.");
+          alert(
+            isRateCheckTimeout(err)
+              ? `Unable to fetch accurate rate: ${RATE_CHECK_TIMEOUT_MESSAGE}`
+              : "Unable to fetch accurate rate. Please try again.",
+          );
         }
       }, 3000);
     } else {
@@ -315,6 +330,7 @@ const AccomodationRoomList = () => {
             mealPlan: rate.mealPlan,
             contractLabel: rate.contractLabel,
             nonRefundable: rate.nonRefundable,
+            refundTerms: rate.refundTerms,
             rate: rate.totalRate,
             currency: "AED",
             cancellationPolicy: hotelsdetail.cancellationPolicies,
@@ -364,18 +380,6 @@ const AccomodationRoomList = () => {
     }
   };
 
-  const getRefundStatusBadgeInRoomList = (nonRefundable) => {
-    const value = String(nonRefundable).toLowerCase();
-    switch (value) {
-      case "false":
-        return <Badge bg="success">Flexible</Badge>;
-      case "true":
-        return <Badge bg="danger">Non-Refundable</Badge>;
-      default:
-        return <Badge bg="secondary">{String(nonRefundable)}</Badge>;
-    }
-  };
-
   const getRoomStatusBadge = (roomStatus) => {
     switch (roomStatus) {
       case "On Request":
@@ -400,18 +404,6 @@ const AccomodationRoomList = () => {
         );
       default:
         return <Badge bg="secondary">{roomStatus}</Badge>;
-    }
-  };
-
-  const getRefundStatusBadge = (refundStatus) => {
-    // console.log("SELECTED refundStatus:::", refundStatus);
-    switch (refundStatus) {
-      case "FLEXIBLE":
-        return <Badge bg="success">Flexible</Badge>;
-      case "NON REFUNDABLE":
-        return <Badge bg="danger">Non-Refundable</Badge>;
-      default:
-        return <Badge bg="secondary">{refundStatus}</Badge>;
     }
   };
 
@@ -553,6 +545,10 @@ const AccomodationRoomList = () => {
                 <Spinner animation="border" variant="primary" />
                 <p className="mt-3 mb-0 fw-bold text-primary">
                   Fetching accurate rate...
+                </p>
+                <p className="mt-2 mb-0 text-muted small">
+                  Checking the live price can take a few minutes. Please keep
+                  this page open.
                 </p>
               </Modal.Body>
             </Modal>
@@ -757,9 +753,7 @@ const AccomodationRoomList = () => {
                                       {getRoomStatusBadge(rate.roomStatus)}{" "}
                                     </span>
                                   </div>
-                                  {getRefundStatusBadgeInRoomList(
-                                    rate.nonRefundable
-                                  )}
+                                  <RefundBadge rate={rate} />
                                 </div>
 
                                 <div className="rate-pricing mb-3">
@@ -1089,11 +1083,7 @@ const AccomodationRoomList = () => {
                   <div className="d-flex justify-content-between mb-2">
                     <span>Refund Status:</span>
                     <span>
-                      {getRefundStatusBadge(
-                        selectedRate.nonRefundable === "Y"
-                          ? "NON REFUNDABLE"
-                          : "FLEXIBLE"
-                      )}
+                      <RefundBadge rate={selectedRate} />
                     </span>
                   </div>
                   <div className="d-flex justify-content-between">

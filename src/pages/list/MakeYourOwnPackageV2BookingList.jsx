@@ -10,18 +10,24 @@ import {
   Col,
   Form,
   InputGroup,
+  Button,
 } from "react-bootstrap";
 import {
   FaEye,
   FaSearch,
   FaUser,
   FaInbox,
+  FaArrowLeft,
 } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
 import Sidebar from "../../components/Sidebar";
 import Topbar from "../../components/TopBar";
 import { toast } from "react-hot-toast";
+import RoomCountSummary, { countRoomTypes } from "../../components/RoomCountSummary";
+import { getPaginationItems } from "../../utils/paginationItems";
 import "../../styles/HotelBookingListModern.css";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import { getCurrentActiveRole } from "../../utils/authSession";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 
@@ -40,6 +46,7 @@ const COLUMN_WIDTHS = {
   confirmationNo: "130px",
   agent: "130px",
   tourDate: "100px",
+  noOfRooms: "120px",
   total: "110px",
   status: "110px",
   action: "70px",
@@ -61,32 +68,30 @@ const STATUS_META = {
   Cancelled:    { label: "Cancelled",   bg: "#fdecec", color: "#b42318", dot: "#ef4444" },
 };
 
+// Status / Notification text — plain coloured words with no pill background,
+// matching the Notification column on /booking-details/24hr-booking-list.
+// Each "/"-separated segment is coloured on its own so a compound label like
+// "Confirmed / Cancelled" reads green then red. Labels outside the shared
+// palette keep their STATUS_META colour.
+const statusSegColor = (part, fallback) => {
+  const p = (part || "").replace(/\s+/g, "").toLowerCase();
+  if (p.startsWith("reconfirmed") || p.startsWith("confirmed")) return "#06a301";
+  if (p.includes("cancelled") || p.includes("canceled") || p.startsWith("rejected")) return "#dc3545";
+  if (p === "onrequest" || p === "requested" || p === "notconfirmed" || p.startsWith("pending")) return "#e67e22";
+  return fallback;
+};
+
 const StatusPill = ({ meta, raw }) => {
   if (!meta) return <span className="text-muted">{raw || "-"}</span>;
+  const parts = String(meta.label ?? "-").split("/");
   return (
-    <span
-      className="d-inline-flex align-items-center gap-1 px-2 py-1 rounded-pill"
-      style={{
-        backgroundColor: meta.bg,
-        color: meta.color,
-        fontSize: "0.7rem",
-        fontWeight: 600,
-        lineHeight: 1,
-        whiteSpace: "nowrap",
-      }}
-    >
-      {meta.dot && (
-        <span
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: "50%",
-            backgroundColor: meta.dot,
-            display: "inline-block",
-          }}
-        />
-      )}
-      {meta.label}
+    <span style={{ fontSize: "0.82rem", fontWeight: 600, whiteSpace: "nowrap" }}>
+      {parts.map((part, i) => (
+        <React.Fragment key={i}>
+          {i > 0 && <span style={{ color: "#6c757d" }}>/</span>}
+          <span style={{ color: statusSegColor(part, meta.color) }}>{part}</span>
+        </React.Fragment>
+      ))}
     </span>
   );
 };
@@ -104,6 +109,20 @@ const formatShortDate = (dateString) => {
   return `${day}/${month}/${d.getFullYear()}`;
 };
 
+// No. of Rooms column — each `hotels[]` line is one room category with its
+// own `noOfRooms`. A missing count is read as 1 room, the same fallback the
+// package voucher PDF uses.
+const roomsOnLine = (hotel) =>
+  Number(hotel?.noOfRooms) > 0 ? Number(hotel.noOfRooms) : 1;
+
+const getRoomSummary = (booking) => {
+  const hotels = Array.isArray(booking?.hotels) ? booking.hotels : [];
+  return {
+    total: hotels.reduce((sum, h) => sum + (h ? roomsOnLine(h) : 0), 0),
+    lines: countRoomTypes(hotels, (h) => h.roomCategory, roomsOnLine),
+  };
+};
+
 const MakeYourOwnPackageV2BookingList = () => {
   const navigate = useNavigate();
   const [rows, setRows] = useState([]);
@@ -115,6 +134,7 @@ const MakeYourOwnPackageV2BookingList = () => {
   const [status, setStatus] = useState("all");
   const [selectedMonth, setSelectedMonth] = useState("");
   const [selectedYear, setSelectedYear] = useState("");
+  const [checkInDateFilter, setCheckInDateFilter] = useState("");
 
   // Same seven Booking Type options shipped by Hotel Booking List.
   // Make Your Own Package V2 backend persists statuses like
@@ -149,11 +169,11 @@ const MakeYourOwnPackageV2BookingList = () => {
     setLoading(true);
     try {
       const role = (
-        localStorage.getItem("currentActiveRole") || ""
+        sessionStorage.getItem("currentActiveRole") || ""
       ).toLowerCase();
       const params = {};
       if (role === "agent") {
-        const agentId = localStorage.getItem("agentId");
+        const agentId = sessionStorage.getItem("agentId");
         if (agentId && agentId !== "null") params.agentId = agentId;
       }
       const res = await axiosInstance.get(
@@ -209,6 +229,17 @@ const MakeYourOwnPackageV2BookingList = () => {
         if (normStatus(b.bookingStatus) !== "invoiced") return false;
       }
 
+      // Check-in Date picker — exact-day match on the package's tour date
+      // (its check-in; the picker gives YYYY-MM-DD). Rows without a tour
+      // date are hidden while a date is picked. Works together with the
+      // Booking Type and Time Period filters.
+      if (
+        checkInDateFilter &&
+        String(b.tourDate || "").slice(0, 10) !== checkInDateFilter
+      ) {
+        return false;
+      }
+
       if (tour && !isNaN(tour.getTime()) && (selectedMonth || selectedYear)) {
         const m = tour.getMonth() + 1;
         const y = tour.getFullYear();
@@ -235,11 +266,11 @@ const MakeYourOwnPackageV2BookingList = () => {
       }
       return true;
     });
-  }, [rows, search, status, selectedMonth, selectedYear]);
+  }, [rows, search, status, checkInDateFilter, selectedMonth, selectedYear]);
 
   useEffect(() => {
     setPage(1);
-  }, [search, status, selectedMonth, selectedYear, perPage]);
+  }, [search, status, checkInDateFilter, selectedMonth, selectedYear, perPage]);
 
   const totalEntries = filteredBookings.length;
   const safeTotalPages = Math.max(1, Math.ceil(totalEntries / perPage));
@@ -286,6 +317,18 @@ const MakeYourOwnPackageV2BookingList = () => {
           style={{ width: "100%", overflow: "hidden" }}
         >
           <Container fluid className="px-0">
+            {/* Back to the signed-in user's dashboard — top-left, above the header row */}
+            <div className="mb-3">
+              <Button
+                variant="outline-secondary"
+                onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+                className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+              >
+                <FaArrowLeft />
+                Back
+              </Button>
+            </div>
+
             {/* Header: Title + Search (left) | Time Period (right) */}
             <div className="d-flex justify-content-between align-items-end mb-3 hbl-header">
               <div className="hbl-header-left">
@@ -373,14 +416,18 @@ const MakeYourOwnPackageV2BookingList = () => {
                   style={{ borderRadius: "8px" }}
                 >
                   <Card.Body className="p-3">
-                    <h6
-                      className="mb-2 fw-bold text-dark"
-                      style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
-                    >
-                      Booking Type
-                    </h6>
-                    <Row className="g-2">
+                    {/* Each filter carries its own label inside its column
+                        and the row bottom-aligns, so the Booking Type
+                        select, the Check-in Date picker and Clear sit on
+                        one line (same layout as DayStay / HotelBookingList). */}
+                    <Row className="g-2 align-items-end">
                       <Col xs={12} md={6} lg={4} xl={3}>
+                        <h6
+                          className="mb-2 fw-bold text-dark"
+                          style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
+                        >
+                          Booking Type
+                        </h6>
                         <Form.Select
                           value={status}
                           onChange={(e) => setStatus(e.target.value)}
@@ -394,6 +441,42 @@ const MakeYourOwnPackageV2BookingList = () => {
                             </option>
                           ))}
                         </Form.Select>
+                      </Col>
+                      <Col xs={12} md={6} lg={4} xl={3}>
+                        <h6
+                          className="mb-2 fw-bold text-dark"
+                          style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
+                        >
+                          Check-in Date
+                        </h6>
+                        <div className="d-flex gap-2">
+                          <Form.Control
+                            type="date"
+                            value={checkInDateFilter}
+                            onChange={(e) => {
+                              setCheckInDateFilter(e.target.value);
+                            }}
+                            size="sm"
+                            aria-label="Check-in date filter"
+                            style={{ fontSize: "0.85rem", height: "46px" }}
+                          />
+                          <Button
+                            variant="outline-secondary"
+                            size="sm"
+                            onClick={() => {
+                              setCheckInDateFilter("");
+                              setSearch("");
+                              setStatus("all");
+                              setSelectedMonth("");
+                              setSelectedYear("");
+                            }}
+                            disabled={!checkInDateFilter && !search && status === "all" && !selectedMonth && !selectedYear}
+                            aria-label="Clear check-in date filter"
+                            style={{ fontSize: "0.85rem", height: "46px", whiteSpace: "nowrap" }}
+                          >
+                            Clear
+                          </Button>
+                        </div>
                       </Col>
                     </Row>
                   </Card.Body>
@@ -504,6 +587,15 @@ const MakeYourOwnPackageV2BookingList = () => {
                           <th
                             style={{
                               ...baseHeaderStyle,
+                              textAlign: "center",
+                              width: COLUMN_WIDTHS.noOfRooms,
+                            }}
+                          >
+                            No. of Rooms
+                          </th>
+                          <th
+                            style={{
+                              ...baseHeaderStyle,
                               textAlign: "right",
                               width: COLUMN_WIDTHS.total,
                             }}
@@ -534,7 +626,7 @@ const MakeYourOwnPackageV2BookingList = () => {
                         {pageBookings.length === 0 ? (
                           <tr>
                             <td
-                              colSpan={8}
+                              colSpan={10}
                               className="text-center py-5 text-muted"
                               style={{
                                 border: "1px solid #dee2e6",
@@ -695,13 +787,25 @@ const MakeYourOwnPackageV2BookingList = () => {
                                 <td
                                   style={{
                                     ...baseCellStyle,
+                                    textAlign: "center",
+                                    width: COLUMN_WIDTHS.noOfRooms,
+                                  }}
+                                >
+                                  <RoomCountSummary {...getRoomSummary(b)} />
+                                </td>
+                                <td
+                                  style={{
+                                    ...baseCellStyle,
                                     textAlign: "right",
                                     width: COLUMN_WIDTHS.total,
                                     whiteSpace: "nowrap",
                                   }}
                                 >
+                                  {/* Package v2 list AED (2026-12-04): label was a
+                                      hard-coded "₹ "; the booking page saves every
+                                      price in AED, so only the label changes. */}
                                   <span className="fw-semibold text-dark">
-                                    ₹ {Number(b.totalPrice || 0).toLocaleString()}
+                                    AED {Number(b.totalPrice || 0).toLocaleString()}
                                   </span>
                                 </td>
                                 <td
@@ -820,23 +924,25 @@ const MakeYourOwnPackageV2BookingList = () => {
                           opacity: currentPage === 1 ? 0.5 : 1,
                         }}
                       />
-                      {Array.from(
-                        { length: safeTotalPages },
-                        (_, i) => i + 1,
-                      ).map((pageNumber) => (
-                        <Pagination.Item
-                          key={pageNumber}
-                          active={currentPage === pageNumber}
-                          onClick={() => setPage(pageNumber)}
-                          style={{
-                            cursor: "pointer",
-                            minWidth: "38px",
-                            textAlign: "center",
-                          }}
-                        >
-                          {pageNumber}
-                        </Pagination.Item>
-                      ))}
+                      {/* First 3 … current ±1 … last 3 — shared helper. */}
+                      {getPaginationItems(safeTotalPages, currentPage).map((item) =>
+                        typeof item === "number" ? (
+                          <Pagination.Item
+                            key={item}
+                            active={currentPage === item}
+                            onClick={() => setPage(item)}
+                            style={{
+                              cursor: "pointer",
+                              minWidth: "38px",
+                              textAlign: "center",
+                            }}
+                          >
+                            {item}
+                          </Pagination.Item>
+                        ) : (
+                          <Pagination.Ellipsis key={item} disabled />
+                        ),
+                      )}
                       <Pagination.Next
                         disabled={currentPage === safeTotalPages}
                         onClick={() =>

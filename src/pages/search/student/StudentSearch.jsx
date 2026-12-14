@@ -18,17 +18,23 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Card, Button, Row, Col, Form, Spinner } from "react-bootstrap";
-import { FaSearch, FaStar, FaGraduationCap } from "react-icons/fa";
+import { FaSearch, FaStar, FaGraduationCap, FaArrowLeft } from "react-icons/fa";
 import { useNavigate } from "react-router-dom";
 import Select from "react-select";
 import AgentSelect from "../../../components/AgentSelect";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import { logAgentSearch } from "../../../utils/agentSearchLog";
+import { apiIdOfResult } from "../../../utils/hotelSearchResults";
 import AdvertisementCarousel from "../../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import DateInput from "../../../components/DateInput";
 import "../../../styles/HotelSearch.css";
+import DashboardRedirections from "../../../components/DashboardRedirections";
+import { isAgentLogin } from "../../../utils/supplierDisplay";
+import { getCurrentActiveRole } from "../../../utils/authSession";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 
 // ─────────────────────────────────────────────
 // Counter — same +/- counter as HotelSearch.jsx.
@@ -212,19 +218,22 @@ export default function StudentSearch() {
   // agent-required validation is skipped. currentActiveRole isn't set for
   // single-role logins, so fall back to userRole; admin/super-admin/staff
   // keep the picker exactly as before.
-  const activeRole = (localStorage.getItem("currentActiveRole") || "")
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
 
   // Logged-in agent's name — for agent logins the booking is done by the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
   // this name is shown instead. Empty for admin/staff.
   const loggedInAgentName =
-    localStorage.getItem("UserName") ||
     sessionStorage.getItem("UserName") ||
     "";
 
@@ -300,8 +309,8 @@ export default function StudentSearch() {
     { value: 1, label: "1 Star" },
   ];
 
-  // ── Display currency (rates are AED; converts for display). Defaults to
-  // the agent's configured currency; the chosen {code, factor} rides the
+  // ── Display currency (rates are AED; converts for display). Admins default
+  // to AED, agent logins to their configured currency; the chosen {code, factor} rides the
   // navigate state to the room list / booking page / create payload. ───────
   const [currencyOptions, setCurrencyOptions] = useState([]);
   const [selectedCurrency, setSelectedCurrency] = useState(null);
@@ -362,13 +371,13 @@ export default function StudentSearch() {
 
   useEffect(() => {
     if (!isAgentRole) return;
-    const cached = localStorage.getItem("userId");
+    const cached = sessionStorage.getItem("userId");
     if (cached) {
       setSelfAgentId(cached);
       return;
     }
     const userName =
-      localStorage.getItem("UserName") || sessionStorage.getItem("UserName");
+      sessionStorage.getItem("UserName");
     if (!userName) return;
     let cancelled = false;
     axiosInstance
@@ -376,7 +385,7 @@ export default function StudentSearch() {
       .then((res) => {
         if (!cancelled && res?.data?.id != null) {
           const idv = String(res.data.id);
-          localStorage.setItem("userId", idv);
+          sessionStorage.setItem("userId", idv);
           setSelfAgentId(idv);
         }
       })
@@ -388,6 +397,11 @@ export default function StudentSearch() {
 
   const currencyAgentId = isAgentRole ? selfAgentId : agent;
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!currencyAgentId || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -403,21 +417,25 @@ export default function StudentSearch() {
     return () => {
       cancelled = true;
     };
-  }, [currencyAgentId, currencyOptions]);
+  }, [currencyAgentId, currencyOptions, isAgentRole]);
 
   const aedBaseRate = useMemo(() => {
     const aed = currencyOptions.find((o) => o.code === "AED");
     return aed && Number.isFinite(aed.rate) && aed.rate > 0 ? aed.rate : 1;
   }, [currencyOptions]);
 
+  // factor = AED → target multiplier. master_currency.value is "AED per 1 unit"
+  // of the target, so the multiplier is aedBaseRate / value (= 1/value when AED
+  // itself has value 1), NOT value / aedBaseRate.
   const displayCurrency = useMemo(
     () => ({
       code: selectedCurrency?.code || "AED",
       factor:
         selectedCurrency &&
         Number.isFinite(selectedCurrency.rate) &&
+        selectedCurrency.rate > 0 &&
         aedBaseRate
-          ? selectedCurrency.rate / aedBaseRate
+          ? aedBaseRate / selectedCurrency.rate
           : 1,
     }),
     [selectedCurrency, aedBaseRate],
@@ -531,7 +549,7 @@ export default function StudentSearch() {
         /* silent */
       }
     })();
-    (async () => {
+    if (!isSupplier) (async () => {
       try {
         const { data } = await axiosInstance.get("/api/agent?activeOnly=true");
         const list = Array.isArray(data) ? data : data?.content || [];
@@ -576,7 +594,7 @@ export default function StudentSearch() {
     if (!selectedNationality) e.nationality = "Required";
     if (!checkIn) e.checkIn = "Required";
     if (!checkOut) e.checkOut = "Required";
-    if (!isAgentRole && !agent) e.agent = "Required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Required";
     setErrors(e);
     return Object.keys(e).length === 0;
   };
@@ -608,7 +626,7 @@ export default function StudentSearch() {
       // filter and returns the agent's contracted hotels instead of nothing.
       const effectiveAgentId = isAgentRole ? selfAgentId : agent;
       const payload = {
-        agentId: Number(effectiveAgentId),
+        agentId: isSupplier ? null : Number(effectiveAgentId),
         checkIn,
         checkOut,
         destinationCityId: selectedDestination.value,
@@ -626,6 +644,20 @@ export default function StudentSearch() {
           childAges: r.childAges || [],
         })),
       };
+      // Agent search log (Unbooked Opportunities → Searches tab) —
+      // fire-and-forget, agent-only, non-blocking. See utils/agentSearchLog.js.
+      logAgentSearch({
+        agentId: effectiveAgentId,
+        agentName: loggedInAgentName,
+        destinationId: selectedDestination?.value,
+        destinationLabel: selectedDestination?.label,
+        nationalityLabel: selectedNationality?.label,
+        checkIn,
+        checkOut,
+        rooms,
+        source: "student",
+      });
+
       const { data } = await axiosInstance.post(
         "/api/student-hotel-search/search",
         payload,
@@ -661,18 +693,6 @@ export default function StudentSearch() {
     }
   };
 
-  const apiIdFromType = (apiType) => {
-    const m = {
-      inhouse: 1,
-      jumeirah: 10,
-      iwtx: 12,
-      x3: 15,
-      ratehawk: 14,
-      darina: 16,
-      atharva: 3,
-    };
-    return m[(apiType || "").toLowerCase()] || 1;
-  };
   const handleViewRooms = (h) => {
     // Open /student-room-list in a NEW browser tab. React Router's
     // navigate-state can't cross a tab boundary, so the handoff context is
@@ -686,7 +706,7 @@ export default function StudentSearch() {
       address: h.hotelAddress,
       starRating: h.starRating,
       apiType: h.apiType,
-      apiId: apiIdFromType(h.apiType),
+      apiId: apiIdOfResult(h),
       nationalityCode:
         (selectedNationality?.code || "").length === 2
           ? selectedNationality.code
@@ -718,7 +738,9 @@ export default function StudentSearch() {
     } catch (e) {
       /* ignore quota / serialization issues — new tab can still open */
     }
-    window.open("/student-room-list", "_blank", "noopener");
+    // No "noopener": the login lives in per-tab sessionStorage
+    // (utils/authSession.js), which a new tab only inherits from its opener.
+    window.open("/student-room-list", "_blank");
   };
 
   const hasResultsView = results.length > 0;
@@ -730,6 +752,18 @@ export default function StudentSearch() {
       <div className="d-flex flex-grow-1">
         <Sidebar />
         <main className="flex-grow-1 p-4 hs-page">
+          {/* Back to the signed-in user's dashboard — top-left, above the page content */}
+          <div className="mb-3">
+            <Button
+              variant="outline-secondary"
+              onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+              className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+            >
+              <FaArrowLeft />
+              Back
+            </Button>
+          </div>
+
           {/* ── Results-page heading ──
               Shown once actual results have arrived (not just on search
               click), above the search summary / form. Matches the heading
@@ -821,7 +855,7 @@ export default function StudentSearch() {
                   HotelSearch's pattern. */}
               <Row className="g-4">
                 {/* 1. Agent */}
-                {!isAgentRole && (
+                {!isAgentRole && !isSupplier && (
                   <Col lg={4} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">
@@ -1254,7 +1288,7 @@ export default function StudentSearch() {
                             Hidden for AGENT logins (agents book only through
                             their contracted channel and the backend already
                             scopes results). */}
-                        {!isAgentRole && (
+                        {!isAgentLogin() && (
                           <>
                             <hr />
 

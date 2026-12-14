@@ -31,6 +31,11 @@ import {
   formatPackageAmount,
   resolvePackageBaseRate,
 } from "./packageTotal";
+import {
+  savedPackageRate,
+  savedSupplierFields,
+  toIsoDate,
+} from "./supplierHotels";
 
 import HotelsTab from "./tabs/HotelsTab";
 import CabsTab from "./tabs/CabsTab";
@@ -148,10 +153,25 @@ const PackageBooking = () => {
     isEditMode ? bookingId : null
   );
 
-  const [bookingData, setBookingData] = useState({
+  // The trip's date is the arrival picked on the search page. Today is only the
+  // fallback: no searched date, or a stored search whose date has passed. An
+  // amend loads its saved date over this.
+  const todayIso = new Date().toISOString().split("T")[0];
+  const searchedArrival = toIsoDate(searchContext.arrivalDateTime);
+  const initialTravelDate =
+    searchedArrival && searchedArrival >= todayIso ? searchedArrival : todayIso;
+
+  // stateData.bookingData is only set when coming back from Package Checkout,
+  // so the selected hotel and meal plan are still there.
+  const [bookingData, setBookingData] = useState(stateData.bookingData || {
     searchParams: {
       packageId: id,
-      travelDate: new Date().toISOString().split("T")[0],
+      travelDate: initialTravelDate,
+      // The package's departure day (yyyy-MM-dd): the searched arrival plus the
+      // package's own nights, set by PackageSearch. The Hotels step then accepts
+      // a rate whose validity overlaps the stay, the same rule the package
+      // search used to list this package.
+      departureDate: toIsoDate(searchContext.departureDateTime) || "",
       adultCount: Number(searchAdultCount) > 0 ? Number(searchAdultCount) : 1,
       childCount: Number(searchChildCount) >= 0 ? Number(searchChildCount) : 0,
       infantCount: 0,
@@ -224,6 +244,12 @@ const PackageBooking = () => {
   // inside the tab because the Total Price sidebar needs it before the
   // operator has picked anything.
   const [resolvedPackageRate, setResolvedPackageRate] = useState(0);
+  // Amending a booking that holds a supplier hotel: the package amount already
+  // charged on it, so the amend doesn't reprice it at today's rate. Stays 0 for
+  // every other booking, which keep using resolvedPackageRate.
+  const [chargedPackageRate, setChargedPackageRate] = useState(0);
+  const packageRateForTotal =
+    chargedPackageRate > 0 ? chargedPackageRate : resolvedPackageRate;
 
   // Total Price — derived, not state, so there is exactly one place the
   // number comes from. computePackageTotal() owns the maths: the picked
@@ -237,7 +263,7 @@ const PackageBooking = () => {
     // Hotels step the moment /hotel-details returns; searchRate (the card's
     // per-adult "from" figure) only stands in for the split second before
     // that. See resolvePackageBaseRate for why the order matters.
-    resolvePackageBaseRate(searchRate, packageData, resolvedPackageRate),
+    resolvePackageBaseRate(searchRate, packageData, packageRateForTotal),
   );
   const totalPrice = priceBreakdown.total;
 
@@ -299,6 +325,12 @@ const PackageBooking = () => {
   // the Total Price card. Same endpoint the Package Details step uses.
   const [packageView, setPackageView] = useState(null);
   const [showPolicyModal, setShowPolicyModal] = useState(false);
+  // The same popup also opens when Next is pressed on the Hotels step. In
+  // that mode it shows a mandatory "I have read and accept" checkbox and an
+  // "Accept & Continue" button that only goes on to checkout once ticked.
+  // Opened from the sidebar link it stays read-only (Close only).
+  const [policyBeforeNext, setPolicyBeforeNext] = useState(false);
+  const [policyAccepted, setPolicyAccepted] = useState(false);
   // Package Preview modal + its Send-to-Customer follow-on. Preview is
   // read-only and builds its content from data already on the page
   // (bookingData, priceBreakdown, packageData/packageView) so it never
@@ -374,6 +406,7 @@ const PackageBooking = () => {
         );
         const b = res.data;
         if (!b) return;
+        setChargedPackageRate(savedPackageRate(b));
 
         // Map back into the shape the tabs expect. Names / shapes mirror
         // what is sent in handleSubmitBooking() so a round-trip works.
@@ -404,8 +437,13 @@ const PackageBooking = () => {
             selectedHotels: (b.selections?.hotels || []).map((h) => ({
               hotelId: h.hotelId,
               hotelName: h.hotelName,
+              // Saved room type, so the Hotels step re-picks the exact card
+              // and the amend keeps printing the same room.
+              roomTypeId: h.roomTypeId ?? null,
+              roomTypeName: h.roomTypeName || "",
               totalRateWithMarkup: h.selectedRate,
               currencyCode: h.currency,
+              ...savedSupplierFields(h),
             })),
             hotelPrice: (b.selections?.hotels || []).reduce(
               (sum, h) => sum + Number(h.selectedRate || 0),
@@ -670,14 +708,25 @@ const PackageBooking = () => {
         : "");
     return resolveImageUrl(raw);
   })();
-  const overviewHotelLines = (bookingData.selections?.selectedHotels || [])
-    .map((h) => {
-      const name = h.hotelName || `Hotel #${h.hotelId || ""}`;
-      const rate = Number(h.totalRateWithMarkup || 0);
-      return rate > 0
-        ? `${name} — AED ${formatPackageAmount(rate)}`
-        : name;
-    });
+  // Names only: a package never shows the price of its parts (hotel, meal
+  // plan, …) to the agent or the passenger, just the total. Each hotel is
+  // shown with the room type it was picked with on the Hotels step (the room
+  // entered against it on Package Rates), when it has one.
+  const overviewHotels = (bookingData.selections?.selectedHotels || []).map(
+    (h) => ({
+      name: h.hotelName || `Hotel #${h.hotelId || ""}`,
+      roomType: String(h.roomTypeName || "").trim(),
+    }),
+  );
+  // Flight legs for the quote — the same programme fields the Package
+  // Checkout "Travel details" inputs use, so what is typed in the overview
+  // is already filled in at checkout (and vice versa).
+  const overviewArrivalFlight = String(
+    bookingData.programme?.arrivalFlightDetails || "",
+  ).trim();
+  const overviewDepartureFlight = String(
+    bookingData.programme?.departureFlightDetails || "",
+  ).trim();
   const overviewMealPlanLabel =
     bookingData.selections?.selectedMealPlan?.label || "";
   const overviewItinerary = Array.isArray(packageView?.itineraries)
@@ -722,38 +771,24 @@ const PackageBooking = () => {
     {
       title: "Selected Hotel",
       rows:
-        overviewHotelLines.length > 0
-          ? overviewHotelLines.map((line) => ["•", line])
+        overviewHotels.length > 0
+          ? overviewHotels.flatMap((h) =>
+              h.roomType
+                ? [
+                    ["Hotel", h.name],
+                    ["Room type", h.roomType],
+                  ]
+                : [["Hotel", h.name]],
+            )
           : [["", "No hotel selected yet"]],
     },
     {
       title: "Meal Plan",
-      rows: [
-        [
-          "Plan",
-          overviewMealPlanLabel
-            ? `${overviewMealPlanLabel} — AED ${formatPackageAmount(
-                priceBreakdown.mealPlan,
-              )}`
-            : "Not selected",
-        ],
-      ],
+      rows: [["Plan", overviewMealPlanLabel || "Not selected"]],
     },
     {
       title: "Pricing (AED)",
-      rows: [
-        ["Accommodation", formatPackageAmount(priceBreakdown.accommodation)],
-        ...(priceBreakdown.mealPlan > 0
-          ? [["Meal plan", formatPackageAmount(priceBreakdown.mealPlan)]]
-          : []),
-        ...(priceBreakdown.cab > 0
-          ? [["Cab", formatPackageAmount(priceBreakdown.cab)]]
-          : []),
-        ...(priceBreakdown.activity > 0
-          ? [["Activity", formatPackageAmount(priceBreakdown.activity)]]
-          : []),
-        ["Total", formatPackageAmount(totalPrice)],
-      ],
+      rows: [["Total", formatPackageAmount(totalPrice)]],
     },
   ];
   // Rich-HTML email body — POSTed to /api/v1/package-booking/send-overview,
@@ -810,6 +845,29 @@ const PackageBooking = () => {
       });
       parts.push(`</table>`);
     });
+    if (overviewArrivalFlight || overviewDepartureFlight) {
+      parts.push(
+        `<h3 style="margin:14px 0 6px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:#64748b">Flight Details</h3>`,
+      );
+      parts.push(
+        `<table style="width:100%;border-collapse:collapse;font-size:14px">`,
+      );
+      [
+        ["Arrival flight", overviewArrivalFlight],
+        ["Departure flight", overviewDepartureFlight],
+      ]
+        .filter(([, v]) => v)
+        .forEach(([k, v]) => {
+          parts.push(
+            `<tr><td style="padding:3px 0;color:#64748b;width:40%">${escapeHtml(
+              k,
+            )}</td><td style="padding:3px 0;color:#0f172a;font-weight:600">${escapeHtml(
+              v,
+            )}</td></tr>`,
+          );
+        });
+      parts.push(`</table>`);
+    }
     if (overviewItinerary.length) {
       parts.push(
         `<h3 style="margin:16px 0 6px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:#64748b">Day-wise Itinerary</h3>`,
@@ -902,14 +960,16 @@ const PackageBooking = () => {
     if (isSending) return;
     setIsSending(true);
     try {
-      // Selected-hotel snapshot for the PDF's Accommodation table. Rate
-      // reads from `totalRateWithMarkup` (what the Total Price sidebar
-      // shows) so the PDF number matches what the operator was seeing.
+      // Selected-hotel snapshot for the PDF's Accommodation table (hotel name
+      // + the room type it was picked with). The PDF prints only totalPrice;
+      // the rate is never printed on its own.
       const pdfHotels = (bookingData.selections?.selectedHotels || [])
         .map((h) => ({
           hotelId: h?.hotelId ?? null,
           hotelName: h?.hotelName || null,
           hotelRate: Number(h?.totalRateWithMarkup) || 0,
+          roomTypeName: String(h?.roomTypeName || "").trim() || null,
+          ...(h?.supplier ? { supplier: h.supplier } : {}),
         }));
       const payload = {
         recipientEmail: email,
@@ -921,6 +981,10 @@ const PackageBooking = () => {
         adultCount: Number(bookingData.searchParams?.adultCount) || 0,
         childCount: Number(bookingData.searchParams?.childCount) || 0,
         infantCount: Number(bookingData.searchParams?.infantCount) || 0,
+        // Flight legs typed in the Package Overview — printed on the quote
+        // PDF only when filled.
+        arrivalFlightDetails: overviewArrivalFlight || null,
+        departureFlightDetails: overviewDepartureFlight || null,
         currency: "AED",
         totalPrice: Number(totalPrice) || 0,
         hotels: pdfHotels,
@@ -977,7 +1041,8 @@ const PackageBooking = () => {
       // did. A hotel is always selected by the time we get here (HotelsTab
       // enforces it), so the base is not normally used there — but sending it
       // keeps the two pages on identical inputs rather than relying on that.
-      resolvedPackageRate,
+      // With a supplier hotel the base IS used: it is added to the hotel price.
+      resolvedPackageRate: packageRateForTotal,
     };
     try {
       localStorage.setItem(
@@ -996,10 +1061,32 @@ const PackageBooking = () => {
     }
   };
 
+  // Opens the Cancellation Policies & Terms popup. beforeNext=true is the
+  // Next-button mode (mandatory checkbox, Accept & Continue); false is the
+  // read-only view from the sidebar link. The tick starts cleared every time.
+  const openPolicyModal = (beforeNext) => {
+    setPolicyBeforeNext(beforeNext);
+    setPolicyAccepted(false);
+    setShowPolicyModal(true);
+  };
+
+  // Accept & Continue. goToCheckout runs inside this click so the browser
+  // still treats its window.open as user-initiated (no popup block).
+  const acceptPolicyAndContinue = () => {
+    if (!policyAccepted) return;
+    setShowPolicyModal(false);
+    goToCheckout();
+  };
+
   const renderStep = () => {
     switch (currentStep) {
       case 1: return <HotelsTab
                         searchParams={bookingData.searchParams}
+                        searchCityId={searchContext.destinationCityId}
+                        // Bookings don't save a room count, and the stored search
+                        // may be for another booking, so an amend searches 1 room.
+                        searchRoomCount={isEditMode ? null : searchContext.noOfRooms}
+                        packageRateFixed={chargedPackageRate > 0}
                         bookingData={bookingData.selections}
                         programme={bookingData.programme}
                         updateData={updateSelections}
@@ -1007,7 +1094,7 @@ const PackageBooking = () => {
                         packageRate={priceBreakdown.accommodation}
                         onPackageRateResolved={setResolvedPackageRate}
                         onPrev={() => navigate("/new-booking/package-search")}
-                        onNext={goToCheckout} />;
+                        onNext={() => openPolicyModal(true)} />;
       // case 2 was PaxInformation — moved to a dedicated route
       // (/new-booking/package-checkout/{id}, see PackageCheckout.jsx). Kept
       // as a defensive fallback here so a stale link that still points at
@@ -1017,11 +1104,9 @@ const PackageBooking = () => {
                         searchParams={bookingData.searchParams}
                         bookingData={bookingData}
                         updateData={setBookingData}
-                        onPrev={() => setCurrentStep(1)}
                         onFinish={handleFinish}
                         packageData={packageData}
                         totalPrice={totalPrice}
-                        priceBreakdown={priceBreakdown}
                         editingBookingId={editingBookingId}
                         parentBookingCode={parentBookingCode}
                       />;
@@ -1240,9 +1325,8 @@ const PackageBooking = () => {
                   so the sidebar no longer duplicates it. The Total Price card
                   below is now the first sidebar item. */}
 
-              {/* Total Price — the headline number, with the meal-plan add-on
-                  called out underneath once one is picked so the operator can
-                  see what stacked on top of the accommodation rate. */}
+              {/* Total Price — the total only, never its parts. The picked meal
+                  plan is named underneath without its price. */}
               <div className="price-sidebar-card">
                 <div className="price-sidebar-label">Total Price</div>
                 <div className="price-sidebar-amount">
@@ -1250,12 +1334,10 @@ const PackageBooking = () => {
                 </div>
                 <div className="price-sidebar-sub">AED</div>
                 {/* Meal plan line — only shown once one is picked on the
-                    Hotels tab, so the operator can see what's stacked on
-                    top of the hotel rate at a glance. */}
+                    Hotels tab. */}
                 {bookingData.selections.selectedMealPlan && (
                   <div className="price-sidebar-mealplan">
-                    + {bookingData.selections.selectedMealPlan.label} meal plan · AED{" "}
-                    {formatPackageAmount(priceBreakdown.mealPlan)}
+                    Meal Plan {bookingData.selections.selectedMealPlan.label}
                   </div>
                 )}
               </div>
@@ -1269,7 +1351,7 @@ const PackageBooking = () => {
                 <button
                   type="button"
                   className="price-policy-link"
-                  onClick={() => setShowPolicyModal(true)}
+                  onClick={() => openPolicyModal(false)}
                 >
                   <FaShieldAlt className="policy-link-icon" />
                   <span className="policy-link-text">
@@ -1426,6 +1508,18 @@ const PackageBooking = () => {
                   font-size: 0.95rem;
                 }
                 .pkg-overview-row.total .v { color: #EC0B43; }
+                /* Flight Details inputs in the overview — small labels in the
+                   same muted tone as the key column above. */
+                .pkg-overview-hint {
+                  font-size: 0.78rem;
+                  color: #94a3b8;
+                  margin-bottom: 8px;
+                }
+                .pkg-overview-input-label {
+                  font-size: 0.78rem;
+                  color: #64748b;
+                  margin-bottom: 2px;
+                }
                 /* Hero banner + itinerary day cards inside the Preview
                    modal. Same rounded-card language as the price sidebar
                    and the day accordion on the Hotels tab. */
@@ -1566,7 +1660,9 @@ const PackageBooking = () => {
       {/* ── Cancellation Policies & Terms & Conditions popup ──
           Opened from the red link under the Total Price card. Shows the same
           cancellation policy that appears at the bottom of the Package Details
-          step, plus the package's Terms & Conditions. */}
+          step, plus the package's Terms & Conditions. Also opened by Next on
+          the Hotels step (policyBeforeNext): then the footer carries a
+          mandatory acceptance checkbox and Accept & Continue to checkout. */}
       <Modal
         show={showPolicyModal}
         onHide={() => setShowPolicyModal(false)}
@@ -1665,13 +1761,58 @@ const PackageBooking = () => {
         </Modal.Body>
 
         <Modal.Footer className="pkg-policy-foot">
-          <Button
-            size="sm"
-            variant="outline-secondary"
-            onClick={() => setShowPolicyModal(false)}
-          >
-            Close
-          </Button>
+          {policyBeforeNext ? (
+            <>
+              {/* In the footer (not the scrolling body) so the tick box is
+                  always in view however long the policy text is. */}
+              <Form.Check
+                type="checkbox"
+                id="pkg-policy-accept"
+                className="pkg-policy-accept"
+                required
+                checked={policyAccepted}
+                onChange={(e) => setPolicyAccepted(e.target.checked)}
+                label={
+                  <>
+                    I have read and accept the Cancellation Policies &amp;
+                    Terms &amp; Conditions.
+                    <span className="pkg-policy-required" aria-hidden="true">
+                      {" "}*
+                    </span>
+                  </>
+                }
+              />
+              <button
+                type="button"
+                className="btn-nav-prev"
+                onClick={() => setShowPolicyModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-nav-next"
+                disabled={!policyAccepted}
+                title={
+                  policyAccepted
+                    ? undefined
+                    : "Tick the box to accept the policies and continue"
+                }
+                onClick={acceptPolicyAndContinue}
+              >
+                <FaCheckCircle />
+                Accept &amp; Continue
+              </button>
+            </>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline-secondary"
+              onClick={() => setShowPolicyModal(false)}
+            >
+              Close
+            </Button>
+          )}
         </Modal.Footer>
 
         <style>{`
@@ -1745,6 +1886,22 @@ const PackageBooking = () => {
             border-top: 1px solid #eceef1;
             padding: 10px 20px;
           }
+
+          /* Next-button mode: the acceptance tick takes the full footer
+             width, with Cancel / Accept & Continue on the row below it. */
+          .pkg-policy-accept {
+            flex: 1 0 100%;
+            margin: 0 0 6px;
+            padding: 10px 12px 10px 36px;
+            border: 1px solid #eceef1;
+            border-radius: 8px;
+            background: #f8fafc;
+            font-size: 0.85rem;
+            color: #334155;
+          }
+          .pkg-policy-accept .form-check-input { cursor: pointer; }
+          .pkg-policy-accept .form-check-label { cursor: pointer; }
+          .pkg-policy-required { color: #dc2626; font-weight: 700; }
         `}</style>
       </Modal>
 
@@ -1781,22 +1938,77 @@ const PackageBooking = () => {
             />
           )}
           {overviewSections.map((section) => (
-            <section key={section.title} className="pkg-overview-section">
-              <div className="pkg-overview-label">{section.title}</div>
-              {section.rows.map(([k, v], i) => {
-                const isTotal =
-                  section.title === "Pricing (AED)" && k === "Total";
-                return (
-                  <div
-                    key={`${section.title}-${i}`}
-                    className={`pkg-overview-row${isTotal ? " total" : ""}`}
-                  >
-                    <span className="k">{k}</span>
-                    <span className="v">{v}</span>
+            <React.Fragment key={section.title}>
+              <section className="pkg-overview-section">
+                <div className="pkg-overview-label">{section.title}</div>
+                {section.rows.map(([k, v], i) => {
+                  const isTotal =
+                    section.title === "Pricing (AED)" && k === "Total";
+                  return (
+                    <div
+                      key={`${section.title}-${i}`}
+                      className={`pkg-overview-row${isTotal ? " total" : ""}`}
+                    >
+                      <span className="k">{k}</span>
+                      <span className="v">{v}</span>
+                    </div>
+                  );
+                })}
+              </section>
+              {/* Flight details for the quote, right under the travel dates.
+                  Same programme fields as the checkout's Travel details, so
+                  whatever is typed here is already filled in there. Optional
+                  on the quote: printed only when filled. */}
+              {section.title === "Travel" && (
+                <section className="pkg-overview-section">
+                  <div className="pkg-overview-label">Flight Details</div>
+                  <div className="pkg-overview-hint">
+                    Shown on the quote when filled. Also fills the Travel
+                    details at checkout.
                   </div>
-                );
-              })}
-            </section>
+                  <Row className="g-2">
+                    <Col md={6}>
+                      <Form.Group controlId="pkg-overview-arrival-flight">
+                        <Form.Label className="pkg-overview-input-label">
+                          Arrival flight
+                        </Form.Label>
+                        <Form.Control
+                          size="sm"
+                          type="text"
+                          placeholder="e.g. Emirates EK532, DXB, 24 Aug 2026, 10:30 AM"
+                          value={bookingData.programme?.arrivalFlightDetails || ""}
+                          onChange={(e) =>
+                            updateProgramme({
+                              arrivalFlightDetails: e.target.value,
+                            })
+                          }
+                        />
+                      </Form.Group>
+                    </Col>
+                    <Col md={6}>
+                      <Form.Group controlId="pkg-overview-departure-flight">
+                        <Form.Label className="pkg-overview-input-label">
+                          Departure flight
+                        </Form.Label>
+                        <Form.Control
+                          size="sm"
+                          type="text"
+                          placeholder="e.g. Emirates EK533, DXB, 30 Aug 2026, 08:00 PM"
+                          value={
+                            bookingData.programme?.departureFlightDetails || ""
+                          }
+                          onChange={(e) =>
+                            updateProgramme({
+                              departureFlightDetails: e.target.value,
+                            })
+                          }
+                        />
+                      </Form.Group>
+                    </Col>
+                  </Row>
+                </section>
+              )}
+            </React.Fragment>
           ))}
 
           {/* Day-wise itinerary — each day is its own mini-card with the

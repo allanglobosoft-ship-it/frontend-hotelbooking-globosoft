@@ -67,6 +67,7 @@ import {
 } from "react-icons/fa";
 import { toast } from "react-hot-toast";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 
@@ -657,11 +658,20 @@ const getPickupLandmarkAddress = (b) => {
 
   const doCancel = async () => {
     if (!bookingId) return;
+    // Cancel reason mandatory (2026-12-03): same as the Hotel page. The button
+    // is already disabled without a reason; this guards any other way to submit.
+    const reason = (cancellationReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     setCancelling(true);
     try {
-      const params = cancellationReason.trim()
-        ? { reason: cancellationReason.trim() }
-        : undefined;
+      // Cancel reason mandatory (2026-12-03) — was optional:
+      // const params = cancellationReason.trim()
+      //   ? { reason: cancellationReason.trim() }
+      //   : undefined;
+      const params = { reason };
       await axiosInstance.delete(`${API_BASE}/delete/${bookingId}`, { params });
       toast.success("Booking cancelled");
       setShowCancel(false);
@@ -722,6 +732,8 @@ const getPickupLandmarkAddress = (b) => {
   const openConfirmModal = () => setShowConfirmModal(true);
 
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!bookingId) return;
     try {
       setConfirmingBooking(true);
@@ -909,7 +921,6 @@ const getPickupLandmarkAddress = (b) => {
     try {
       setSavingNote(true);
       const createdBy =
-        localStorage.getItem("UserName") ||
         sessionStorage.getItem("UserName") ||
         "unknown";
       const res = await axiosInstance.post(`/api/scheffer/${bookingId}/notes`, {
@@ -1795,19 +1806,26 @@ const getPickupLandmarkAddress = (b) => {
                 {details?.bookingCode || details?.packageBookCode || "N/A"}
               </div>
             </div>
+            {/* Cancel reason mandatory (2026-12-03) — was:
+                <span className="text-muted">(optional)</span> */}
             <Form.Group controlId="cancellationReason" className="text-start">
               <Form.Label className="fw-semibold">
                 Cancellation Reason{" "}
-                <span className="text-muted">(optional)</span>
+                <span className="text-danger">*</span>
               </Form.Label>
               <Form.Control
                 as="textarea"
                 rows={3}
-                placeholder="Add a reason for cancellation (optional)"
+                placeholder="Add a reason for cancellation"
                 value={cancellationReason}
                 onChange={(e) => setCancellationReason(e.target.value)}
                 disabled={cancelling}
+                isInvalid={!cancellationReason.trim()}
+                required
               />
+              <Form.Control.Feedback type="invalid">
+                Cancellation reason is required.
+              </Form.Control.Feedback>
             </Form.Group>
           </div>
         </Modal.Body>
@@ -1827,7 +1845,12 @@ const getPickupLandmarkAddress = (b) => {
           >
             No
           </Button>
-          <Button variant="danger" onClick={doCancel} disabled={cancelling}>
+          <Button
+            variant="danger"
+            onClick={doCancel}
+            // Cancel reason mandatory (2026-12-03) — was: disabled={cancelling}
+            disabled={cancelling || !cancellationReason.trim()}
+          >
             {cancelling ? (
               <>
                 <Spinner animation="border" size="sm" className="me-2" />

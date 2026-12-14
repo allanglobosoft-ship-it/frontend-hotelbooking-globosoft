@@ -29,6 +29,33 @@ import DateTimeApplyPicker, {
   parseLocalDateTime,
 } from "../../components/DateTimeApplyPicker";
 
+// Hotel dropdown in the Hotel Rates table ("Hotels & room types"). The
+// table's other boxes are Bootstrap small controls under the app-wide
+// .form-control / .form-select look (52px tall, 1.5px #e2e8f0 border, 10px
+// radius, #f8fafc fill, 0.875rem text, 0.5rem text inset). react-select
+// doesn't use those classes, so it is given the same look here; that keeps
+// the Hotel and Room Type boxes — and the rows typed in through the "+"
+// popup — the same size with their text lined up.
+const hotelRowSelectStyles = {
+  menuPortal: (base) => ({ ...base, zIndex: 9999 }),
+  control: (base, state) => ({
+    ...base,
+    minHeight: 52,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: state.isFocused ? "#EC0B43" : "#e2e8f0",
+    boxShadow: state.isFocused ? "0 0 0 .2rem rgba(236, 11, 67, .14)" : "none",
+    backgroundColor: state.isDisabled ? "var(--bs-secondary-bg, #e9ecef)" : "#f8fafc",
+    fontSize: "0.875rem",
+    fontWeight: 400,
+    "&:hover": { borderColor: state.isFocused ? "#EC0B43" : "#e2e8f0" },
+  }),
+  valueContainer: (base) => ({ ...base, padding: "0 0.5rem" }),
+  singleValue: (base) => ({ ...base, marginLeft: 0, marginRight: 0, color: "#1e293b" }),
+  placeholder: (base) => ({ ...base, marginLeft: 0, marginRight: 0 }),
+  input: (base) => ({ ...base, margin: 0 }),
+};
+
 const PackageRates = () => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -44,6 +71,8 @@ const PackageRates = () => {
   const [searchTimeout, setSearchTimeout] = useState(null);
   const [countries, setCountries] = useState([]);
   const [places, setPlaces] = useState([]);
+  // The selected place, when it isn't in the chosen country's list.
+  const [savedPlace, setSavedPlace] = useState(null);
   const [marketTypes, setMarketTypes] = useState([]);
   const [isLoadingPlaces, setIsLoadingPlaces] = useState(false);
   const [validityList, setValidityList] = useState([
@@ -61,6 +90,12 @@ const PackageRates = () => {
     },
   ]);
   const [packageCategories, setPackageCategories] = useState([]);
+  // How many guests each of the package's sharing options takes, from its
+  // Package Category master (eg. Twin Sharing: 2 adults + 2 children =
+  // occupancy 4), keyed by category id. The package search lists the package
+  // for up to that many guests, so the save checks that an Occupancy row of
+  // this rate covers it (see validateForm).
+  const [categoryCapacity, setCategoryCapacity] = useState({});
   const [isLoadingPackageCategories, setIsLoadingPackageCategories] = useState(false);
   const [isAddingValidity, setIsAddingValidity] = useState(false);
   const [isAddingOccupancy, setIsAddingOccupancy] = useState(false);
@@ -90,8 +125,26 @@ const PackageRates = () => {
   const lastValidityAddTime = useRef(0);
   const lastOccupancyAddTime = useRef(0);
   const countryDebounceRef = useRef(null);
-  const placeDebounceRef = useRef(null);
+  // The country `places` was last requested for.
+  const placesCountryRef = useRef(null);
   const hotelDebounceRef = useRef(null);
+
+  // "+" at the end of the ROOM TYPE column in Hotel Rates: a popup where a
+  // hotel name and room type are typed in (free text, not from the hotel
+  // master); Add puts both into that table as one row. Such a row has no
+  // hotelId/roomTypeId and is saved with its hotelName/roomTypeName. The
+  // row's Edit button opens the same popup to change it.
+  // quickAdd is the { categoryId, occupancyId, rowIndex } it was opened for
+  // (rowIndex null = adding a new row; quickAdd null = closed).
+  const [quickAdd, setQuickAdd] = useState(null);
+  const [quickAddHotelName, setQuickAddHotelName] = useState("");
+  const [quickAddRoomTypeName, setQuickAddRoomTypeName] = useState("");
+  // Rate column hidden (2026-11-27): the hotel Rate is commented out, not
+  // removed, and is no longer required. Search "Rate column hidden" to bring it back.
+  // The typed-in hotel's Rate: its total booking amount, charged as entered
+  // and shown as "Final Booking Amount" on the package search's View page.
+  // const [quickAddRate, setQuickAddRate] = useState("");
+  const [quickAddErrors, setQuickAddErrors] = useState({});
 
   const [selectedCountryOption, setSelectedCountryOption] = useState(null);
   const [isCountryLoading, setIsCountryLoading] = useState(false);
@@ -101,6 +154,29 @@ const PackageRates = () => {
   const packageId = packageInfo.package?.packageId || 0;
   const packageName = packageInfo.packageName || "Unknown Package";
   const packageCode = packageInfo.packageCode || "Unknown";
+  // The package's Arriving Destination country (from the package list row).
+  const packageCountryId = packageInfo.package?.arriveCountry ?? null;
+
+  // New Booking lists a package by its own destination country, but its Hotels
+  // step then reads hotels only from rates whose Country is that same
+  // country. A rate saved for another country leaves the package listed with
+  // no hotels, so saving one asks first.
+  const confirmRateCountry = async () => {
+    if (packageCountryId == null || !formData.countryId) return true;
+    if (String(formData.countryId) === String(packageCountryId)) return true;
+    const result = await Swal.fire({
+      title: "Country is not the package's destination",
+      text:
+        `This rate's Country (${selectedCountryOption?.label || "the selected country"}) is not ` +
+        "the package's Arriving Destination. New Booking lists this package for its destination, " +
+        "so this rate's hotels won't show there. Save anyway?",
+      icon: "warning",
+      showCancelButton: true,
+      confirmButtonText: "Save anyway",
+      cancelButtonText: "Go back",
+    });
+    return result.isConfirmed;
+  };
 
   // Food-preference choices captured on the Package Rate create/edit
   // modal. Values match the backend column (nullable String) so the
@@ -124,6 +200,9 @@ const PackageRates = () => {
     placeId: "",
     noOfNights: "",
   });
+
+  // A country's full place list can be long; only this many render at once.
+  const MAX_VISIBLE_OPTIONS = 200;
 
   const SearchableSelect = ({
     options,
@@ -195,7 +274,7 @@ const PackageRates = () => {
       selectedOption?.countryName ||
       selectedOption?.placeName ||
       selectedOption?.marketTypeName ||
-      (value ? `Place ID: ${value}` : "");
+      "";
 
     return (
       <div className="position-relative">
@@ -262,7 +341,7 @@ const PackageRates = () => {
                 Loading...
               </div>
             ) : filteredOptions.length > 0 ? (
-              filteredOptions.map((option) => (
+              filteredOptions.slice(0, MAX_VISIBLE_OPTIONS).map((option) => (
                 <div
                   key={option.id}
                   className="px-3 py-2 cursor-pointer"
@@ -288,6 +367,11 @@ const PackageRates = () => {
             ) : (
               <div className="px-3 py-2 text-muted">No options found</div>
             )}
+            {!isLoading && filteredOptions.length > MAX_VISIBLE_OPTIONS && (
+              <div className="px-3 py-2 text-muted small">
+                Showing the first {MAX_VISIBLE_OPTIONS}. Type to narrow the list.
+              </div>
+            )}
           </div>
         )}
 
@@ -311,6 +395,10 @@ const PackageRates = () => {
     );
   };
 
+  // validationErrors key for one sharing option + occupancy's Per Adult Rate.
+  const hotelAdultRateErrorKey = (categoryKey, occupancyId) =>
+    `hotelAdultRate_${categoryKey}_${occupancyId}`;
+
   const validateForm = (data) => {
     const errors = {};
 
@@ -331,8 +419,35 @@ const PackageRates = () => {
     const invalidOccupancy = occupancyList.some(
       (o) => !o.minimumPax || !o.maximumPax
     );
-    if (invalidOccupancy)
+    if (invalidOccupancy) {
       errors.occupancyList = "All occupancy must have minimum and maximum pax";
+      toast.error("All occupancy must have Minimum Pax and Maximum Pax.");
+    }
+
+    // Minimum / Maximum Pax are the guest range (adults + children) this
+    // rate's prices apply to: whole numbers of 1 or more, Minimum not above
+    // Maximum. A row like Min 4 / Max 1 takes no guest count, so New Booking
+    // would show "No hotels found" for every search. Checked once both are
+    // filled in.
+    let badOccupancy = false;
+    if (!invalidOccupancy) {
+      const occupancyProblems = [];
+      occupancyList.forEach((o, i) => {
+        const label = occupancyList.length > 1 ? `Occupancy ${i + 1}: ` : "";
+        const min = Number(o.minimumPax);
+        const max = Number(o.maximumPax);
+        if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < 1) {
+          occupancyProblems.push(`${label}Minimum and Maximum Pax must be whole numbers of 1 or more.`);
+        } else if (min > max) {
+          occupancyProblems.push(`${label}Minimum Pax (${min}) is more than Maximum Pax (${max}).`);
+        }
+      });
+      if (occupancyProblems.length) {
+        badOccupancy = true;
+        errors.occupancyList = occupancyProblems.join(" ");
+        toast.error(occupancyProblems.join(" "));
+      }
+    }
 
     const hasEnabledCategory = Object.values(data.rates || {}).some(
       (rate) => rate.enabled === true
@@ -340,6 +455,69 @@ const PackageRates = () => {
     if (!hasEnabledCategory) {
       errors.packageAccommodationrateDTO =
         "At least one package category must be selected";
+    }
+
+    // Per Adult Rate is required (greater than 0) for every ticked sharing
+    // option + occupancy that lists a hotel. New Booking prices each hotel as
+    // Per Adult Rate × adults + Per Child (With Bed) × children, so a blank
+    // one shows the hotels at 0 and the Total Price falls back to another
+    // figure. Blocks with no hotel listed are not checked. Hotels are counted
+    // the same way the save does (hotelRowToPayload).
+    const missingAdultRate = [];
+    (Array.isArray(packageCategories) ? packageCategories : []).forEach((category) => {
+      const categoryKey = (category.packageCategoryId || category.id || "").toString();
+      if (data.rates?.[categoryKey]?.enabled !== true) return;
+      occupancyList.forEach((occ) => {
+        const occRate = data.rates[categoryKey].occupancyRates?.[occ.id] || {};
+        const rows = Array.isArray(occRate.hotelRows) ? occRate.hotelRows : [];
+        const hasHotel = rows.some(
+          (row) => row?.hotelId || (isTypedHotelRow(row) && row.hotelName.trim())
+        );
+        if (!hasHotel) return;
+        if (!(Number(occRate.hotelCommonRate?.adultRate) > 0)) {
+          errors[hotelAdultRateErrorKey(categoryKey, occ.id)] = "Per Adult Rate is required";
+          const sharing = (category.name || category.categoryName || "Unknown").toUpperCase();
+          missingAdultRate.push(
+            occupancyList.length > 1
+              ? `${sharing} (${occ.minimumPax || "?"} – ${occ.maximumPax || "?"} pax)`
+              : sharing
+          );
+        }
+      });
+    });
+    // The field can be scrolled out of sight when Save is clicked, so say
+    // why the save did not go through.
+    if (missingAdultRate.length) {
+      toast.error(`Per Adult Rate is required for ${missingAdultRate.join(", ")}.`);
+    }
+
+    // Occupancy must cover each ticked sharing option's guests. The package
+    // search lists the package for up to the sharing option's capacity (eg.
+    // Twin Sharing = 4: 2 adults + 2 children), but after Next the hotel list
+    // only uses Occupancy rows whose Minimum–Maximum Pax include the guest
+    // count, so a rate with only 1 – 2 showed "No hotels found" for 4 guests.
+    // Skipped while an Occupancy row is missing or has an invalid min / max.
+    if (!invalidOccupancy && !badOccupancy) {
+      const uncovered = [];
+      (Array.isArray(packageCategories) ? packageCategories : []).forEach((category) => {
+        const categoryKey = (category.packageCategoryId || category.id || "").toString();
+        if (data.rates?.[categoryKey]?.enabled !== true) return;
+        const guests = categoryCapacity[categoryKey];
+        if (!guests) return;
+        const covered = occupancyList.some(
+          (o) => Number(o.minimumPax) <= guests && guests <= Number(o.maximumPax)
+        );
+        if (!covered) {
+          const sharing = category.name || category.categoryName || "This sharing option";
+          uncovered.push(
+            `${sharing} takes ${guests} guests on the package; set an Occupancy that includes ${guests}.`
+          );
+        }
+      });
+      if (uncovered.length) {
+        errors.occupancyList = uncovered.join(" ");
+        toast.error(uncovered.join(" "));
+      }
     }
 
     return errors;
@@ -460,19 +638,63 @@ const PackageRates = () => {
     }
   };
 
-  const cityList = async (countryId, searchTerm = "") => {
+  // Edit / Copy: shows the rate's saved country in the Country box.
+  // fetchCountries("") loads only the first 20 countries (in id order), so a
+  // saved country further down was never found and the box stayed empty. When
+  // it isn't among them, the full list is fetched once to find it; it is then
+  // selected and kept among the options. Saving is unaffected:
+  // formData.countryId already holds the saved id.
+  const selectSavedCountry = async (countryId) => {
+    if (!countryId) {
+      setSelectedCountryOption(null);
+      fetchCountries("");
+      return;
+    }
+    const wanted = String(countryId);
+    const firstPage = await fetchCountries("");
+    let match = (firstPage || []).find((c) => String(c.value) === wanted);
+    if (!match) {
+      try {
+        const res = await axiosInstance.get(`/api/country?page=0&limit=1000`);
+        if (Array.isArray(res.data)) {
+          const found = res.data.find((country) => String(country.id) === wanted);
+          if (found) {
+            match = { value: found.id, label: found.name };
+          }
+        }
+      } catch (error) {
+        console.error("Error looking up the saved country:", error);
+      }
+    }
+    if (!match) return;
+    // Don't override a country the user picked while this was loading.
+    setSelectedCountryOption((prev) =>
+      prev && String(prev.value) !== wanted ? prev : match
+    );
+    setCountries((prev) =>
+      prev.some((c) => String(c.value) === wanted) ? prev : [match, ...prev]
+    );
+  };
+
+  // The chosen country's places. /api/province ignores countryId, so this uses the
+  // endpoint that filters by it. The whole list comes back, which keeps the
+  // selected place among the options; the Place box searches it in the browser.
+  const cityList = async (countryId) => {
+    const requestedCountry = String(countryId);
+    placesCountryRef.current = requestedCountry;
     try {
       setIsLoadingPlaces(true);
       const response = await axiosInstance.get(
-        `/api/province?countryId=${countryId}&page=0&limit=50&search=${encodeURIComponent(searchTerm)}`
+        `/api/province/getByCountryId/${countryId}`
       );
-      console.log("cityList response:", response.data);
+      // A newer country was chosen while this was loading.
+      if (placesCountryRef.current !== requestedCountry) return;
       setPlaces(Array.isArray(response.data) ? response.data : []);
     } catch (error) {
       console.log("axios call error for city list : ", error);
-      setPlaces([]);
+      if (placesCountryRef.current === requestedCountry) setPlaces([]);
     } finally {
-      setIsLoadingPlaces(false);
+      if (placesCountryRef.current === requestedCountry) setIsLoadingPlaces(false);
     }
   };
 
@@ -539,6 +761,34 @@ const PackageRates = () => {
     }
   };
 
+  // Each sharing option's guest capacity: its master Occupancy, or adults +
+  // children when Occupancy is blank. A category that fails to load, or has
+  // no capacity set, is simply not checked on save.
+  const loadCategoryCapacity = async (categories) => {
+    const ids = (Array.isArray(categories) ? categories : [])
+      .map((c) => c?.packageCategoryId || c?.id)
+      .filter((id) => id != null);
+    const results = await Promise.allSettled(
+      ids.map((id) => axiosInstance.get(`/api/packageCategory/${id}`))
+    );
+    const map = {};
+    results.forEach((r, i) => {
+      if (r.status !== "fulfilled" || !r.value?.data) return;
+      const c = r.value.data;
+      const occupancy = Number(c.occupancy);
+      const adults = Number(c.adults);
+      const children = Number(c.children);
+      const guests =
+        occupancy > 0
+          ? occupancy
+          : Number.isFinite(adults) && Number.isFinite(children) && adults + children > 0
+          ? adults + children
+          : null;
+      if (guests) map[String(ids[i])] = guests;
+    });
+    setCategoryCapacity(map);
+  };
+
   const fetchPackageDetails = async () => {
     try {
       setIsLoadingPackageCategories(true);
@@ -549,6 +799,7 @@ const PackageRates = () => {
       const allCategories = categoriesResponse.data || [];
       console.log("All available package categories:", allCategories);
       setPackageCategories(allCategories);
+      loadCategoryCapacity(allCategories);
     } catch (error) {
       console.log("Error fetching package categories:", error);
       setPackageCategories([]);
@@ -570,6 +821,7 @@ const PackageRates = () => {
 
     setPlaces([]);
     setIsLoadingPlaces(false);
+    placesCountryRef.current = null;
 
     if (value) {
       cityList(value);
@@ -604,6 +856,7 @@ const PackageRates = () => {
       setValidationErrors(errors);
       return;
     }
+    if (!(await confirmRateCountry())) return;
 
     try {
       setIsLoading(true);
@@ -703,6 +956,7 @@ const PackageRates = () => {
       setValidationErrors(errors);
       return;
     }
+    if (!(await confirmRateCountry())) return;
 
     try {
       setIsLoading(true);
@@ -923,18 +1177,9 @@ const PackageRates = () => {
     // Fetch places for the countryId
     if (countryId) {
       cityList(countryId);
-      fetchCountries("").then((options) => {
-        const matched = (options || []).find(
-          (c) => String(c.value) === String(countryId)
-        );
-        if (matched) {
-          setSelectedCountryOption(matched);
-        }
-      });
-    } else {
-      setSelectedCountryOption(null);
-      fetchCountries("");
     }
+    // Show the saved country, even when it isn't among the first 20 countries.
+    selectSavedCountry(countryId);
 
     setShowModal(true);
     setShowRateDetails(true);
@@ -1106,8 +1351,9 @@ const PackageRates = () => {
     setShowRateDetails(false);
     setShowModal(true);
 
-    // Fetch data on modal open
-    fetchCountries("");
+    // Fetch data on modal open. The copied rate's country is shown in the
+    // Country box (it used to stay empty though the copy kept its id).
+    selectSavedCountry(item.packageAccommodationrateDTO?.[0]?.countryId || "");
     marketTypeList();
     fetchPackageDetails();
     fetchHotels("");
@@ -1255,6 +1501,10 @@ const PackageRates = () => {
     setOccupancyList(
       occupancyList.map((o) => (o.id === id ? { ...o, [field]: value } : o))
     );
+    // Editing an Occupancy clears its error until the next Save checks again.
+    if (validationErrors.occupancyList) {
+      setValidationErrors((prev) => ({ ...prev, occupancyList: "" }));
+    }
   };
 
   // Simpler per-occupancy shape (redesigned 2026-08-13 per client ask —
@@ -1276,6 +1526,17 @@ const PackageRates = () => {
     hotelId: null,
     roomTypeId: null,
   });
+  // A row typed in through the "+" popup: no hotel-master id, the hotel name
+  // and room type kept as free text (shown as text boxes in the table).
+  const isTypedHotelRow = (row) => !!row && !row.hotelId && typeof row.hotelName === "string";
+  // Typed rows sit on top; the usual (optional) Hotel / Room Type dropdown
+  // row always follows them, so one blank dropdown row is added when none is
+  // left below the typed ones.
+  const withDropdownRow = (rows) => {
+    const typedRows = rows.filter(isTypedHotelRow);
+    const dropdownRows = rows.filter((r) => !isTypedHotelRow(r));
+    return [...typedRows, ...(dropdownRows.length ? dropdownRows : [emptyHotelRow()])];
+  };
   // One shared rate applies to every hotel/room listed in the Hotel Rates
   // table for a given category + occupancy — the client asked for a single
   // Per Adult / Per Child (with bed) / Per Child (without bed) rate instead
@@ -1366,8 +1627,9 @@ const PackageRates = () => {
       const filtered = rows.filter((_, i) => i !== rowIndex);
       next.rates[categoryId].occupancyRates[occupancyId] = {
         ...next.rates[categoryId].occupancyRates[occupancyId],
-        // Keep at least one empty row so the section always renders scaffold.
-        hotelRows: filtered.length ? filtered : [emptyHotelRow()],
+        // Keep at least one empty row so the section always renders scaffold
+        // (and a dropdown row below any rows typed in through the "+" popup).
+        hotelRows: withDropdownRow(filtered),
       };
       return next;
     });
@@ -1382,6 +1644,9 @@ const PackageRates = () => {
       const next = { ...prev, rates: { ...prev.rates } };
       ensureRatesPath(next, categoryId, occupancyId);
       const rows = [...next.rates[categoryId].occupancyRates[occupancyId].hotelRows];
+      // Rate column hidden (2026-11-27): back to the original line below.
+      // A new hotel also clears the row's Rate (it belongs to the old room).
+      // rows[rowIndex] = { ...rows[rowIndex], hotelId, roomTypeId: null, hotelTotalRate: null, contractRateStatus: null };
       rows[rowIndex] = { ...rows[rowIndex], hotelId, roomTypeId: null };
       next.rates[categoryId].occupancyRates[occupancyId] = {
         ...next.rates[categoryId].occupancyRates[occupancyId],
@@ -1393,10 +1658,21 @@ const PackageRates = () => {
   };
 
   const updateHotelRowRoomType = (categoryId, occupancyId, rowIndex, roomTypeId) => {
+    // Rate column hidden (2026-11-27): picking a room type no longer looks up
+    // the hotel's Contract Rate; back to the original behaviour below.
+    // const hotelId = formData.rates?.[categoryId]?.occupancyRates?.[occupancyId]?.hotelRows?.[rowIndex]?.hotelId;
     setFormData((prev) => {
       const next = { ...prev, rates: { ...prev.rates } };
       ensureRatesPath(next, categoryId, occupancyId);
       const rows = [...next.rates[categoryId].occupancyRates[occupancyId].hotelRows];
+      // A new room type takes a new Rate: cleared here, then filled from the
+      // hotel's Contract Rate (fillContractRate).
+      // rows[rowIndex] = {
+      //   ...rows[rowIndex],
+      //   roomTypeId: roomTypeId || null,
+      //   hotelTotalRate: null,
+      //   contractRateStatus: hotelId && roomTypeId ? "loading" : null,
+      // };
       rows[rowIndex] = { ...rows[rowIndex], roomTypeId: roomTypeId || null };
       next.rates[categoryId].occupancyRates[occupancyId] = {
         ...next.rates[categoryId].occupancyRates[occupancyId],
@@ -1404,6 +1680,149 @@ const PackageRates = () => {
       };
       return next;
     });
+    // if (hotelId && roomTypeId) fillContractRate(categoryId, occupancyId, rowIndex, hotelId, roomTypeId);
+  };
+
+  // Rate column hidden (2026-11-27): setRowContractRate and fillContractRate
+  // are commented out with it.
+  // Puts a looked-up Contract Rate on its row, if the row still has that hotel
+  // and room type. contractRateStatus is shown only (never sent): "loading",
+  // "found", "none" (no contract rate fits) or "error".
+  // const setRowContractRate = (categoryId, occupancyId, rowIndex, hotelId, roomTypeId, total, status) => {
+  //   setFormData((prev) => {
+  //     const row = prev.rates?.[categoryId]?.occupancyRates?.[occupancyId]?.hotelRows?.[rowIndex];
+  //     if (!row || String(row.hotelId) !== String(hotelId) || String(row.roomTypeId) !== String(roomTypeId)) {
+  //       return prev;
+  //     }
+  //     const next = { ...prev, rates: { ...prev.rates } };
+  //     ensureRatesPath(next, categoryId, occupancyId);
+  //     const rows = [...next.rates[categoryId].occupancyRates[occupancyId].hotelRows];
+  //     rows[rowIndex] = { ...rows[rowIndex], hotelTotalRate: total, contractRateStatus: status };
+  //     next.rates[categoryId].occupancyRates[occupancyId] = {
+  //       ...next.rates[categoryId].occupancyRates[occupancyId],
+  //       hotelRows: rows,
+  //     };
+  //     return next;
+  //   });
+  // };
+
+  // In-house hotel picked with a room type: fill the row's Rate with the
+  // hotel's Contract Rate (the lowest live per-night rate for that room, valid
+  // on this rate's Validity From and sold to its Market Type) times this
+  // rate's No of Nights. The rate is fixed (not editable). When no contract
+  // rate fits, the row has none and is charged the shared Hotel Rates.
+  // const fillContractRate = async (categoryId, occupancyId, rowIndex, hotelId, roomTypeId) => {
+  //   const validityFrom = (validityList.find((v) => v.validityFrom)?.validityFrom || "").slice(0, 10);
+  //   try {
+  //     const res = await axiosInstance.get("/api/packageRates/contract-rate", {
+  //       params: {
+  //         hotelId,
+  //         roomCategoryId: roomTypeId,
+  //         date: validityFrom || undefined,
+  //         marketTypeId: formData.markettypeId || undefined,
+  //         nights: parseInt(formData.noOfNights, 10) || 1,
+  //       },
+  //     });
+  //     const data = res.data || {};
+  //     if (!data.found) {
+  //       setRowContractRate(categoryId, occupancyId, rowIndex, hotelId, roomTypeId, null, "none");
+  //       toast(
+  //         `No live contract rate for this room on ${data.date || "the validity date"} for this market type. ` +
+  //           "The shared Hotel Rates will apply to it.",
+  //       );
+  //       return;
+  //     }
+  //     setRowContractRate(categoryId, occupancyId, rowIndex, hotelId, roomTypeId, data.total, "found");
+  //   } catch (error) {
+  //     console.error("Error fetching contract rate:", error);
+  //     setRowContractRate(categoryId, occupancyId, rowIndex, hotelId, roomTypeId, null, "error");
+  //   }
+  // };
+
+  // ── Add Hotel & Room Type popup (see quickAdd state) ──
+  const sameText = (a, b) =>
+    String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+
+  const resetQuickAdd = () => {
+    setQuickAddHotelName("");
+    setQuickAddRoomTypeName("");
+    // setQuickAddRate(""); // Rate column hidden (2026-11-27)
+    setQuickAddErrors({});
+  };
+
+  // rowIndex given = Edit on that typed row: the popup opens filled with it.
+  const openQuickAdd = (categoryId, occupancyId, rowIndex = null) => {
+    resetQuickAdd();
+    if (rowIndex != null) {
+      const row = formData.rates?.[categoryId]?.occupancyRates?.[occupancyId]?.hotelRows?.[rowIndex];
+      setQuickAddHotelName(row?.hotelName || "");
+      setQuickAddRoomTypeName(row?.roomTypeName || "");
+      // Rate column hidden (2026-11-27):
+      // setQuickAddRate(row?.hotelTotalRate != null ? String(row.hotelTotalRate) : "");
+    }
+    setQuickAdd({ categoryId, occupancyId, rowIndex });
+  };
+
+  const closeQuickAdd = () => {
+    setQuickAdd(null);
+    resetQuickAdd();
+  };
+
+  const handleQuickAddSave = () => {
+    if (!quickAdd) return;
+    const { categoryId, occupancyId, rowIndex } = quickAdd;
+    const isEdit = rowIndex != null;
+    const hotelName = quickAddHotelName.trim();
+    const roomTypeName = quickAddRoomTypeName.trim();
+    // Rate column hidden (2026-11-27): Rate is no longer asked for or required.
+    // const rateText = String(quickAddRate).trim();
+    // const hotelTotalRate = Number(rateText);
+    const errs = {};
+    if (!hotelName) errs.hotel = "Hotel Name is required";
+    if (!roomTypeName) errs.roomType = "Room Type is required";
+    // if (!rateText) errs.rate = "Rate is required";
+    // else if (!Number.isFinite(hotelTotalRate) || hotelTotalRate <= 0) errs.rate = "Enter a rate greater than 0";
+    if (Object.keys(errs).length) {
+      setQuickAddErrors(errs);
+      return;
+    }
+    const currentRows = formData.rates?.[categoryId]?.occupancyRates?.[occupancyId]?.hotelRows || [];
+    const alreadyListed = currentRows.some(
+      (r, i) =>
+        i !== rowIndex &&
+        isTypedHotelRow(r) &&
+        sameText(r.hotelName, hotelName) &&
+        sameText(r.roomTypeName, roomTypeName)
+    );
+    if (alreadyListed) {
+      setQuickAddErrors({ roomType: "This hotel and room type is already in the list" });
+      return;
+    }
+    setFormData((prev) => {
+      const next = { ...prev, rates: { ...prev.rates } };
+      ensureRatesPath(next, categoryId, occupancyId);
+      const rows = next.rates[categoryId].occupancyRates[occupancyId].hotelRows;
+      if (isEdit) {
+        // Edit keeps the row where it is and only changes its names.
+        // (Rate column hidden, 2026-11-27: hotelTotalRate commented out.)
+        const edited = [...rows];
+        edited[rowIndex] = { ...edited[rowIndex], hotelName, roomTypeName /* , hotelTotalRate */ };
+        next.rates[categoryId].occupancyRates[occupancyId] = {
+          ...next.rates[categoryId].occupancyRates[occupancyId],
+          hotelRows: edited,
+        };
+        return next;
+      }
+      // The new typed row goes under the earlier typed rows; the dropdown
+      // rows (at least one blank) stay below them.
+      const typedRow = { ...emptyHotelRow(), hotelName, roomTypeName /* , hotelTotalRate */ };
+      next.rates[categoryId].occupancyRates[occupancyId] = {
+        ...next.rates[categoryId].occupancyRates[occupancyId],
+        hotelRows: withDropdownRow([...rows.filter(isTypedHotelRow), typedRow, ...rows.filter((r) => !isTypedHotelRow(r))]),
+      };
+      return next;
+    });
+    closeQuickAdd();
   };
 
   const updateHotelCommonRate = (categoryId, occupancyId, field, value) => {
@@ -1438,17 +1857,42 @@ const PackageRates = () => {
   // Serialise one hotel row into one backend `hotels[]` entry — mealPlan
   // is null on hotel-base rows. Every row shares the same commonRate (one
   // Adult/Child rate set applies to all hotels/rooms in the section).
-  // Empty rows (no hotel selected) collapse.
+  // Empty rows (no hotel selected) collapse. A row typed in through the "+"
+  // popup has no hotelId; it is sent with its hotelName/roomTypeName instead
+  // (dropped when the hotel name was cleared).
   const hotelRowToPayload = (row, commonRate) => {
-    if (!row || !row.hotelId) return null;
+    if (!row) return null;
     const rate = commonRate || {};
-    return {
-      hotelId: row.hotelId || null,
-      roomTypeId: row.roomTypeId || null,
-      mealPlan: null,
+    const rates = {
       adultRate: rate.adultRate === "" || rate.adultRate == null ? null : Number(rate.adultRate),
       childRate: rate.childWithBed === "" || rate.childWithBed == null ? null : Number(rate.childWithBed),
       childRateWithoutbed: rate.childWithoutBed === "" || rate.childWithoutBed == null ? null : Number(rate.childWithoutBed),
+    };
+    if (row.hotelId) {
+      return {
+        hotelId: row.hotelId || null,
+        roomTypeId: row.roomTypeId || null,
+        // Rate column hidden (2026-11-27): no hotel Rate is sent.
+        // Its Rate box (filled from the Contract Rate): the total booking amount.
+        // hotelTotalRate:
+        //   row.hotelTotalRate === "" || row.hotelTotalRate == null ? null : Number(row.hotelTotalRate),
+        mealPlan: null,
+        ...rates,
+      };
+    }
+    const hotelName = isTypedHotelRow(row) ? row.hotelName.trim() : "";
+    if (!hotelName) return null;
+    return {
+      hotelId: null,
+      roomTypeId: null,
+      hotelName,
+      roomTypeName: String(row.roomTypeName || "").trim() || null,
+      // Rate column hidden (2026-11-27): no hotel Rate is sent.
+      // Its own Rate from the "+" popup: the total booking amount charged for it.
+      // hotelTotalRate:
+      //   row.hotelTotalRate === "" || row.hotelTotalRate == null ? null : Number(row.hotelTotalRate),
+      mealPlan: null,
+      ...rates,
     };
   };
 
@@ -1481,19 +1925,31 @@ const PackageRates = () => {
 
   // Group the backend's flat hotels[] back into the two-section UI.
   // Rows with hotelId → hotelRows[]; rows with mealPlan-only → mealPlanRates.
+  // Rows with neither but a typed hotelName (the "+" popup) → hotelRows[] too.
   const splitHotelsIntoOccupancyState = (hotels) => {
     const state = emptyOccupancyRates();
     if (!Array.isArray(hotels) || hotels.length === 0) return state;
     const hotelRowsMap = new Map();
     let commonRateSet = false;
     hotels.forEach((h) => {
-      if (h.hotelId != null) {
-        const key = `${h.hotelId}|${h.roomTypeId || ""}`;
+      const isTyped = h.hotelId == null && !h.mealPlan && !!h.hotelName;
+      if (h.hotelId != null || isTyped) {
+        const key = isTyped
+          ? `typed|${h.hotelName}|${h.roomTypeName || ""}`
+          : `${h.hotelId}|${h.roomTypeId || ""}`;
         if (!hotelRowsMap.has(key)) {
-          hotelRowsMap.set(key, {
-            hotelId: h.hotelId,
-            roomTypeId: h.roomTypeId || null,
-          });
+          hotelRowsMap.set(
+            key,
+            isTyped
+              ? {
+                  ...emptyHotelRow(),
+                  hotelName: h.hotelName,
+                  roomTypeName: h.roomTypeName || "",
+                  // Rate column hidden (2026-11-27): a saved hotel Rate is not loaded.
+                  // hotelTotalRate: h.hotelTotalRate ?? null,
+                }
+              : { hotelId: h.hotelId, roomTypeId: h.roomTypeId || null /* , hotelTotalRate: h.hotelTotalRate ?? null */ }
+          );
         }
         // All hotel rows share one rate — take it from the first row seen.
         if (!commonRateSet) {
@@ -1516,7 +1972,8 @@ const PackageRates = () => {
         }
       }
     });
-    if (hotelRowsMap.size > 0) state.hotelRows = Array.from(hotelRowsMap.values());
+    // Typed rows first, then the dropdown rows (a blank one when none).
+    if (hotelRowsMap.size > 0) state.hotelRows = withDropdownRow(Array.from(hotelRowsMap.values()));
     return state;
   };
 
@@ -1569,11 +2026,46 @@ const PackageRates = () => {
     }
   }, [packageCategories, editing, showModal]);
 
+  // Keyed on the country rather than on an empty list: a country with no places
+  // returns an empty list too, and that must not fetch again and again.
   useEffect(() => {
-    if (showModal && formData.countryId && !places.length && !isLoadingPlaces) {
+    if (showModal && formData.countryId && placesCountryRef.current !== String(formData.countryId)) {
       cityList(formData.countryId);
     }
-  }, [showModal, formData.countryId, places, isLoadingPlaces]);
+  }, [showModal, formData.countryId]);
+
+  // A saved rate can hold a place outside its country's list (picked while the
+  // list wasn't filtered by country, or removed since). Look its name up so the
+  // field still shows a name.
+  useEffect(() => {
+    const id = formData.placeId;
+    if (!showModal || !id || isLoadingPlaces) return undefined;
+    if (places.some((p) => String(p.id) === String(id))) return undefined;
+    if (savedPlace && String(savedPlace.id) === String(id)) return undefined;
+    let cancelled = false;
+    axiosInstance
+      .get(`/api/province/${id}`)
+      .then((res) => {
+        if (!cancelled) {
+          setSavedPlace({ id, name: res.data?.name || res.data?.stateName || "" });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showModal, formData.placeId, places, isLoadingPlaces, savedPlace]);
+
+  const placeOptions = [
+    ...(savedPlace &&
+    String(savedPlace.id) === String(formData.placeId) &&
+    !places.some((p) => String(p.id) === String(savedPlace.id))
+      ? [savedPlace]
+      : []),
+    ...(Array.isArray(places)
+      ? places.map((p) => ({ id: p.id, name: p.name || p.stateName }))
+      : []),
+  ];
 
   return (
     <div className="min-vh-100 bg-light d-flex flex-column">
@@ -1975,7 +2467,9 @@ const PackageRates = () => {
                             <Row>
                               <Col md={6}>
                                 <Form.Group className="mb-3">
-                                  <Form.Label>Minimum Pax</Form.Label>
+                                  <Form.Label>
+                                    Minimum Pax <span className="text-danger">*</span>
+                                  </Form.Label>
                                   <Form.Control
                                     type="number"
                                     placeholder="Enter minimum pax"
@@ -1994,7 +2488,9 @@ const PackageRates = () => {
                               </Col>
                               <Col md={6}>
                                 <Form.Group className="mb-3">
-                                  <Form.Label>Maximum Pax</Form.Label>
+                                  <Form.Label>
+                                    Maximum Pax <span className="text-danger">*</span>
+                                  </Form.Label>
                                   <Form.Control
                                     type="number"
                                     placeholder="Enter maximum pax"
@@ -2088,22 +2584,12 @@ const PackageRates = () => {
                           name="placeId"
                           value={formData.placeId}
                           onChange={handlePlaceChange}
-                          onInputChange={(inputValue) => {
-                            if (placeDebounceRef.current) {
-                              clearTimeout(placeDebounceRef.current);
-                            }
-                            placeDebounceRef.current = setTimeout(() => {
-                              if (formData.countryId) {
-                                cityList(formData.countryId, inputValue);
-                              }
-                            }, 400);
-                          }}
                           placeholder={
                             !formData.countryId
                               ? "Select country first"
                               : "Search and select place"
                           }
-                          options={Array.isArray(places) ? places.map(p => ({ id: p.id, name: p.name || p.stateName })) : []}
+                          options={placeOptions}
                           disabled={!formData.countryId || viewMode}
                           isLoading={isLoadingPlaces}
                           isInvalid={!!validationErrors.placeId}
@@ -2242,16 +2728,28 @@ const PackageRates = () => {
                                           </div>
                                           <Row className="g-2">
                                             <Col md={4}>
-                                              <Form.Label className="small mb-1">Per Adult Rate</Form.Label>
+                                              <Form.Label className="small mb-1">
+                                                Per Adult Rate <span className="text-danger">*</span>
+                                              </Form.Label>
                                               <Form.Control
                                                 size="sm"
                                                 type="number"
                                                 value={commonRate.adultRate ?? ""}
-                                                onChange={(e) => updateHotelCommonRate(categoryKey, occ.id, "adultRate", e.target.value)}
+                                                onChange={(e) => {
+                                                  updateHotelCommonRate(categoryKey, occ.id, "adultRate", e.target.value);
+                                                  const errKey = hotelAdultRateErrorKey(categoryKey, occ.id);
+                                                  if (validationErrors[errKey]) {
+                                                    setValidationErrors((prev) => ({ ...prev, [errKey]: "" }));
+                                                  }
+                                                }}
                                                 placeholder="0"
                                                 disabled={viewMode}
                                                 readOnly={viewMode}
+                                                isInvalid={!!validationErrors[hotelAdultRateErrorKey(categoryKey, occ.id)]}
                                               />
+                                              <Form.Control.Feedback type="invalid">
+                                                {validationErrors[hotelAdultRateErrorKey(categoryKey, occ.id)]}
+                                              </Form.Control.Feedback>
                                             </Col>
                                             <Col md={4}>
                                               <Form.Label className="small mb-1">Per Child (With Bed)</Form.Label>
@@ -2300,12 +2798,102 @@ const PackageRates = () => {
                                               <tr className="bg-light">
                                                 <th style={{ minWidth: "220px" }}>Hotel</th>
                                                 <th style={{ minWidth: "180px" }}>Room Type</th>
-                                                <th style={{ width: "48px" }}></th>
+                                                {/* Rate column hidden (2026-11-27):
+                                                <th style={{ minWidth: "130px" }}>Rate</th>
+                                                */}
+                                                <th style={{ width: "48px" }}>
+                                                  {/* "+" at the end of Room Type — type a hotel name and room type in a popup */}
+                                                  {!viewMode && (
+                                                    <Button
+                                                      variant="primary"
+                                                      type="button"
+                                                      className="p-0 mx-auto d-flex align-items-center justify-content-center"
+                                                      style={{ width: "20px", height: "20px", fontSize: "12px", borderRadius: "4px" }}
+                                                      title="Add Hotel & Room Type"
+                                                      aria-label="Add Hotel & Room Type"
+                                                      onClick={() => openQuickAdd(categoryKey, occ.id)}
+                                                    >
+                                                      +
+                                                    </Button>
+                                                  )}
+                                                </th>
                                               </tr>
                                             </thead>
                                             <tbody>
                                               {hotelRows.map((row, rowIdx) => {
                                                 const rooms = row.hotelId ? (roomTypesByHotel[row.hotelId] || []) : [];
+                                                // Typed in through the "+" popup: plain (read-only) text
+                                                // boxes instead of the hotel / room type lists; Edit
+                                                // reopens the popup to change them.
+                                                if (isTypedHotelRow(row)) {
+                                                  return (
+                                                    <tr key={rowIdx}>
+                                                      <td>
+                                                        <Form.Control
+                                                          size="sm"
+                                                          type="text"
+                                                          value={row.hotelName}
+                                                          readOnly
+                                                          placeholder="Hotel Name"
+                                                          disabled={viewMode}
+                                                        />
+                                                      </td>
+                                                      <td>
+                                                        <Form.Control
+                                                          size="sm"
+                                                          type="text"
+                                                          value={row.roomTypeName || ""}
+                                                          readOnly
+                                                          placeholder="Room Type"
+                                                          disabled={viewMode}
+                                                        />
+                                                      </td>
+                                                      {/* Rate column hidden (2026-11-27): the typed row's Rate cell.
+                                                      <td>
+                                                        The Rate entered in the "+" popup (changed with Edit).
+                                                        <Form.Control
+                                                          size="sm"
+                                                          type="text"
+                                                          value={
+                                                            row.hotelTotalRate != null && row.hotelTotalRate !== ""
+                                                              ? Number(row.hotelTotalRate).toFixed(2)
+                                                              : ""
+                                                          }
+                                                          readOnly
+                                                          placeholder="Rate"
+                                                          disabled={viewMode}
+                                                        />
+                                                      </td>
+                                                      */}
+                                                      <td className="text-end">
+                                                        {/* Always removable: removing the last row leaves a
+                                                            blank hotel-list row in its place. */}
+                                                        {!viewMode && (
+                                                          <div className="d-flex justify-content-end gap-2">
+                                                            <Button
+                                                              size="sm"
+                                                              variant="outline-primary"
+                                                              title="Edit"
+                                                              aria-label="Edit"
+                                                              onClick={() => openQuickAdd(categoryKey, occ.id, rowIdx)}
+                                                            >
+                                                              <FaEdit />
+                                                            </Button>
+                                                            <Button
+                                                              size="sm"
+                                                              variant="outline-danger"
+                                                              title="Delete"
+                                                              aria-label="Delete"
+                                                              onClick={() => removeHotelRow(categoryKey, occ.id, rowIdx)}
+                                                            >
+                                                              <FaTrash />
+                                                            </Button>
+                                                          </div>
+                                                        )}
+                                                      </td>
+                                                    </tr>
+                                                  );
+                                                }
                                                 return (
                                                   <tr key={rowIdx}>
                                                     <td>
@@ -2332,7 +2920,7 @@ const PackageRates = () => {
                                                         placeholder="Select hotel..."
                                                         isDisabled={viewMode}
                                                         menuPortalTarget={document.body}
-                                                        styles={{ menuPortal: (base) => ({ ...base, zIndex: 9999 }) }}
+                                                        styles={hotelRowSelectStyles}
                                                       />
                                                     </td>
                                                     <td>
@@ -2357,6 +2945,36 @@ const PackageRates = () => {
                                                         ))}
                                                       </Form.Select>
                                                     </td>
+                                                    {/* Rate column hidden (2026-11-27): the hotel-list row's Rate cell.
+                                                    <td>
+                                                      In-house hotel: its fixed Contract Rate, filled when the
+                                                      room type is picked (read-only). Charged as the hotel's
+                                                      total; with none, the shared Hotel Rates apply.
+                                                      <Form.Control
+                                                        size="sm"
+                                                        type="text"
+                                                        value={
+                                                          row.hotelTotalRate != null && row.hotelTotalRate !== ""
+                                                            ? Number(row.hotelTotalRate).toFixed(2)
+                                                            : ""
+                                                        }
+                                                        readOnly
+                                                        placeholder={
+                                                          !row.hotelId || !row.roomTypeId
+                                                            ? "Pick room type first"
+                                                            : row.contractRateStatus === "loading"
+                                                            ? "Loading..."
+                                                            : row.contractRateStatus === "none"
+                                                            ? "No contract rate"
+                                                            : row.contractRateStatus === "error"
+                                                            ? "Could not load rate"
+                                                            : "Rate"
+                                                        }
+                                                        title="Fixed from the hotel's Contract Rate"
+                                                        disabled={viewMode}
+                                                      />
+                                                    </td>
+                                                    */}
                                                     <td className="text-end">
                                                       {!viewMode && hotelRows.length > 1 && (
                                                         <Button
@@ -2560,6 +3178,121 @@ const PackageRates = () => {
                   </Button>
                 </>
               )}
+            </Modal.Footer>
+          </Modal>
+
+          {/* Add Hotel & Room Type popup — opened by the "+" at the end of the
+              ROOM TYPE column in Hotel Rates. Both are typed in (free text).
+              It opens on top of the package rate modal, so it sits above it
+              (zIndex) and dims it with its own translucent background
+              instead of a second backdrop. */}
+          <Modal
+            show={!!quickAdd}
+            onHide={closeQuickAdd}
+            centered
+            backdrop={false}
+            style={{ zIndex: 1070, backgroundColor: "rgba(0, 0, 0, 0.4)" }}
+          >
+            <Modal.Header closeButton>
+              <Modal.Title>
+                {quickAdd?.rowIndex != null ? "Edit" : "Add"} Hotel &amp; Room Type
+              </Modal.Title>
+            </Modal.Header>
+            <Modal.Body>
+              <Form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleQuickAddSave();
+                }}
+              >
+                <Form.Group className="mb-3">
+                  <Form.Label>
+                    Hotel Name <span className="text-danger">*</span>
+                  </Form.Label>
+                  <Form.Control
+                    type="text"
+                    autoFocus
+                    maxLength={255}
+                    value={quickAddHotelName}
+                    onChange={(e) => {
+                      setQuickAddHotelName(e.target.value);
+                      setQuickAddErrors({});
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleQuickAddSave();
+                      }
+                    }}
+                    placeholder="Enter hotel name"
+                    isInvalid={!!quickAddErrors.hotel}
+                  />
+                  <Form.Control.Feedback type="invalid">{quickAddErrors.hotel}</Form.Control.Feedback>
+                </Form.Group>
+                <Form.Group>
+                  <Form.Label>
+                    Room Type <span className="text-danger">*</span>
+                  </Form.Label>
+                  <Form.Control
+                    type="text"
+                    maxLength={255}
+                    value={quickAddRoomTypeName}
+                    onChange={(e) => {
+                      setQuickAddRoomTypeName(e.target.value);
+                      setQuickAddErrors({});
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleQuickAddSave();
+                      }
+                    }}
+                    placeholder="Enter room type"
+                    isInvalid={!!quickAddErrors.roomType}
+                  />
+                  <Form.Control.Feedback type="invalid">{quickAddErrors.roomType}</Form.Control.Feedback>
+                  <Form.Text className="text-muted">
+                    For a hotel that isn't in the hotel list. It is saved with this package rate only.
+                  </Form.Text>
+                </Form.Group>
+                {/* Rate column hidden (2026-11-27): the popup's Rate box is off, so Rate is not required.
+                <Form.Group className="mt-3">
+                  <Form.Label>
+                    Rate <span className="text-danger">*</span>
+                  </Form.Label>
+                  <Form.Control
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={quickAddRate}
+                    onChange={(e) => {
+                      setQuickAddRate(e.target.value);
+                      setQuickAddErrors({});
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleQuickAddSave();
+                      }
+                    }}
+                    placeholder="Enter rate"
+                    isInvalid={!!quickAddErrors.rate}
+                  />
+                  <Form.Control.Feedback type="invalid">{quickAddErrors.rate}</Form.Control.Feedback>
+                  <Form.Text className="text-muted">
+                    The rate is the total booking amount for this hotel.
+                  </Form.Text>
+                </Form.Group>
+                */}
+              </Form>
+            </Modal.Body>
+            <Modal.Footer>
+              <Button variant="secondary" onClick={closeQuickAdd}>
+                Cancel
+              </Button>
+              <Button variant="primary" onClick={handleQuickAddSave}>
+                {quickAdd?.rowIndex != null ? "Update" : "Add"}
+              </Button>
             </Modal.Footer>
           </Modal>
 

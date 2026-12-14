@@ -17,15 +17,22 @@ import {
   FaEye,
   FaInbox,
   FaUser,
+  FaArrowLeft,
 } from "react-icons/fa";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
+import RoomCountSummary from "../../components/RoomCountSummary";
+import { getPaginationItems } from "../../utils/paginationItems";
 import toast from "react-hot-toast";
+import { useFeatureFlag } from "../../config/FeatureFlagsContext";
+import { canSeeSupplierNames } from "../booking/packagebooking/supplierHotels";
 // Shared "hotel booking list" look (Lexend, red/white theme, table/card/
 // pagination styling). Same skin the /booking-details/hotel-booking-list,
 // long-stay, and last-minute lists use — the four pages line up visually.
 import "../../styles/HotelBookingListModern.css";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import { getCurrentActiveRole } from "../../utils/authSession";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 
@@ -38,6 +45,7 @@ const COLUMN_WIDTHS = {
   bookingCode: "100px",
   bookDate: "95px",
   bookingDetails: "240px",
+  noOfRooms: "110px",
   deadlineDate: "110px",
   paymentMode: "140px",
   status: "110px",
@@ -191,18 +199,26 @@ const StatusPill = ({ meta, raw }) => {
   );
 };
 
+// Page size asked of the API while a browser-side filter is on, so the filter
+// runs over every booking instead of one server page — same value the hotel,
+// senior-citizen and student lists use.
+const SEARCH_ALL_PAGE_SIZE = 10000;
+
 const PackageBookingList = () => {
   const navigate = useNavigate();
   const [bookings, setBookings] = useState([]);
   const [role, setRole] = useState(() => {
-    return localStorage.getItem("currentActiveRole")?.toLowerCase() || null;
+    return sessionStorage.getItem("currentActiveRole")?.toLowerCase() || null;
   });
   const [userId, setUserId] = useState(() => {
-    const stored = localStorage.getItem("userId");
+    const stored = sessionStorage.getItem("userId");
     return (stored && stored !== "null") ? stored : null;
   });
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState("all");
+  // Backend switch package.admin-confirmation.enabled: admins get an
+  // "Awaiting confirmation" booking type. Off by default.
+  const adminConfirmation = !!useFeatureFlag("packageAdminConfirmation");
   const [search, setSearch] = useState("");
   const [perPage, setPerPage] = useState(10);
   const [page, setPage] = useState(1);
@@ -219,6 +235,20 @@ const PackageBookingList = () => {
   const [serverPaginated, setServerPaginated] = useState(false);
   const [serverTotalElements, setServerTotalElements] = useState(0);
   const [serverTotalPages, setServerTotalPages] = useState(0);
+
+  // Search, Travel Date and the ReConfirmed / Confirmed booking types are
+  // applied in the browser. While any of them is on, ask the API for every
+  // booking (one big page) and page the filtered rows here; otherwise the
+  // filter only sees the 10 rows of the current server page while the footer
+  // still shows the server's totals ("Showing 1 to 10 of 128" with 1 row).
+  // With no such filter the API pages as before.
+  const clientFilterActive =
+    !!search.trim() ||
+    !!travelDateFilter ||
+    status === "reconfirmed" ||
+    status === "confirmed";
+  const serverPage = clientFilterActive ? 0 : page - 1;
+  const serverLimit = clientFilterActive ? SEARCH_ALL_PAGE_SIZE : perPage;
 
   const months = [
     "January", "February", "March", "April", "May", "June",
@@ -246,8 +276,8 @@ const PackageBookingList = () => {
       setLoading(true);
 
       const params = {
-        page: page - 1,
-        limit: perPage
+        page: serverPage,
+        limit: serverLimit,
       };
 
       // Role-based filtering
@@ -266,7 +296,11 @@ const PackageBookingList = () => {
       // / completed / reconfirmed / confirmed) falls back to the active-
       // bookings endpoint — ReConfirmed / Confirmed then narrow client-side.
       let endpoint;
-      if (status === "all") {
+      if (status === "awaiting") {
+        // Admin confirmation queue: paid bookings no admin has confirmed or
+        // rejected yet (only offered while packageAdminConfirmation is on).
+        endpoint = "/api/v1/package-booking/fulfilment/pending";
+      } else if (status === "all") {
         endpoint = "/api/v1/package-booking/all";
       } else if (status === "cancelled") {
         endpoint = "/api/v1/package-booking/cancelled";
@@ -315,16 +349,16 @@ const PackageBookingList = () => {
     } finally {
       setLoading(false);
     }
-  }, [status, page, perPage, role, userId, selectedMonth, selectedYear]);
+  }, [status, serverPage, serverLimit, perPage, role, userId, selectedMonth, selectedYear]);
 
   // Handle role sync if it's missing from localStorage initially
   useEffect(() => {
-    const storedRole = localStorage.getItem("currentActiveRole")?.toLowerCase();
+    const storedRole = sessionStorage.getItem("currentActiveRole")?.toLowerCase();
     if (storedRole && storedRole !== role) {
       setRole(storedRole);
     } else if (!storedRole) {
       // Fallback to userRole if currentActiveRole is missing
-      const userRoles = (localStorage.getItem("userRole") || "").toLowerCase().split(",");
+      const userRoles = (sessionStorage.getItem("userRole") || "").toLowerCase().split(",");
       if (userRoles.includes("agent")) setRole("agent");
       else if (userRoles.includes("staff")) setRole("staff");
       else if (userRoles.includes("admin")) setRole("admin");
@@ -337,7 +371,7 @@ const PackageBookingList = () => {
       // Don't fetch if we already have a valid userId
       if (userId && userId !== "null") return;
       
-      const userName = localStorage.getItem("UserName") || sessionStorage.getItem("UserName");
+      const userName = sessionStorage.getItem("UserName");
       if (!userName) return;
 
       try {
@@ -345,7 +379,7 @@ const PackageBookingList = () => {
         if (response.data && response.data.id) {
           const id = String(response.data.id);
           setUserId(id);
-          localStorage.setItem("userId", id);
+          sessionStorage.setItem("userId", id);
         }
       } catch (error) {
         console.error("Error fetching user profile for ID:", error);
@@ -399,24 +433,30 @@ const PackageBookingList = () => {
     }
 
     return filtered;
-  }, [allBookings, search, travelDateFilter, role]);
+  }, [allBookings, status, search, travelDateFilter, role]);
 
-  // Paginate filtered bookings. When the backend already paginated (Page
-  // response) skip the local slice — `filteredBookings` is already the
-  // current page; slicing again would empty out pages 2+.
+  // The server's paging (Page response, no browser-side filter on) is used
+  // as-is; otherwise — a plain List response, or every booking loaded for a
+  // browser-side filter — page the filtered rows here.
+  const useServerPaging = serverPaginated && !clientFilterActive;
+
+  // Paginate filtered bookings. With server paging `filteredBookings` is
+  // already the current page; slicing by page again would empty out pages
+  // 2+. The slice to perPage there only guards the moment right after a
+  // filter is cleared, before the reload replaces the full list.
   const paginatedBookings = useMemo(() => {
-    if (serverPaginated) return filteredBookings;
+    if (useServerPaging) return filteredBookings.slice(0, perPage);
     const startIndex = (page - 1) * perPage;
     const endIndex = startIndex + perPage;
     return filteredBookings.slice(startIndex, endIndex);
-  }, [filteredBookings, page, perPage, serverPaginated]);
+  }, [filteredBookings, page, perPage, useServerPaging]);
 
-  // Pagination totals: prefer server values for Page responses, fall back to
-  // the local filtered count for List responses.
-  const totalElements = serverPaginated
+  // Pagination totals: server values with server paging, otherwise the
+  // filtered count.
+  const totalElements = useServerPaging
     ? serverTotalElements
     : filteredBookings.length;
-  const totalPages = serverPaginated
+  const totalPages = useServerPaging
     ? Math.max(1, serverTotalPages)
     : Math.max(1, Math.ceil(filteredBookings.length / perPage));
 
@@ -498,6 +538,18 @@ const PackageBookingList = () => {
               paddingRight: "0.5rem",
             }}
           >
+            {/* Back to the signed-in user's dashboard — top-left, above the header row */}
+            <div className="mb-3">
+              <Button
+                variant="outline-secondary"
+                onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+                className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+              >
+                <FaArrowLeft />
+                Back
+              </Button>
+            </div>
+
             <div className="d-flex justify-content-between align-items-end mb-3 hbl-header">
               <div className="hbl-header-left">
                 <h3 className="fw-bold text-dark mb-2">Package Booking</h3>
@@ -605,6 +657,9 @@ const PackageBookingList = () => {
                           <option value="reconfirmed">ReConfirmed</option>
                           <option value="confirmed">Confirmed</option>
                           <option value="cancelled">Cancelled</option>
+                          {adminConfirmation && canSeeSupplierNames() && (
+                            <option value="awaiting">Awaiting confirmation</option>
+                          )}
                         </Form.Select>
                       </Col>
                       <Col xs={12} md={6} lg={4} xl={3}>
@@ -626,8 +681,26 @@ const PackageBookingList = () => {
                           <Button
                             variant="outline-secondary"
                             size="sm"
-                            onClick={() => setTravelDateFilter("")}
-                            disabled={!travelDateFilter}
+                            // Resets every filter. The list is NOT emptied
+                            // here: leaving the filters reloads it on its own
+                            // (the request's page size / params change), and
+                            // when nothing would change emptying it left the
+                            // table blank with no reload.
+                            onClick={() => {
+                              setTravelDateFilter("");
+                              setSearch("");
+                              setSelectedMonth("");
+                              setSelectedYear("");
+                              setStatus("all");
+                              setPage(1);
+                            }}
+                            disabled={
+                              !travelDateFilter &&
+                              !search &&
+                              !selectedMonth &&
+                              !selectedYear &&
+                              status === "all"
+                            }
                             aria-label="Clear travel date filter"
                             style={{
                               fontSize: "0.85rem",
@@ -723,6 +796,9 @@ const PackageBookingList = () => {
                             <th style={{ ...baseHeaderStyle, width: COLUMN_WIDTHS.bookingDetails }}>
                               Booking Details
                             </th>
+                            <th style={{ ...baseHeaderStyle, textAlign: "center", width: COLUMN_WIDTHS.noOfRooms }}>
+                              No. of Rooms
+                            </th>
                             <th style={{ ...baseHeaderStyle, textAlign: "center", width: COLUMN_WIDTHS.deadlineDate }}>
                               Deadline Date
                             </th>
@@ -802,6 +878,22 @@ const PackageBookingList = () => {
                                       </span>
                                     )}
                                   </div>
+                                </td>
+                                {/* No. of Rooms — same cell as the hotel booking
+                                    list: the total ("1 Room") with the room type
+                                    beneath it ("1 × Deluxe Room"). Shows "-"
+                                    when the booking has no hotel room. */}
+                                <td
+                                  style={{
+                                    ...baseCellStyle,
+                                    textAlign: "center",
+                                    width: COLUMN_WIDTHS.noOfRooms,
+                                  }}
+                                >
+                                  <RoomCountSummary
+                                    total={b.totalRooms}
+                                    lines={b.roomSummary}
+                                  />
                                 </td>
                                 <td
                                   className="text-muted"
@@ -921,20 +1013,23 @@ const PackageBookingList = () => {
                           opacity: page === 1 ? 0.5 : 1,
                         }}
                       />
-                      {Array.from({ length: totalPages }, (_, i) => i + 1).map(
-                        (pageNumber) => (
+                      {/* First 3 … current ±1 … last 3 — shared helper. */}
+                      {getPaginationItems(totalPages, page).map((item) =>
+                        typeof item === "number" ? (
                           <Pagination.Item
-                            key={pageNumber}
-                            active={page === pageNumber}
-                            onClick={() => handlePageChange(pageNumber)}
+                            key={item}
+                            active={page === item}
+                            onClick={() => handlePageChange(item)}
                             style={{
                               cursor: "pointer",
                               minWidth: "38px",
                               textAlign: "center",
                             }}
                           >
-                            {pageNumber}
+                            {item}
                           </Pagination.Item>
+                        ) : (
+                          <Pagination.Ellipsis key={item} disabled />
                         ),
                       )}
                       <Pagination.Next

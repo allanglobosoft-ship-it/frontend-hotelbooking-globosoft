@@ -46,8 +46,8 @@ const SearchableSelect = ({ label, name, value, options, onChange, placeholder, 
   return (
     <Form.Group className="mb-3" ref={dropdownRef}>
       <Form.Label className="small fw-bold">
-        {required && <span className="text-danger">* </span>}
         {label}
+        {required && <span className="text-danger"> *</span>}
       </Form.Label>
       <div className="position-relative">
         <div
@@ -75,11 +75,8 @@ const SearchableSelect = ({ label, name, value, options, onChange, placeholder, 
               : (placeholder || "SELECT")}
           </span>
         </div>
-        {error && (
-          <div className="invalid-feedback d-block" style={{ fontSize: "0.7rem" }}>
-            {error}
-          </div>
-        )}
+        {/* Same size as the other fields' messages (Form.Control.Feedback). */}
+        {error && <div className="invalid-feedback d-block">{error}</div>}
         {isOpen && !disabled && (
           <div
             className="position-absolute w-100 bg-white shadow-lg rounded-2 border mt-1"
@@ -148,6 +145,14 @@ const sortMarkupTypesByPercentage = (items = []) => {
   });
 };
 
+// The Login Details modal only offers the SUB_USER role (see the dropdown
+// below). Match it tolerantly — trim, upper-case, and treat spaces / hyphens
+// as underscores — so a row saved as "Sub User" or "SUB-USER" through the
+// User Roles master still resolves instead of leaving the dropdown empty.
+const normalizeRoleName = (name) =>
+  String(name || "").trim().toUpperCase().replace(/[\s-]+/g, "_");
+const isSubUserRole = (role) => normalizeRoleName(role?.roleName) === "SUB_USER";
+
 export default function SubUser() {
   const [items, setItems] = useState([]);
   const [showModal, setShowModal] = useState(false);
@@ -172,6 +177,8 @@ export default function SubUser() {
   const [isLoading, setIsLoading] = useState(false);
   const [validationErrors, setValidationErrors] = useState({});
   const [searchTerm, setSearchTerm] = useState("");
+  // Sub User Name column sort: "asc" = A→Z (default), "desc" = Z→A.
+  const [nameSortDir, setNameSortDir] = useState("asc");
   // Master lookups for the Country → City dropdowns. ("City" maps to the
   // province/state master — the place level isn't captured for sub-users.)
   const [countries, setCountries] = useState([]);
@@ -190,7 +197,7 @@ export default function SubUser() {
   // is stored as "prefix.mainAgent" (same convention as sub-agents) and the
   // account is created via /auth/register with subUser:true so the backend
   // resolves the credentials email from the sub_user table.
-  const mainAgentName = localStorage.getItem("UserName") || "";
+  const mainAgentName = sessionStorage.getItem("UserName") || "";
   const [rolesList, setRolesList] = useState([]);
   const [loginTarget, setLoginTarget] = useState(null);
   const [showLoginModal, setShowLoginModal] = useState(false);
@@ -255,6 +262,8 @@ export default function SubUser() {
       errors.email = "Email is invalid";
     }
     if (!formData.mobileNumber.trim()) errors.mobileNumber = "Mobile Number is required";
+    if (!formData.countryId) errors.countryId = "Country is required";
+    if (!formData.provinceId) errors.provinceId = "City is required";
     if (!formData.address.trim()) errors.address = "Address is required";
     // Markup config — mirrors sub-agent validation
     // (SubAgent.jsx: markup + status required, currency optional).
@@ -315,7 +324,20 @@ export default function SubUser() {
       fetchSubUsers();
       closeModal();
     } catch (error) {
-      toast.error(editing ? "Failed to update sub user" : "Failed to create sub user");
+      // Surface the backend's actual reason instead of a generic message.
+      // The sub-user service now throws an operator-friendly message for
+      // the "main agent could not be resolved" case (previously
+      // masked as a plain RuntimeException that reached the FE as a bare
+      // 500 with no body); this lets the caller act on it.
+      const serverMsg =
+        error?.response?.data?.message ||
+        error?.response?.data?.error ||
+        (typeof error?.response?.data === "string" ? error.response.data : "") ||
+        error?.message;
+      const fallback = editing
+        ? "Failed to update sub user"
+        : "Failed to create sub user";
+      toast.error(serverMsg || fallback);
     } finally {
       setIsLoading(false);
     }
@@ -338,8 +360,17 @@ export default function SubUser() {
             toast.success("Sub User deleted successfully");
             fetchSubUsers();
           })
-          .catch(() => {
-            toast.error("Failed to delete sub user");
+          .catch((err) => {
+            // Postgres rejects hard-delete on rows referenced by
+            // bookings, credit history, etc. Surface the backend's
+            // reason so the operator knows to fall back to the
+            // Active/Inactive toggle instead.
+            const serverMsg =
+              err?.response?.data?.message ||
+              err?.response?.data?.error ||
+              (typeof err?.response?.data === "string" ? err.response.data : "") ||
+              err?.message;
+            toast.error(serverMsg || "Failed to delete sub user");
           });
       }
     });
@@ -364,12 +395,18 @@ export default function SubUser() {
     setShowPassword(false);
     setShowRePassword(false);
 
+    // The roles master is normally loaded on mount, but if that request
+    // failed (or hasn't finished yet) the modal would open with an empty
+    // dropdown and no AGENT id for the lookup below — retry here so a single
+    // failed mount fetch doesn't block issuing credentials for the session.
+    const roles = await ensureRolesLoaded();
+
     try {
       // Scope the "already registered?" check to the AGENT user type so
       // entities of other types sharing the same numeric id don't resolve to
       // this sub-user's account (backend keys user_accounts by user_id +
       // user_type_id).
-      const agentRole = rolesList.find((r) => r.roleName === "AGENT");
+      const agentRole = roles.find((r) => r.roleName === "AGENT");
       // subUserType=SUB_USER keeps this from returning a MAIN-agent /
       // SUB_AGENT row that happens to share the same numeric id.
       const checkUrl = agentRole
@@ -397,7 +434,8 @@ export default function SubUser() {
 
     if (!loginFormData.username.trim()) { errors.username = "Username is required"; isValid = false; }
     if (!loginFormData.password) { errors.password = "Password is required"; isValid = false; }
-    if (loginFormData.password !== loginFormData.repassword) { errors.repassword = "Passwords do not match"; isValid = false; }
+    if (!loginFormData.repassword) { errors.repassword = "Confirm Password is required"; isValid = false; }
+    else if (loginFormData.password !== loginFormData.repassword) { errors.repassword = "Passwords do not match"; isValid = false; }
     if (loginFormData.userroles.length === 0) { errors.userroles = "At least one user role is required"; isValid = false; }
 
     setLoginErrors(errors);
@@ -532,10 +570,24 @@ export default function SubUser() {
     }
   };
 
+  // Returns the roles master, re-fetching it when the mount-time load left
+  // it empty. Keeps state in sync so the dropdown re-renders with the list.
+  const ensureRolesLoaded = async () => {
+    if (rolesList.length > 0) return rolesList;
+    try {
+      const res = await axiosInstance.get("/api/userRoles");
+      const list = Array.isArray(res.data) ? res.data : [];
+      setRolesList(list);
+      return list;
+    } catch (err) {
+      return rolesList;
+    }
+  };
+
   const resolveSubAgentCurrency = async () => {
     try {
       const uname =
-        localStorage.getItem("UserName") || sessionStorage.getItem("UserName");
+        sessionStorage.getItem("UserName");
       if (!uname) return;
       const prof = await axiosInstance.get(`/api/personalProfile/${uname}`);
       const agentId = prof?.data?.id;
@@ -568,11 +620,26 @@ export default function SubUser() {
     fetchProvinces(formData.countryId);
   }, [formData.countryId]);
 
-  const filteredItems = items.filter((item) =>
-    item.agentName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    item.email?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    item.mobileNumber?.includes(searchTerm)
-  );
+  // Only the SUB_USER role is offered in the Login Details modal.
+  const selectableRoles = rolesList.filter(isSubUserRole);
+
+  // Sorted by Sub User Name (agentName), case-insensitive. `numeric` keeps
+  // "AG22" before "AG112"; id breaks ties so equal names keep a stable order.
+  const filteredItems = items
+    .filter((item) =>
+      item.agentName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      item.email?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      item.mobileNumber?.includes(searchTerm)
+    )
+    .sort((a, b) => {
+      const byName = String(a.agentName || "").localeCompare(
+        String(b.agentName || ""),
+        undefined,
+        { sensitivity: "base", numeric: true }
+      );
+      const result = byName !== 0 ? byName : (a.id ?? 0) - (b.id ?? 0);
+      return nameSortDir === "asc" ? result : -result;
+    });
 
   const subAgentCurrencyLabel = () => {
     if (!subAgentCurrency) return "Not configured";
@@ -611,7 +678,33 @@ export default function SubUser() {
                 <thead className="bg-light">
                   <tr>
                     <th className="ps-4">S/N</th>
-                    <th>Sub User Name</th>
+                    <th
+                      role="button"
+                      tabIndex={0}
+                      aria-sort={nameSortDir === "asc" ? "ascending" : "descending"}
+                      style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
+                      onClick={() =>
+                        setNameSortDir((dir) => (dir === "asc" ? "desc" : "asc"))
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          e.currentTarget.click();
+                        }
+                      }}
+                      title={
+                        nameSortDir === "asc"
+                          ? "Sorted A to Z — click to sort Z to A"
+                          : "Sorted Z to A — click to sort A to Z"
+                      }
+                    >
+                      <span className="d-inline-flex align-items-center gap-1">
+                        Sub User Name
+                        <span aria-hidden="true">
+                          {nameSortDir === "asc" ? "▲" : "▼"}
+                        </span>
+                      </span>
+                    </th>
                     <th>Email</th>
                     <th>Mobile</th>
                     <th>Country</th>
@@ -677,7 +770,15 @@ export default function SubUser() {
                             >
                               <FaEdit /> Edit
                             </Button>
-                            {/* Delete hidden per request — kept for easy restore.
+                            {/* Delete — permanently removes the sub-user
+                                row. The existing handleDelete() function
+                                fires a Swal confirmation and calls
+                                DELETE /api/sub-user/{id}. Prefer the
+                                Active/Inactive toggle above (Status
+                                column) whenever the sub-user has bookings
+                                or credit history — the DB refuses
+                                hard-delete on rows with linked records,
+                                and the handler shows the error via toast. */}
                             <Button
                               variant="outline-danger"
                               size="sm"
@@ -686,7 +787,6 @@ export default function SubUser() {
                             >
                               <FaTrash /> Delete
                             </Button>
-                            */}
                           </div>
                         </td>
                       </tr>
@@ -714,7 +814,9 @@ export default function SubUser() {
                 <div className="row">
                   <div className="col-md-6 mb-3">
                     <Form.Group>
-                      <Form.Label className="small fw-bold">Agent Name</Form.Label>
+                      <Form.Label className="small fw-bold">
+                        Agent Name <span className="text-danger">*</span>
+                      </Form.Label>
                       <Form.Control
                         type="text"
                         placeholder="Enter agent name"
@@ -727,7 +829,9 @@ export default function SubUser() {
                   </div>
                   <div className="col-md-6 mb-3">
                     <Form.Group>
-                      <Form.Label className="small fw-bold">Email Address</Form.Label>
+                      <Form.Label className="small fw-bold">
+                        Email Address <span className="text-danger">*</span>
+                      </Form.Label>
                       <Form.Control
                         type="email"
                         placeholder="Enter email"
@@ -740,7 +844,9 @@ export default function SubUser() {
                   </div>
                   <div className="col-md-6 mb-3">
                     <Form.Group>
-                      <Form.Label className="small fw-bold">Mobile Number</Form.Label>
+                      <Form.Label className="small fw-bold">
+                        Mobile Number <span className="text-danger">*</span>
+                      </Form.Label>
                       <Form.Control
                         type="text"
                         placeholder="Enter mobile number"
@@ -760,6 +866,8 @@ export default function SubUser() {
                       placeholder="Select country"
                       onSearch={handleCountrySearch}
                       isLoading={isDataLoading.countries}
+                      required
+                      error={validationErrors.countryId}
                       onChange={(e) =>
                         setFormData({
                           ...formData,
@@ -779,6 +887,8 @@ export default function SubUser() {
                       placeholder="Select city"
                       disabled={!formData.countryId}
                       isLoading={isDataLoading.provinces}
+                      required
+                      error={validationErrors.provinceId}
                       onChange={(e) =>
                         setFormData({ ...formData, provinceId: e.target.value })
                       }
@@ -786,7 +896,9 @@ export default function SubUser() {
                   </div>
                   <div className="col-md-12 mb-3">
                     <Form.Group>
-                      <Form.Label className="small fw-bold">Address</Form.Label>
+                      <Form.Label className="small fw-bold">
+                        Address <span className="text-danger">*</span>
+                      </Form.Label>
                       <Form.Control
                         as="textarea"
                         rows={3}
@@ -805,7 +917,7 @@ export default function SubUser() {
                   <div className="col-md-4 mb-3">
                     <Form.Group>
                       <Form.Label className="small fw-bold">
-                        <span className="text-danger">* </span>Markup Type
+                        Markup Type <span className="text-danger">*</span>
                       </Form.Label>
                       <Form.Select
                         value={formData.markup}
@@ -839,7 +951,7 @@ export default function SubUser() {
                   <div className="col-md-4 mb-3">
                     <Form.Group>
                       <Form.Label className="small fw-bold">
-                        <span className="text-danger">* </span>Status
+                        Status <span className="text-danger">*</span>
                       </Form.Label>
                       <Form.Select
                         value={formData.status}
@@ -877,7 +989,9 @@ export default function SubUser() {
             <Modal.Body>
               <Form>
                 <Form.Group className="mb-3">
-                  <Form.Label>Username</Form.Label>
+                  <Form.Label>
+                    Username <span className="text-danger">*</span>
+                  </Form.Label>
                   <div className="input-group">
                     <Form.Control
                       name="login-username"
@@ -901,7 +1015,9 @@ export default function SubUser() {
                   {loginErrors.username && <div className="text-danger small mt-1">{loginErrors.username}</div>}
                 </Form.Group>
                 <Form.Group className="mb-3">
-                  <Form.Label>Password</Form.Label>
+                  <Form.Label>
+                    Password <span className="text-danger">*</span>
+                  </Form.Label>
                   <InputGroup hasValidation>
                     <Form.Control
                       type={showPassword ? "text" : "password"}
@@ -923,7 +1039,9 @@ export default function SubUser() {
                   </InputGroup>
                 </Form.Group>
                 <Form.Group className="mb-3">
-                  <Form.Label>Confirm Password</Form.Label>
+                  <Form.Label>
+                    Confirm Password <span className="text-danger">*</span>
+                  </Form.Label>
                   <InputGroup hasValidation>
                     <Form.Control
                       type={showRePassword ? "text" : "password"}
@@ -945,7 +1063,9 @@ export default function SubUser() {
                   </InputGroup>
                 </Form.Group>
                 <Form.Group className="mb-3">
-                  <Form.Label>User Roles</Form.Label>
+                  <Form.Label>
+                    User Roles <span className="text-danger">*</span>
+                  </Form.Label>
                   <div className="form-control d-flex flex-wrap align-items-center" style={{ cursor: 'pointer' }} onClick={() => setShowRolesDropdown(!showRolesDropdown)}>
                     {loginFormData.userroles.length > 0 ? loginFormData.userroles.map(roleId => {
                       const role = rolesList.find(r => r.id === roleId);
@@ -968,11 +1088,23 @@ export default function SubUser() {
                       {/* Sub-user creation page — the only meaningful role
                           here is SUB_USER, so hide every other option to
                           prevent operators from picking the wrong bucket. */}
-                      {rolesList.filter(r => r.roleName === "SUB_USER").map(role => (
-                        <div key={role.id} className="p-2 cursor-pointer hover-bg-light" onClick={() => toggleRole(role.id)} onMouseEnter={e => e.target.style.backgroundColor='#f8f9fa'} onMouseLeave={e => e.target.style.backgroundColor=''}>
-                          {role.roleName}
+                      {selectableRoles.length > 0 ? (
+                        selectableRoles.map(role => (
+                          <div key={role.id} className="p-2 cursor-pointer hover-bg-light" onClick={() => toggleRole(role.id)} onMouseEnter={e => e.target.style.backgroundColor='#f8f9fa'} onMouseLeave={e => e.target.style.backgroundColor=''}>
+                            {role.roleName}
+                          </div>
+                        ))
+                      ) : (
+                        // Without this the dropdown opens as an empty strip and
+                        // looks broken. The SUB_USER row is seeded by the backend
+                        // (SubAccountRoleSeeder) but can be missing on a database
+                        // that predates it — say so instead of staying silent.
+                        <div className="p-2 text-muted small">
+                          {rolesList.length === 0
+                            ? "Could not load user roles. Close this dialog and try again."
+                            : "The SUB_USER role is not configured. Ask an administrator to add it under Manage Masters → Roles."}
                         </div>
-                      ))}
+                      )}
                     </div>
                   )}
                   {loginErrors.userroles && <div className="text-danger small">{loginErrors.userroles}</div>}

@@ -25,9 +25,28 @@ import {
   Spinner,
 } from "react-bootstrap";
 import axiosInstance from "../../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../../utils/supplierBookingAccess";
 import toast from "react-hot-toast";
 import { formatDateTime } from "../../../utils/dateUtils";
 import { createAmendmentLink } from "../../../utils/amendmentLink";
+import QuotationPdfCard from "../../../components/quotation/QuotationPdfCard";
+import RefundBadge from "../../../components/RefundBadge";
+import {
+  REFUND_FLEXIBLE,
+  REFUND_NON_REFUNDABLE,
+  refundLabelText,
+} from "../../../utils/refundLabel";
+import { sanitizeRichHtml } from "../../../utils/safeHtml";
+import { orderIdPathSegment } from "../../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../../utils/ccavenuePayment";
+import {
+  chargesFromLine,
+  isDeadlinePassed,
+  resolveInhouseDeadline,
+} from "../../../utils/rateDeadline";
 
 // Mirrors HotelBookingPage — the sole online-payment gateway surfaced when
 // the agent's available credit falls short of the booking amount. CCAvenue
@@ -115,7 +134,7 @@ const SPECIAL_REQUEST_OPTIONS = [
 export default function DayStayBookingPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const activeUserRole = localStorage.getItem("currentActiveRole");
+  const activeUserRole = sessionStorage.getItem("currentActiveRole");
 
   // ── Source of truth ───────────────────────────────────────────────
   // `payload` is the flattened DayStay handoff object written by
@@ -267,27 +286,25 @@ export default function DayStayBookingPage() {
     (payload?.rateRow?.nonRefundable === undefined &&
       payload?.rateRow?.refundable === false);
   // Cancellation deadline computed EXACTLY like the backend stores it:
-  //   deadline = checkInDate − maxCancellationNights, at midnight.
+  //   deadline = checkInDate − maxCancellationNights − the in-house safety day
+  // through the shared helper HotelBookingPage and the room lists use, so the
+  // date can't drift from theirs. The whole day is free until 11:59 PM UAE.
   // Null until maxCancellationNights resolves or when there's no check-in
   // date to key off. The deadline-dependent flags below fall back to
   // safe "no deadline applies" behaviour while this is null.
-  const cancellationDeadline = useMemo(() => {
-    if (maxCancellationNights == null) return null;
-    const cinRaw = payload?.checkInDate;
-    if (!cinRaw) return null;
-    const cin = new Date(cinRaw);
-    if (isNaN(cin.getTime())) return null;
-    const d = new Date(cin);
-    d.setDate(d.getDate() - maxCancellationNights);
-    d.setHours(0, 0, 0, 0);
-    return d;
-  }, [maxCancellationNights, payload]);
-  const isOutsideDeadline = useMemo(() => {
-    if (!cancellationDeadline) return false;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return today > cancellationDeadline;
-  }, [cancellationDeadline]);
+  const cancellationDeadline = useMemo(
+    () => resolveInhouseDeadline(payload?.checkInDate, maxCancellationNights),
+    [maxCancellationNights, payload],
+  );
+  // Judged on the UAE date, not this computer's, like the server does. Not
+  // memoised, so a page left open over midnight (UAE) notices.
+  const isOutsideDeadline = isDeadlinePassed(cancellationDeadline);
+  // Policy popup: "From 9th Jun 2027, cancellation charges will be applied" —
+  // the day after cancellationDeadline, the deadline this page shows. Null for
+  // a non-refundable rate (charged from booking) or with no deadline.
+  const policyChargesFromLine = isNonRefundableRate
+    ? null
+    : chargesFromLine(cancellationDeadline);
 
   // ── Payment-mode scenario derivation (mirrors HotelBookingPage) ────────
   // bookingSellingPrice = the AED total the agent owes for this booking
@@ -453,7 +470,7 @@ export default function DayStayBookingPage() {
         setIsFinalizingPayment(true);
         setIsSubmitting(true);
         const response = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize-daystay/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize-daystay/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         const bookingResponse = response.data;
         const responseId = Number(bookingResponse?.id);
@@ -507,28 +524,20 @@ export default function DayStayBookingPage() {
 
     // CC Avenue path — verify server-side, then let the backend finalize.
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        sessionStorage.removeItem("dayStayPendingCreatePayload");
-        return;
-      }
-      try {
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
-        );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+      // Confirm the payment with the backend first. A "verifying" return
+      // (bank said paid, CC Avenue's status API not yet) is waited for
+      // instead of being shown as "Payment was not completed".
+      // Buttons stay disabled while the payment is being verified.
+      setIsSubmitting(true);
+      const outcome = await confirmCCAvenuePayment(
+        ccavenueOrderId,
+        ccavenueStatus,
+      );
+      if (outcome !== CCAVENUE_OUTCOME.PAID) {
+        setIsSubmitting(false);
+        if (outcome === CCAVENUE_OUTCOME.NOT_PAID) {
           sessionStorage.removeItem("dayStayPendingCreatePayload");
-          return;
         }
-      } catch (err) {
-        console.error("Could not verify CC Avenue payment status:", err);
-        toast.error(
-          "Could not verify payment status. Please contact support if you were charged.",
-        );
         return;
       }
       // Payment is confirmed — ask the backend to create the booking from
@@ -590,18 +599,6 @@ export default function DayStayBookingPage() {
     }
   }, [payload, bookingConfirmation, showVoucherChoice, voucherChoiceMade]);
 
-  // Refund status badge — same as HotelBookingPage.
-  const getRefundStatusBadge = (refundStatus) => {
-    switch (refundStatus) {
-      case "FLEXIBLE":
-        return <Badge bg="success">Flexible</Badge>;
-      case "NON REFUNDABLE":
-        return <Badge bg="danger">Non-Refundable</Badge>;
-      default:
-        return <Badge bg="secondary">{refundStatus}</Badge>;
-    }
-  };
-
   // ── Data load — sessionStorage.dayStayBookingPayload ───────────────
   useEffect(() => {
     const raw = sessionStorage.getItem("dayStayBookingPayload");
@@ -641,7 +638,17 @@ export default function DayStayBookingPage() {
         "Day Stay Room";
       const mealPlanLabel =
         rateRow.mealPlan || rateRow.roomTypeName || "Room Only";
-      const nonRefundable = rateRow.refundable === false;
+      // Day Stay non-refundable save (2026-12-04): the rate row from
+      // /api/day-stay-contract/rooms-search carries only `nonRefundable`
+      // (RateOptionResponse has no `refundable`), so the old test was never
+      // true and every room was saved as Flexible — the booking then showed
+      // "Refundable until this date" and the cancel refunded it. Same rule as
+      // isNonRefundableRate above; `refundable === false` stays as the
+      // fallback for the room list's client-side transform.
+      // Old line: const nonRefundable = rateRow.refundable === false;
+      const nonRefundable =
+        rateRow.nonRefundable === true ||
+        (rateRow.nonRefundable === undefined && rateRow.refundable === false);
       const perRoomRate = Number(
         p.dayStayRate ??
           p.perRoomRate ??
@@ -704,8 +711,10 @@ export default function DayStayBookingPage() {
   }, []);
 
   // ── Max cancellation nights — same endpoint HotelBookingPage uses.
-  // Deadline = checkInDate − maxCancellationNights (see the memo above),
-  // matching what the backend stores and what the Booking List shows.
+  // Deadline = checkInDate − maxCancellationNights − the safety day (see the
+  // memo above), matching what the backend stores and what the Booking List
+  // shows. checkIn picks the hotel policy that is valid on the stay date;
+  // without it the endpoint mixes the nights of every live policy.
   useEffect(() => {
     const hotelId = payload?.hotelId;
     if (!hotelId) {
@@ -714,7 +723,9 @@ export default function DayStayBookingPage() {
     }
     let cancelled = false;
     axiosInstance
-      .get(`/api/hotels/${hotelId}/max-cancellation-nights`)
+      .get(`/api/hotels/${hotelId}/max-cancellation-nights`, {
+        params: { checkIn: payload?.checkInDate },
+      })
       .then((res) => {
         if (cancelled) return;
         const n = Number(res?.data);
@@ -1004,8 +1015,8 @@ export default function DayStayBookingPage() {
           : [],
 
         // deadlineDate — same shape as HotelBookingPage
-        //   deadlineDate = checkInDate − maxCancellationNights, midnight,
-        // formatted as a LocalDateTime string. Backend re-derives the
+        //   deadlineDate = checkInDate − maxCancellationNights − the safety
+        // day, formatted as a LocalDateTime string. Backend re-derives the
         // authoritative value on create; we send the matching computed
         // value so the payload is consistent with what's stored.
         deadlineDate: cancellationDeadline
@@ -1123,6 +1134,8 @@ export default function DayStayBookingPage() {
   // the insufficient-credit branch that opens the online-payment modal.
   const confirmBooking = async () => {
     if (!pendingPayload) return;
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     setIsSubmitting(true);
     try {
       // Credit check — same endpoint as HotelBookingPage.
@@ -1360,6 +1373,121 @@ export default function DayStayBookingPage() {
     .toString()
     .slice(0, 5);
 
+  // ── Quotation PDF ─────────────────────────────────────────────────────
+  // Quotes what this page shows: the Booking Summary (date, check-in window,
+  // guests, meal plan) and Price Details (one line per room at its rate,
+  // New Total). Cancellation wording mirrors the Policies modal.
+  const buildDayStayQuotationPayload = () => {
+    if (!payload || !rooms.length) return null;
+    const toDisplay = (aed) =>
+      Math.round((Number(aed) || 0) * displayCurrency.factor * 100) / 100;
+    const describeGuests = (r) => {
+      const adults = Number(r?.adults) || 0;
+      const children = Number(r?.children) || 0;
+      return `${adults} Adult${adults === 1 ? "" : "s"}${
+        children ? `, ${children} Child${children === 1 ? "" : "ren"}` : ""
+      }`;
+    };
+
+    const lead = rooms?.[leadIndex.roomIdx]?.guests?.[leadIndex.guestIdx];
+    const leadNames = [lead?.firstName, lead?.middleName, lead?.lastName]
+      .map((p) => (p ? String(p).trim() : ""))
+      .filter(Boolean);
+    const leadName = leadNames.length
+      ? [lead?.salutation ? String(lead.salutation).trim() : "", ...leadNames]
+          .filter(Boolean)
+          .join(" ")
+      : "";
+
+    const cancellationPolicy = [];
+    if (isNonRefundableRate) {
+      cancellationPolicy.push(
+        "Non-refundable - no refund will be provided if this booking is cancelled.",
+        "100% cancellation charges apply from the time of booking.",
+      );
+    } else {
+      if (cancellationDeadline) {
+        cancellationPolicy.push(
+          `Cancellation deadline: ${cancellationDeadline.toLocaleDateString(
+            "en-GB",
+            { day: "2-digit", month: "short", year: "numeric" },
+          )}, 02:00 PM (UAE).`,
+        );
+      }
+      (Array.isArray(payload.cancellationPolicies)
+        ? payload.cancellationPolicies
+        : []
+      )
+        .map((item) =>
+          typeof item === "string" ? item : item?.policyText || "",
+        )
+        .filter((text) => text && String(text).trim())
+        .forEach((text) => cancellationPolicy.push(String(text)));
+    }
+
+    return {
+      bookingType: "DAY_STAY",
+      agentId: Number(payload.agentId) || null,
+      currency: displayCurrency.code,
+      serviceName: payload.hotelName || "",
+      serviceSubtitle: payload.hotelAddress || "",
+      customerName: leadName || null,
+      details: [
+        {
+          label: "Check-in",
+          value: formatCheckin(payload.checkInDate, payload.checkInTime),
+        },
+        {
+          label: "Check-out",
+          value: formatCheckin(payload.checkInDate, payload.checkOutTime),
+        },
+        {
+          label: "Check-in Window",
+          value: windowStart && windowEnd ? `${windowStart} - ${windowEnd}` : "",
+        },
+        { label: "Rooms", value: String(rooms.length) },
+        {
+          label: "Guests",
+          value: rooms
+            .map((r) => `Room ${r.roomNo}: ${describeGuests(r)}`)
+            .join("\n"),
+        },
+        { label: "Meal Plan", value: rooms[0]?.mealPlan || "Room Only" },
+        {
+          label: "Star Rating",
+          value: payload.starRating ? `${payload.starRating} Star` : "",
+        },
+        {
+          label: "Room Status",
+          value:
+            payload?.rateRow?.roomStatus || rooms[0]?.roomStatus || "Available",
+        },
+        {
+          label: "Refund Status",
+          value: isNonRefundableRate ? "Non-Refundable" : "Flexible",
+        },
+      ],
+      priceItems: rooms.map((r) => ({
+        description: `Room ${r.roomNo} - ${r.roomCategory || "Room"}`,
+        details: [r.mealPlan, describeGuests(r), "Day stay"]
+          .filter(Boolean)
+          .join(", "),
+        amount: toDisplay(r.rate),
+      })),
+      totalAmount: toDisplay(totalPayable),
+      cancellationPolicy,
+      notes: (Array.isArray(payload.termsAndConditions)
+        ? payload.termsAndConditions
+        : []
+      )
+        .map((item) =>
+          typeof item === "string" ? item : item?.description || item?.text || "",
+        )
+        .filter((text) => text && String(text).trim())
+        .map((text) => String(text)),
+    };
+  };
+
   return (
     <div className="min-vh-100 bg-light d-flex flex-column hotel-booking-container">
       <TopBar />
@@ -1433,7 +1561,7 @@ export default function DayStayBookingPage() {
                                     month: "short",
                                     year: "numeric",
                                   },
-                                )}, 02:00 PM (UAE)`
+                                )}, 11:59 PM (UAE)`
                               : null;
                           return (
                           <Accordion.Item
@@ -1782,11 +1910,9 @@ export default function DayStayBookingPage() {
                               </span>
                             ) : null}
                             <Badge bg="info">Day Stay</Badge>
-                            {getRefundStatusBadge(
-                              isNonRefundableRate
-                                ? "NON REFUNDABLE"
-                                : "FLEXIBLE",
-                            )}
+                            <RefundBadge
+                              label={isNonRefundableRate ? REFUND_NON_REFUNDABLE : REFUND_FLEXIBLE}
+                            />
                             {isOnRequestRate && (
                               <Badge bg="warning" text="dark">
                                 On Request
@@ -1914,6 +2040,10 @@ export default function DayStayBookingPage() {
                       </Card.Body>
                     </Card>
 
+                    {/* Quotation — under the Price Details it quotes, above
+                        the booking decision and Confirm Booking. */}
+                    <QuotationPdfCard buildPayload={buildDayStayQuotationPayload} />
+
                     {/* Voucher choice card — same UX + copy as
                         HotelBookingPage. Only visible for a refundable
                         rate whose deadline is upcoming; hidden for
@@ -2032,13 +2162,20 @@ export default function DayStayBookingPage() {
                         <h6 className="policy-section-title">
                           Cancellation Policy
                         </h6>
+                        {policyChargesFromLine && (
+                          <div className="policy-item">
+                            <div className="policy-text">
+                              {policyChargesFromLine}
+                            </div>
+                          </div>
+                        )}
                         {isNonRefundableRate ? (
                           <div className="policy-item">
                             <div
                               className="policy-text fw-bold"
                               style={{ color: "#dc2626" }}
                             >
-                              Non-refundable
+                              {refundLabelText(REFUND_NON_REFUNDABLE)}
                             </div>
                             <div className="policy-text">
                               No refund will be provided if this booking is
@@ -2062,11 +2199,11 @@ export default function DayStayBookingPage() {
                               </div>
                             </div>
                           ))
-                        ) : (
+                        ) : !policyChargesFromLine ? (
                           <div className="policy-empty">
                             No cancellation policy specified.
                           </div>
-                        )}
+                        ) : null}
                       </section>
 
                       {/* Amendment Policy — hotel-level, lazily fetched. */}
@@ -2148,7 +2285,7 @@ export default function DayStayBookingPage() {
                           <div
                             className="terms-content"
                             dangerouslySetInnerHTML={{
-                              __html: hotelTermsAndConditions,
+                              __html: sanitizeRichHtml(hotelTermsAndConditions),
                             }}
                           />
                         ) : (
@@ -2328,7 +2465,7 @@ export default function DayStayBookingPage() {
                                 className="badge bg-danger"
                                 style={{ fontSize: "0.7rem" }}
                               >
-                                Non-refundable
+                                {refundLabelText(REFUND_NON_REFUNDABLE)}
                               </span>
                             </p>
                             <p
@@ -2355,7 +2492,7 @@ export default function DayStayBookingPage() {
                                       year: "numeric",
                                     },
                                   )}
-                                  , 02:00 PM (UAE)
+                                  , 11:59 PM (UAE)
                                 </span>
                                 {isOutsideDeadline ? (
                                   <span

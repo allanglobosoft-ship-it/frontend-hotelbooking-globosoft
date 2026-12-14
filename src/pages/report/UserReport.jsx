@@ -1,18 +1,22 @@
 import React, {useState,useEffect} from "react";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
+import BackButton from "../../components/BackButton";
 import { Row, Col, Card, Form,Button,Table,Modal } from "react-bootstrap";
 import { toast } from "react-hot-toast";
 import axiosInstance from "../../components/AxiosInstance";
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { escapeHtml } from "../../utils/safeHtml";
+import { csvCell } from "../../utils/csvSafe";
 
 
 export default function UserReport() {
   // Dummy data
   const users = [];
 
-  const [reportType, setReportType] = useState("");
+  // Default to "Contract Rate" so the page opens with it selected and its data loaded
+  const [reportType, setReportType] = useState("Contract Rate");
   const [contracts, setContracts] = useState([]);
   const [specialRates, setSpecialRates] = useState([]);
   const [agents, setAgents] = useState([]);
@@ -50,7 +54,8 @@ export default function UserReport() {
       }
     }
     catch(error){
-      toast.error("Failed to send mail")
+      // Show the server's reason (e.g. not allowed, unknown option) when it gives one
+      toast.error(error?.response?.data?.message || "Failed to send mail")
     }finally{
       setIsSending(false);
     }
@@ -206,7 +211,7 @@ export default function UserReport() {
     let html = `
       <html>
         <head>
-          <title>User Report - ${reportType || 'All'}</title>
+          <title>User Report - ${escapeHtml(reportType || 'All')}</title>
           <style>
             body { font-family: Arial, sans-serif; margin: 20px; }
             table { width: 100%; border-collapse: collapse; }
@@ -216,7 +221,7 @@ export default function UserReport() {
           </style>
         </head>
         <body>
-          <h1>User Report - ${reportType || 'All'}</h1>
+          <h1>User Report - ${escapeHtml(reportType || 'All')}</h1>
           <table>
             <thead>
               <tr>
@@ -235,10 +240,10 @@ export default function UserReport() {
         html += `
           <tr>
             <td>${i + 1}</td>
-            <td>${c.code || 'N/A'}</td>
-            <td>${c.name || 'N/A'}</td>
-            <td>${c.createdBy || 'N/A'}</td>
-            <td>${c.modifiedBy || 'N/A'}</td>
+            <td>${escapeHtml(c.code || 'N/A')}</td>
+            <td>${escapeHtml(c.name || 'N/A')}</td>
+            <td>${escapeHtml(c.createdBy || 'N/A')}</td>
+            <td>${escapeHtml(c.modifiedBy || 'N/A')}</td>
           </tr>`;
       });
     } else if (reportType === "Special Rate") {
@@ -246,10 +251,10 @@ export default function UserReport() {
         html += `
           <tr>
             <td>${i + 1}</td>
-           <td>${s.code || 'N/A'}</td>
-            <td>${s.name || 'N/A'}</td>
-            <td>${s.createdBy || 'N/A'}</td>
-            <td>${s.modifiedBy || 'N/A'}</td>
+           <td>${escapeHtml(s.code || 'N/A')}</td>
+            <td>${escapeHtml(s.name || 'N/A')}</td>
+            <td>${escapeHtml(s.createdBy || 'N/A')}</td>
+            <td>${escapeHtml(s.modifiedBy || 'N/A')}</td>
           </tr>`;
       });
     } else if (reportType === "Promotion") {
@@ -257,10 +262,10 @@ export default function UserReport() {
         html += `
           <tr>
             <td>${i + 1}</td>
-            <td>${p.code || 'N/A'}</td>
-            <td>${p.name || 'N/A'}</td>
-            <td>${p.createdBy || 'N/A'}</td>
-            <td>${p.modifiedBy || 'N/A'}</td>
+            <td>${escapeHtml(p.code || 'N/A')}</td>
+            <td>${escapeHtml(p.name || 'N/A')}</td>
+            <td>${escapeHtml(p.createdBy || 'N/A')}</td>
+            <td>${escapeHtml(p.modifiedBy || 'N/A')}</td>
           </tr>`;
       });
       } else if (reportType === "Availability") {
@@ -268,10 +273,10 @@ export default function UserReport() {
         html += `
           <tr>
             <td>${i + 1}</td>
-            <td>${a.code || 'N/A'}</td>
-            <td>${a.name || 'N/A'}</td>
-            <td>${a.createdBy || 'N/A'}</td>
-            <td>${a.modifiedBy || 'N/A'}</td>
+            <td>${escapeHtml(a.code || 'N/A')}</td>
+            <td>${escapeHtml(a.name || 'N/A')}</td>
+            <td>${escapeHtml(a.createdBy || 'N/A')}</td>
+            <td>${escapeHtml(a.modifiedBy || 'N/A')}</td>
           </tr>`;
       });
        } else if (reportType === "Booking") {
@@ -279,10 +284,10 @@ export default function UserReport() {
         html += `
           <tr>
             <td>${i + 1}</td>
-            <td>${b.code || 'N/A'}</td>
-            <td>${b.name || 'N/A'}</td>
-            <td>${b.createdBy || 'N/A'}</td>
-            <td>${b.modifiedBy || 'N/A'}</td>
+            <td>${escapeHtml(b.code || 'N/A')}</td>
+            <td>${escapeHtml(b.name || 'N/A')}</td>
+            <td>${escapeHtml(b.createdBy || 'N/A')}</td>
+            <td>${escapeHtml(b.modifiedBy || 'N/A')}</td>
           </tr>`;
       });
     } else if (reportType === "Agent") {
@@ -290,10 +295,10 @@ export default function UserReport() {
         html += `
           <tr>
             <td>${i + 1}</td>
-           <td>${a.code || 'N/A'}</td>
-            <td>${a.name || 'N/A'}</td>
-            <td>${a.createdBy || 'N/A'}</td>
-            <td>${a.modifiedBy || 'N/A'}</td>
+           <td>${escapeHtml(a.code || 'N/A')}</td>
+            <td>${escapeHtml(a.name || 'N/A')}</td>
+            <td>${escapeHtml(a.createdBy || 'N/A')}</td>
+            <td>${escapeHtml(a.modifiedBy || 'N/A')}</td>
            
           </tr>`;
       });
@@ -302,10 +307,10 @@ export default function UserReport() {
         html += `
           <tr>
             <td>${i + 1}</td>
-           <td>${u.code || 'N/A'}</td>
-            <td>${u.name || 'N/A'}</td>
-            <td>${u.createdBy || 'N/A'}</td>
-            <td>${u.modifiedBy || 'N/A'}</td>
+           <td>${escapeHtml(u.code || 'N/A')}</td>
+            <td>${escapeHtml(u.name || 'N/A')}</td>
+            <td>${escapeHtml(u.createdBy || 'N/A')}</td>
+            <td>${escapeHtml(u.modifiedBy || 'N/A')}</td>
           </tr>`;
       });
     }
@@ -410,12 +415,8 @@ export default function UserReport() {
       return;
     }
 
-    const escapeCSV = (v) => {
-      const s = normalizeCell(v);
-      return (s.includes(',') || s.includes('\n') || s.includes('"'))
-        ? `"${s.replace(/"/g, '""')}"`
-        : s;
-    };
+    // csvCell neutralises text a spreadsheet would run as a formula.
+    const escapeCSV = (value) => csvCell(value);
 
     const headers = ['Sl.No', 'Code', 'Name', 'Created By', 'Modified By'];
     let rows = [];
@@ -504,7 +505,8 @@ export default function UserReport() {
 
         <main className="flex-grow-1 p-4" style={{ overflow: "auto" }}>
           <Card className="shadow-sm rounded-xl">
-            <Card.Header>
+            <Card.Header className="d-flex align-items-center gap-2">
+              <BackButton forceFallback fallback="/adminDashboard" />
               <span className="fw-semibold">User Report</span>
             </Card.Header>
 

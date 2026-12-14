@@ -13,9 +13,11 @@ import {
 } from "react-bootstrap";
 import { FaTicketAlt, FaCheckCircle, FaCalendarAlt, FaMapMarkerAlt, FaUsers, FaClock, FaPlus, FaRoute } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import { toast } from "react-hot-toast";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
+import QuotationPdfCard from "../../components/quotation/QuotationPdfCard";
 import "../../styles/HotelBookingPage.css";
 
 const emptyActivityPolicies = {
@@ -338,6 +340,8 @@ const ActivityBookingPage = () => {
   };
 
   const confirmBooking = async () => {
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     const { errors, hasErrors } = validateForm();
 
     if (hasErrors) {
@@ -358,7 +362,7 @@ const ActivityBookingPage = () => {
                    || localStorage.getItem("makeYourOwnPackageAgentId")
                    || "1";
 
-      const userId = sessionStorage.getItem("userId") || localStorage.getItem("userId") || "1";
+      const userId = sessionStorage.getItem("userId") || "1";
 
       // Build customerDTO from the chosen lead passenger row. Contact,
       // email, passport and LPO were dropped from the UI per spec, so
@@ -452,6 +456,87 @@ const ActivityBookingPage = () => {
       style: "currency",
       currency: "AED",
     }).format(price || 0);
+  };
+
+  // ── Quotation PDF ─────────────────────────────────────────────────────
+  // Quotes what this page shows: the Booking Summary, the selected
+  // itinerary add-ons and the Activity Fare / New Total in AED, like
+  // formatPrice. Inclusions, terms and cancellation policies are the ones
+  // this page loads for the rate. The agent is the one the search priced
+  // the activity for.
+  const buildActivityQuotationPayload = () => {
+    if (!hasValidState) return null;
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const adults = Number(searchCriteria.adults) || 0;
+    const children = Number(searchCriteria.children) || 0;
+    const ages = (searchCriteria.childAges || []).filter(
+      (a) => a !== "" && a != null,
+    );
+    const guestsText = `${adults} Adult${adults !== 1 ? "s" : ""}${
+      children
+        ? `, ${children} Child${children > 1 ? "ren" : ""}${
+            ages.length ? ` (Ages ${ages.join(", ")})` : ""
+          }`
+        : ""
+    }`;
+    const agentId =
+      (searchCriteria.agent && String(searchCriteria.agent)) ||
+      sessionStorage.getItem("makeYourOwnPackageAgentId") ||
+      localStorage.getItem("makeYourOwnPackageAgentId") ||
+      "";
+
+    const lead = guests[leadIndex] || guests[0] || {};
+    const leadNames = [lead.firstName, lead.middleName, lead.lastName]
+      .map((p) => (p ? String(p).trim() : ""))
+      .filter(Boolean);
+    const leadName = leadNames.length
+      ? [lead.salutation ? String(lead.salutation).trim() : "", ...leadNames]
+          .filter(Boolean)
+          .join(" ")
+      : "";
+
+    const chosenItineraries = selectedItineraries
+      .map((id) => itineraryList.find((item) => item.itineraryId === id))
+      .filter(Boolean);
+
+    return {
+      bookingType: "TOUR_ACTIVITY",
+      agentId: Number(agentId) || null,
+      currency: "AED",
+      serviceName: activity.activityName || "Activity",
+      serviceSubtitle: searchCriteria.destination?.label || "",
+      customerName: leadName || null,
+      details: [
+        { label: "Tour Date", value: searchCriteria.tourDate || "" },
+        { label: "Destination", value: searchCriteria.destination?.label || "" },
+        {
+          label: "Duration",
+          value: activity.duration ? `${activity.duration} hrs` : "",
+        },
+        { label: "Guests", value: guestsText },
+      ],
+      priceItems: [
+        {
+          description: activity.activityName || "Activity",
+          details: [searchCriteria.tourDate, guestsText]
+            .filter(Boolean)
+            .join(", "),
+          amount: round2(totalRate),
+        },
+      ],
+      totalAmount: round2(totalRate),
+      itineraryTitle: "Selected Itinerary",
+      itineraryDayLabel: "#",
+      itinerary: chosenItineraries.map((item, i) => ({
+        day: i + 1,
+        heading: item.itineraryHeading || "",
+        place: "",
+        activities: item.itineraryDesc || "",
+      })),
+      inclusions: activityPolicies.inclusions || [],
+      cancellationPolicy: activityPolicies.cancellations || [],
+      notes: activityPolicies.terms || [],
+    };
   };
 
   return (
@@ -772,6 +857,14 @@ const ActivityBookingPage = () => {
                       </div>
                     </Card.Body>
                   </Card>
+
+                  {/* Quotation — under the Price Details it quotes, above the
+                      Payment card and Confirm Booking. */}
+                  <QuotationPdfCard
+                    className="mb-3"
+                    buildPayload={buildActivityQuotationPayload}
+                    disabled={isSubmitting}
+                  />
 
                     {/* ── Payment Mode ─────────────────────────────── */}
                   <Card className="shadow-sm rounded-3 mb-3 border-0">

@@ -36,6 +36,7 @@ import {
 import { toast } from "react-hot-toast";
 import Swal from "sweetalert2";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 
@@ -206,6 +207,8 @@ export default function RestaurantBookingDetailView() {
 
   // ── Reconfirm / Date-change helpers (used by ReconfirmPanel) ────
   const handleReconfirm = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!booking) return;
     const conf = await Swal.fire({
       icon: "question",
@@ -229,6 +232,8 @@ export default function RestaurantBookingDetailView() {
   };
 
   const handleAcceptDateChange = async (useAlternate = false) => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!booking) return;
     try {
       await axiosInstance.post(
@@ -272,6 +277,8 @@ export default function RestaurantBookingDetailView() {
   };
 
   const handleReconfirmAndContinue = async (useAlternate = false) => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!booking) return;
     try {
       await axiosInstance.post(

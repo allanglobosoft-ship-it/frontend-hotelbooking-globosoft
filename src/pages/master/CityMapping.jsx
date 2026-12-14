@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   Card,
   Form,
@@ -8,7 +8,9 @@ import {
   Spinner,
   Row,
   Col,
+  Alert,
 } from "react-bootstrap";
+import { useLocation } from "react-router-dom";
 import toast from "react-hot-toast";
 import axiosInstance from "../../components/AxiosInstance";
 import Sidebar from "../../components/Sidebar";
@@ -16,6 +18,13 @@ import Topbar from "../../components/TopBar";
 import AsyncSelect from "react-select/async";
 import BackButton from "../../components/BackButton";
 import "../../styles/CityMapping.css";
+import AutomatedCityMappingButton from "./autocitymap/AutomatedCityMappingButton";
+
+// ATHARVA_V2 is shown as ATHARVA_V2_API, like everywhere else in the app, but
+// api_city_mapping stores it as atharva_v2: a platform whose label is not its
+// provider key is mapped here before anything is sent to the backend.
+const PLATFORM_API_PROVIDER = { ATHARVA_V2_API: "atharva_v2" };
+const apiProviderOf = (platform) => PLATFORM_API_PROVIDER[platform] || platform;
 
 const CityMapping = () => {
   const [loading, setLoading] = useState(false);
@@ -36,10 +45,22 @@ const CityMapping = () => {
     "Atharva",
     "Grn",
     "Goglobal",
+    "ATHARVA_V2_API",
   ]);
 
   // Row-wise selections and status per platform in the overview table
   const [rowState, setRowState] = useState({});
+
+  // Bulk (Auto) Mapping ▸ "Map manually" jump hook. When the user arrived
+  // here from /masters/city-mapping-bulk we get a { masterCityId, apiProvider }
+  // in the route state and pre-populate the top Country / City selects for
+  // the master city, and highlight the platform row the operator was told to
+  // fix — so they land ready to pick the supplier city and Save without
+  // hunting for the master row first.
+  const location = useLocation();
+  const [prefillBanner, setPrefillBanner] = useState(null);
+  const [highlightedPlatform, setHighlightedPlatform] = useState(null);
+  const platformRowRefs = useRef({});
 
   useEffect(() => {
     // Initialize per-platform state
@@ -55,6 +76,70 @@ const CityMapping = () => {
     setRowState(initial);
   }, []);
 
+  // Prefill from Bulk (Auto) Mapping. Runs once when the route state arrives —
+  // fetches the master city record so its country + city dropdowns show real
+  // labels (not just an ID), then highlights the target platform row.
+  // Silently no-ops when the endpoint fails so the manual page still works.
+  useEffect(() => {
+    const prefill = location.state?.prefill;
+    if (!prefill?.masterCityId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await axiosInstance.get(
+          `/api/province/${prefill.masterCityId}`,
+        );
+        if (cancelled) return;
+        const d = res?.data || {};
+        const countryLabel = d.Country || d.country || "";
+        const cityLabel = d.stateName || d.name || "";
+        if (d.countryId && countryLabel) {
+          const countryOpt = { value: d.countryId, label: countryLabel };
+          setSelectedCountryOption(countryOpt);
+          setFormData((prev) => ({
+            ...prev,
+            masterCountryId: d.countryId,
+            masterCityId: d.id,
+          }));
+        }
+        if (d.id && cityLabel) {
+          setSelectedCityOption({
+            value: d.id,
+            label: `${cityLabel}${countryLabel ? `, ${countryLabel}` : ""}`,
+          });
+        }
+        setPrefillBanner({
+          masterCityId: prefill.masterCityId,
+          masterCityLabel: cityLabel || `#${prefill.masterCityId}`,
+          apiProvider: prefill.apiProvider,
+        });
+        if (prefill.apiProvider) {
+          setHighlightedPlatform(prefill.apiProvider);
+          // Give the row a tick to mount, then scroll.
+          setTimeout(() => {
+            const el = platformRowRefs.current[prefill.apiProvider];
+            if (el && typeof el.scrollIntoView === "function") {
+              el.scrollIntoView({ behavior: "smooth", block: "center" });
+            }
+          }, 100);
+        }
+      } catch (e) {
+        // Endpoint mismatch or an ID that no longer exists — leave the page
+        // in its blank state and show a plain banner with what we know.
+        setPrefillBanner({
+          masterCityId: prefill.masterCityId,
+          masterCityLabel: `#${prefill.masterCityId}`,
+          apiProvider: prefill.apiProvider,
+          error: true,
+        });
+        if (prefill.apiProvider) setHighlightedPlatform(prefill.apiProvider);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [location.state]);
+
   const [formData, setFormData] = useState({
     masterCountryId: "",
     masterCityId: "",
@@ -62,6 +147,45 @@ const CityMapping = () => {
     apiCountryId: "",
     apiCityId: "",
   });
+
+  // A city can be mapped to several cities of one platform (Kochi to the
+  // platform's Kochi, Cochin and Ernakulam): one row each. These are the rows
+  // the chosen master city already has for the chosen platform.
+  const [existingRows, setExistingRows] = useState([]);
+  const [existingLoading, setExistingLoading] = useState(false);
+
+  const loadExistingRows = async (masterCountryId, masterCityId, platform) => {
+    if (!masterCityId || !platform) {
+      setExistingRows([]);
+      return;
+    }
+    setExistingLoading(true);
+    try {
+      const res = await axiosInstance.get("/api/cityMapping", {
+        params: {
+          apiProvider: apiProviderOf(platform).toLowerCase(),
+          countryId: masterCountryId || undefined,
+          cityId: masterCityId,
+          page: 0,
+          limit: 100,
+        },
+      });
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      setExistingRows(rows.filter((r) => !r.isDeleted));
+    } catch (e) {
+      setExistingRows([]);
+    } finally {
+      setExistingLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadExistingRows(
+      formData.masterCountryId,
+      formData.masterCityId,
+      formData.apiProvider,
+    );
+  }, [formData.masterCountryId, formData.masterCityId, formData.apiProvider]);
 
   // Generic form input handler
   const handleChange = (e) => {
@@ -116,7 +240,7 @@ const CityMapping = () => {
 
   const platformCountryApis = {
     Iwtx: {
-      countries: "api/iwtx/countrylist",
+      countries: "/api/iwtx/countrylist",
     },
     Darina: {
       countries: "/api/darina/countrylist",
@@ -125,7 +249,11 @@ const CityMapping = () => {
       countries: "/api/jumeirah/countrylist",
     },
     X3: {
-      countries: "api/iwtx/countrylist",
+      // X3 has no city master of its own — bulk-generated api_city_mapping
+      // rows use INHOUSE master ids (see X3CitySource.buildRow). The row's
+      // dropdowns therefore need to feed master ids, not IWTX ids, or the
+      // Search button would never find its own row. See ticket comments.
+      countries: "/api/country",
     },
     Ratehawk: {
       countries: "/api/ratehawk/countrylist",
@@ -139,11 +267,14 @@ const CityMapping = () => {
     Goglobal: {
       countries: "/api/goglobal/countrylist",
     },
+    ATHARVA_V2_API: {
+      countries: "/api/atharva-v2/countrylist",
+    },
   };
 
   const platformCityApis = {
     Iwtx: {
-      cities: "api/iwtx/citylist",
+      cities: "/api/iwtx/citylist",
     },
     Darina: {
       cities: "/api/darina/citylist",
@@ -152,7 +283,11 @@ const CityMapping = () => {
       cities: "/api/jumeirah/citylist",
     },
     X3: {
-      cities: "/api/iwtx/citylist",
+      // Same reason as X3 countries above — feeds master state ids so the
+      // row matches the bulk-generated api_city_mapping.api_city_id.
+      // {countryId} is substituted by loadPlatformCity from the selected
+      // country's value.
+      cities: "/api/province/getByCountryId/{countryId}",
     },
     Ratehawk: {
       cities: "/api/ratehawk/citylist",
@@ -165,6 +300,9 @@ const CityMapping = () => {
     },
     Goglobal: {
       cities: "/api/goglobal/citylist",
+    },
+    ATHARVA_V2_API: {
+      cities: "/api/atharva-v2/citylist",
     },
   };
 
@@ -195,19 +333,34 @@ const CityMapping = () => {
     if (!platform || !countryId) return [];
 
     try {
-      const apiUrl = platformCityApis[platform]?.cities;
-      if (!apiUrl) return [];
+      const apiUrlTemplate = platformCityApis[platform]?.cities;
+      if (!apiUrlTemplate) return [];
 
-      const response = await axiosInstance.get(apiUrl, {
-        params: {
-          search: inputValue,
-          countryId: countryId,
-        },
-      });
+      // Suppliers whose city list is served as a path-param endpoint use a
+      // {countryId} placeholder in the URL template (currently X3, whose
+      // dropdowns feed master state ids from /api/province/getByCountryId).
+      // For those, do NOT also pass countryId as a query param.
+      const hasCountryPlaceholder = apiUrlTemplate.includes("{countryId}");
+      const apiUrl = hasCountryPlaceholder
+        ? apiUrlTemplate.replace("{countryId}", encodeURIComponent(countryId))
+        : apiUrlTemplate;
+      const params = hasCountryPlaceholder
+        ? { search: inputValue }
+        : { search: inputValue, countryId: countryId };
+
+      const response = await axiosInstance.get(apiUrl, { params });
 
       return response.data.map((c) => ({
-        value: c.cityId || c.id,
-        label: c.cityName || c.name,
+        // stateName is set by /api/province/getByCountryId (MasterStateDTO);
+        // every other supplier response already lands via cityName or name.
+        // Atharva's list carries both our local row id (cityId) and Atharva's
+        // own city id (atharvaCityCode); the mapping must store Atharva's.
+        // cityId used to be sent, so Dubai was saved as "Little Hartley, NSW".
+        value:
+          platform === "Atharva" && c.atharvaCityCode != null
+            ? c.atharvaCityCode
+            : c.cityId || c.id,
+        label: c.cityName || c.name || c.stateName,
       }));
     } catch (error) {
       console.error("Error loading platform cities:", error);
@@ -282,7 +435,7 @@ const CityMapping = () => {
 
     try {
       let searchReq = {
-        apiProvider: platform.toLowerCase(),
+        apiProvider: apiProviderOf(platform).toLowerCase(),
         apiCountryId,
         apiCityId,
       };
@@ -342,24 +495,38 @@ const CityMapping = () => {
       toast.error("⚠ Please fill all required fields");
       return;
     }
+    // Without the supplier's own country / city the server used to store
+    // our in-house ids as supplier ids (now it refuses with a 400).
+    if (!formData.apiCountryId || !formData.apiCityId) {
+      toast.error("⚠ Please select the platform country and city to map to");
+      return;
+    }
 
     try {
-      const res = await axiosInstance.post("/api/cityMapping/save", formData);
-      setMappings((prev) => [...prev, res.data]);
-      toast.success("Mapping added successfully ✅");
-
-      // Reset form
-      setFormData({
-        masterCountryId: "",
-        masterCityId: "",
-        apiProvider: "",
-        apiCountryId: "",
-        apiCityId: "",
+      const res = await axiosInstance.post("/api/cityMapping/save", {
+        ...formData,
+        apiProvider: apiProviderOf(formData.apiProvider),
       });
-      setSelectedCountryOption(null);
-      setSelectedCityOption(null);
+      setMappings((prev) => [...prev, res.data]);
+      toast.success(
+        "Mapping added ✅ — pick another platform city to map this city to more than one",
+      );
+
+      // Only the platform city is cleared: the master city, platform and
+      // platform country stay, so the next platform city of the same city
+      // (Kochi: Kochi, then Cochin, then Ernakulam) can be added straight away.
+      setFormData((prev) => ({ ...prev, apiCityId: "" }));
+      setSelectedPlatformCityOption(null);
+      loadExistingRows(
+        formData.masterCountryId,
+        formData.masterCityId,
+        formData.apiProvider,
+      );
     } catch (err) {
-      toast.error("Failed to save mapping ❌");
+      // The backend refuses a platform city of another platform country
+      // than the city's existing rows (409 with a message naming the city)
+      // — show that instead of the generic text.
+      toast.error(err?.response?.data?.message || "Failed to save mapping ❌");
       console.error(err);
     }
   };
@@ -380,6 +547,9 @@ const CityMapping = () => {
     // GoGlobal same shape as the others — numeric CountryId picker
     // then city picker paged from goglobal_destinations.
     Goglobal: { showCountry: true, showCity: true },
+    // ATHARVA_V2 same shape — numeric CountryId picker, then cities from
+    // atharva_v2_city (both loaded from the supplier the first time).
+    ATHARVA_V2_API: { showCountry: true, showCity: true },
     // add more platforms as needed
   };
 
@@ -389,13 +559,34 @@ const CityMapping = () => {
       <div className="d-flex flex-grow-1">
         <Sidebar />
         <main className="flex-grow-1 p-4">
-          <span className="d-flex align-items-center gap-2 mb-3">
+          <span className="d-flex align-items-center gap-2 mb-3 flex-wrap">
             <BackButton fallback="/adminDashboard" />
             <h3 className="mb-0">City Mapping</h3>
+            <AutomatedCityMappingButton className="ms-auto" />
           </span>
           <p className="text-muted">
             Map master countries & cities to external API platforms.
           </p>
+
+          {prefillBanner && (
+            <Alert variant="info" className="py-2 small">
+              <strong>From Bulk (Auto) Mapping:</strong>{" "}
+              please map{" "}
+              <strong>{prefillBanner.masterCityLabel}</strong>{" "}
+              (id {prefillBanner.masterCityId})
+              {prefillBanner.apiProvider ? (
+                <>
+                  {" "}
+                  for supplier{" "}
+                  <Badge bg="dark">{prefillBanner.apiProvider}</Badge>
+                </>
+              ) : null}
+              .{" "}
+              {prefillBanner.error
+                ? "The master city couldn't be pre-loaded — pick it manually above."
+                : "The country and city are already selected; pick the supplier city in the highlighted row below and click Search."}
+            </Alert>
+          )}
 
           {loading ? (
             <div className="d-flex justify-content-center my-5">
@@ -413,6 +604,7 @@ const CityMapping = () => {
                         <AsyncSelect
                           cacheOptions
                           defaultOptions
+                          isClearable
                           placeholder="Search country..."
                           value={selectedCountryOption}
                           loadOptions={loadCountries}
@@ -451,6 +643,7 @@ const CityMapping = () => {
                         <AsyncSelect
                           cacheOptions
                           defaultOptions
+                          isClearable
                           placeholder="Search  here & select city..."
                           value={selectedCityOption}
                           loadOptions={loadCities}
@@ -513,6 +706,7 @@ const CityMapping = () => {
                             key={`country-${formData.apiProvider}`}
                             cacheOptions
                             defaultOptions
+                            isClearable
                             placeholder="Search country..."
                             value={selectedPlatformCountryOption}
                             loadOptions={loadPlatformCountry(
@@ -555,6 +749,7 @@ const CityMapping = () => {
                             key={`city-${formData.apiProvider}-${formData.apiCountryId}`}
                             cacheOptions
                             defaultOptions
+                            isClearable
                             placeholder="Search & select city..."
                             value={selectedPlatformCityOption}
                             loadOptions={loadPlatformCity(
@@ -597,6 +792,38 @@ const CityMapping = () => {
                       </Button>
                     </Col>
                   </Row>
+
+                  {formData.masterCityId && formData.apiProvider && (
+                    <div className="small">
+                      <span className="text-muted me-2">
+                        Already mapped for {formData.apiProvider}:
+                      </span>
+                      {existingLoading ? (
+                        <Spinner animation="border" size="sm" />
+                      ) : existingRows.length === 0 ? (
+                        <span className="text-muted">none yet</span>
+                      ) : (
+                        existingRows.map((r) => (
+                          <Badge
+                            key={r.id}
+                            bg="light"
+                            text="dark"
+                            className="border me-1 fw-normal"
+                          >
+                            platform city {r.apiCityId}
+                            {r.apiCityCode ? ` (${r.apiCityCode})` : ""} ·
+                            mapping {r.id}
+                          </Badge>
+                        ))
+                      )}
+                      <div className="text-muted mt-1">
+                        A city can be mapped to several cities of one platform
+                        (for example Kochi to Kochi, Cochin and Ernakulam): add
+                        them one at a time. They must all be in the same
+                        platform country.
+                      </div>
+                    </div>
+                  )}
                 </Card.Body>
               </Card>
               {/* Mappings Table */}
@@ -623,9 +850,16 @@ const CityMapping = () => {
                     <tbody>
                       {platforms.map((p, idx) => {
                         const state = rowState[p] || {};
+                        const isHighlighted = highlightedPlatform === p;
 
                         return (
-                          <tr key={idx}>
+                          <tr
+                            key={idx}
+                            ref={(el) => (platformRowRefs.current[p] = el)}
+                            className={
+                              isHighlighted ? "table-warning" : undefined
+                            }
+                          >
                             <td>{p}</td>
 
                             {/* Dropdown for Platform Country */}

@@ -34,6 +34,7 @@ import {
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../../utils/supplierBookingAccess";
 import toast from "react-hot-toast";
 import "../../../styles/HotelBookingPage.css";
 import "../../../styles/MakePkgBookingPage.css";
@@ -284,6 +285,7 @@ const QuotationBookingPage = () => {
               nationality: hotelRequest.primaryGuest?.nativeCountry || "",
               refundstatus: hotelRequest.rooms?.[0]?.nonRefundable ? "N" : "Y",
               nonRefundable: hotelRequest.rooms?.[0]?.nonRefundable || false,
+              refundTerms: hotelRequest.rooms?.[0]?.refundTerms,
               cancellationPolicy: hotelRequest.cancellationPolicy || [],
               searchRoomDTOs: hotelRequest.rooms?.map((room, idx) => ({
                 roomCount: 1,
@@ -933,6 +935,8 @@ const QuotationBookingPage = () => {
 
   // Confirm and submit booking
   const confirmBooking = async () => {
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     setIsSubmitting(true);
     try {
       const hotels = getHotels();
@@ -1100,6 +1104,7 @@ const QuotationBookingPage = () => {
               roomCategory: hotel.roomCategory || "",
               mealPlan: hotel.roomType || "",
               nonRefundable: hotel.refundstatus === "N" || hotel.nonRefundable === true || hotel.nonRefundable === "true",
+              refundTerms: hotel.refundTerms,
               currency: hotel.currency || "AED",
               rate: roomRate,
               rateWithoutMarkup: roomRateWithoutMarkup,

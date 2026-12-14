@@ -35,9 +35,27 @@ import {
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../../utils/supplierBookingAccess";
 import { createAmendmentLink } from "../../../utils/amendmentLink";
+import RefundBadge from "../../../components/RefundBadge";
+import {
+  REFUND_FLEXIBLE,
+  REFUND_NON_REFUNDABLE,
+  REFUND_PARTIAL,
+  labelOfRate,
+  refundLabelText,
+  worstLabel,
+  uaeToday,
+} from "../../../utils/refundLabel";
+import { parseSupplierDate, chargesFromLine } from "../../../utils/rateDeadline";
 import toast from "react-hot-toast";
+import QuotationPdfCard from "../../../components/quotation/QuotationPdfCard";
 import "../../../styles/HotelBookingPage.css";
+import { orderIdPathSegment } from "../../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../../utils/ccavenuePayment";
 
 const SPECIAL_REQUEST_OPTIONS = [
   "Early Check-In", "Non-Smoking Rooms", "High Floor", "VIP Client",
@@ -102,6 +120,42 @@ async function reverseGeocode(lat, lon) {
   return null;
 }
 
+// Coarse IP-derived location ("City, Region, Country") — the fallback used
+// when the browser's precise geolocation is blocked, denied or times out.
+// ipapi.co is tried first; its free tier answers 429 "RateLimited" quite
+// readily, which used to leave the booking with an empty Location, so
+// BigDataCloud (the same keyless client endpoint reverseGeocode uses — called
+// without coordinates it geolocates by IP) is the backup. Returns null when
+// neither answers.
+async function fetchIpLocation() {
+  const toLine = (parts) => parts.filter(Boolean).join(", ").slice(0, 255) || null;
+  try {
+    const res = await fetch("https://ipapi.co/json/");
+    if (res.ok) {
+      const info = await res.json();
+      const line = info?.error
+        ? null
+        : toLine([info.city, info.region, info.country_name]);
+      if (line) return line;
+    }
+  } catch {
+    // fall through to BigDataCloud
+  }
+  try {
+    const res = await fetch(
+      "https://api.bigdatacloud.net/data/reverse-geocode-client?localityLanguage=en"
+    );
+    if (res.ok) {
+      const d = await res.json();
+      const line = toLine([d.city || d.locality, d.principalSubdivision, d.countryName]);
+      if (line) return line;
+    }
+  } catch {
+    // give up — Location stays empty
+  }
+  return null;
+}
+
 // Compact date label used by the right-column Booking Summary —
 // mirrors the helper /gov-employee-booking-page uses so the two
 // dedicated-flow booking pages render dates identically.
@@ -119,7 +173,7 @@ const formatDateTime = (dateStr) => {
 export default function StudentBookingPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const activeUserRole = localStorage.getItem("currentActiveRole");
+  const activeUserRole = sessionStorage.getItem("currentActiveRole");
 
   const [bookingData, setBookingData] = useState(null);
   const [agentAvailableBalance, setAgentAvailableBalance] = useState(null);
@@ -250,19 +304,13 @@ export default function StudentBookingPage() {
   useEffect(() => {
     let cancelled = false;
 
-    fetch("https://ipapi.co/json/")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((info) => {
-        if (cancelled || !info) return;
+    fetchIpLocation().then((ipLocation) => {
+      if (cancelled || !ipLocation) return;
         setClientNetwork((prev) => ({
           // Never clobber a precise geolocation result that already landed.
-          bookingLocation:
-            prev.bookingLocation ||
-            [info.city, info.region, info.country_name].filter(Boolean).join(", ") ||
-            null,
+        bookingLocation: prev.bookingLocation || ipLocation,
         }));
-      })
-      .catch(() => {});
+    });
 
     if (navigator.geolocation) {
       navigator.geolocation.getCurrentPosition(
@@ -432,7 +480,7 @@ export default function StudentBookingPage() {
         setIsFinalizingPayment(true);
         setIsSubmitting(true);
         const { data } = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize-student/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize-student/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         if (data?.success) {
           toast.success(
@@ -469,26 +517,17 @@ export default function StudentBookingPage() {
     }
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
-      try {
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
-        );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
-          return;
-        }
-      } catch (err) {
-        console.error("Could not verify CC Avenue payment status:", err);
-        toast.error(
-          "Could not verify payment status. Please contact support if you were charged.",
-        );
+      // Confirm the payment with the backend first. A "verifying" return
+      // (bank said paid, CC Avenue's status API not yet) is waited for
+      // instead of being shown as "Payment was not completed".
+      // Buttons stay disabled while the payment is being verified.
+      setIsSubmitting(true);
+      const outcome = await confirmCCAvenuePayment(
+        ccavenueOrderId,
+        ccavenueStatus,
+      );
+      if (outcome !== CCAVENUE_OUTCOME.PAID) {
+        setIsSubmitting(false);
         return;
       }
       finalizeAfterCCAvenue();
@@ -544,6 +583,9 @@ export default function StudentBookingPage() {
   //  straight away, exactly like the hotel flow.)
   // ────────────────────────────────────────────────────────────────
   const cancellationDeadline = (() => {
+    // The date the room list showed, when the rate carries it.
+    const cutoff = parseSupplierDate(bookingData?.selectedRate?.refundTerms?.cutoff);
+    if (cutoff) return cutoff;
     if (maxCancellationNights == null) return null;
     const cinRaw = bookingData?.payload?.checkInDate;
     if (!cinRaw) return null;
@@ -557,9 +599,7 @@ export default function StudentBookingPage() {
 
   const isOutsideDeadline = (() => {
     if (!cancellationDeadline) return false;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return today > cancellationDeadline;
+    return uaeToday() > cancellationDeadline;
   })();
 
   const isOnRequestRate =
@@ -568,19 +608,34 @@ export default function StudentBookingPage() {
     bookingData?.selectedRate?.nonRefundable === true ||
     bookingData?.selectedRate?.nonRefundable === "true";
 
+  // The refund words shown on this page. A multi-room booking is as refundable
+  // as its worst room. The booking flow still follows isNonRefundableRate.
+  const bookingRefundLabel = bookingData?.roomBreakdown?.length
+    ? worstLabel(bookingData.roomBreakdown.map((slot) => labelOfRate(slot)))
+    : labelOfRate(bookingData?.selectedRate);
+
+  // Policy popup: "From 9th Jun 2027, cancellation charges will be applied" —
+  // the day after cancellationDeadline, shown only where the confirm modal
+  // shows that deadline, and not under the popup's "Non Refundable" wording.
+  const policyChargesFromLine =
+    isNonRefundableRate || bookingRefundLabel === REFUND_NON_REFUNDABLE
+      ? null
+      : chargesFromLine(cancellationDeadline);
+
   // Show the Voucher Now / Voucher Later choice only for refundable
-  // Available rates that still have free-cancellation time left.
+  // Available rates that still have free-cancellation time left, or that only
+  // cost part of the booking after their deadline.
   const showVoucherChoice =
     !isOnRequestRate &&
     !isNonRefundableRate &&
     !!cancellationDeadline &&
-    !isOutsideDeadline;
+    (!isOutsideDeadline || bookingRefundLabel === REFUND_PARTIAL);
 
   // Resolved status sent on payload.bookingFlowStatus.
   const resolvedBookingFlowStatus = (() => {
     if (isOnRequestRate) return "REQUESTED";
     if (isNonRefundableRate) return "RECONFIRMED";
-    if (isOutsideDeadline) return "RECONFIRMED";
+    if (isOutsideDeadline && bookingRefundLabel !== REFUND_PARTIAL) return "RECONFIRMED";
     return bookingConfirmation === "Book Now & Voucher later"
       ? "CONFIRMED"
       : "RECONFIRMED";
@@ -896,6 +951,8 @@ export default function StudentBookingPage() {
 
   const confirmBooking = async () => {
     if (!pendingPayload) return;
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     setIsSubmitting(true);
     try {
       // ── Payment-gate pre-check (mirrors HotelBookingPage.confirmBooking) ──
@@ -1017,6 +1074,152 @@ export default function StudentBookingPage() {
   const totalAfter = bookingData.roomBreakdown?.length
     ? bookingData.roomBreakdown.reduce((s, r) => s + Number(r.rate || 0), 0)
     : Number(selectedRate.rate || 0) * (rooms.length || 1);
+
+  // ── Quotation PDF ─────────────────────────────────────────────────────
+  // Quotes what this page shows: the Booking Summary and Price Details in
+  // the display currency (like formatPrice). When the Student discount
+  // applies, rooms are listed at the Standard Total with a discount line,
+  // so the lines add up to the New Total the page shows.
+  const buildStudentQuotationPayload = () => {
+    if (!selectedRate || !hotelStaticData || !payload) return null;
+    const cur = bookingData?.searchCtx?.currency || { code: "AED", factor: 1 };
+    const factor = Number(cur.factor) > 0 ? Number(cur.factor) : 1;
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const toDisplay = (aed) => round2((Number(aed) || 0) * factor);
+    const ci = new Date(payload.checkInDate);
+    const co = new Date(payload.checkOutDate);
+    const nights =
+      Number.isNaN(ci.getTime()) || Number.isNaN(co.getTime())
+        ? null
+        : Math.max(1, Math.round((co - ci) / 86400000));
+    const nightsText = nights ? `${nights} Night${nights === 1 ? "" : "s"}` : "";
+    const searchRooms = Array.isArray(payload.rooms) ? payload.rooms : [];
+    const roomCount = rooms.length || 1;
+    const describeGuests = (room) => {
+      if (!room) return "";
+      const adults = Number(room.adults) || 0;
+      const children = Number(room.children) || 0;
+      return `${adults} Adult${adults === 1 ? "" : "s"}${
+        children ? `, ${children} Child${children === 1 ? "" : "ren"}` : ""
+      }`;
+    };
+    const isNonRefundable =
+      selectedRate.nonRefundable === true || selectedRate.nonRefundable === "true";
+    const discountApplies = !!activePromotion && totalBefore > totalAfter;
+    const promoText = activePromotion
+      ? `Student Discount${
+          activePromotion.discountPercent ? ` ${activePromotion.discountPercent}%` : ""
+        }${activePromotion.discountAmount ? ` + ${activePromotion.discountAmount}` : ""}`
+      : "";
+
+    const breakdown = Array.isArray(bookingData.roomBreakdown)
+      ? bookingData.roomBreakdown
+      : [];
+    const priceItems = breakdown.length
+      ? breakdown.map((slot, i) => ({
+          description: `Room ${slot.roomNo ?? i + 1} - ${
+            slot.roomCategory || selectedRate.roomCategory || "Room"
+          }`,
+          details: [
+            slot.mealPlan || selectedRate.mealPlan,
+            describeGuests(searchRooms[i]),
+            nightsText,
+          ]
+            .filter(Boolean)
+            .join(", "),
+          amount: toDisplay(
+            discountApplies
+              ? Number(slot.rateBeforeDiscount || slot.rate || 0)
+              : Number(slot.rate || 0),
+          ),
+        }))
+      : [
+          {
+            description: selectedRate.roomCategory || "Accommodation",
+            details: [
+              selectedRate.mealPlan,
+              `${roomCount} Room${roomCount === 1 ? "" : "s"}`,
+              nightsText,
+            ]
+              .filter(Boolean)
+              .join(", "),
+            amount: toDisplay(discountApplies ? totalBefore : totalAfter),
+          },
+        ];
+    const totalAmount = toDisplay(totalAfter);
+    if (discountApplies) {
+      const linesSum = priceItems.reduce((s, item) => s + item.amount, 0);
+      priceItems.push({
+        description: "Student Discount",
+        details: promoText,
+        amount: round2(totalAmount - linesSum),
+      });
+    }
+
+    const lead = rooms?.[leadIndex.roomIdx]?.guests?.[leadIndex.guestIdx];
+    const leadNames = [lead?.firstName, lead?.middleName, lead?.lastName]
+      .map((p) => (p ? String(p).trim() : ""))
+      .filter(Boolean);
+    const leadName = leadNames.length
+      ? [lead?.salutation ? String(lead.salutation).trim() : "", ...leadNames]
+          .filter(Boolean)
+          .join(" ")
+      : "";
+
+    const cancellationPolicy = [];
+    if (isNonRefundable) {
+      cancellationPolicy.push("Non-refundable rate.");
+    } else if (cancellationDeadline) {
+      cancellationPolicy.push(
+        `Cancellation deadline: ${cancellationDeadline.toLocaleDateString(
+          "en-GB",
+          { day: "2-digit", month: "short", year: "numeric" },
+        )}.`,
+      );
+    }
+
+    return {
+      bookingType: "STUDENT",
+      agentId: Number(payload.agentId || bookingData?.searchCtx?.agentId) || null,
+      currency: cur.code || "AED",
+      serviceName: hotelStaticData.hotelName || selectedRate.hotelName || "",
+      serviceSubtitle: hotelStaticData.address || "",
+      customerName: leadName || null,
+      details: [
+        { label: "Check-in", value: formatDateTime(payload.checkInDate) },
+        { label: "Check-out", value: formatDateTime(payload.checkOutDate) },
+        { label: "Nights", value: nights ? String(nights) : "" },
+        { label: "Rooms", value: String(roomCount) },
+        {
+          label: "Guests",
+          value: searchRooms
+            .map((room, i) => `Room ${i + 1}: ${describeGuests(room)}`)
+            .join("\n"),
+        },
+        { label: "Meal Plan", value: selectedRate.mealPlan || "" },
+        {
+          label: "Star Rating",
+          value: hotelStaticData.starRating
+            ? `${hotelStaticData.starRating} Star`
+            : "",
+        },
+        { label: "Room Status", value: selectedRate.roomStatus || "Available" },
+        {
+          label: "Refund Status",
+          value:
+            selectedRate.nonRefundable !== undefined
+              ? isNonRefundable
+                ? "Non-Refundable"
+                : "Flexible"
+              : "",
+        },
+        { label: "Offer", value: promoText },
+      ],
+      priceItems,
+      totalAmount,
+      cancellationPolicy,
+    };
+  };
 
   return (
     <div className="min-vh-100 bg-light d-flex flex-column hotel-booking-container">
@@ -1439,19 +1642,7 @@ export default function StudentBookingPage() {
                             ⭐ {hotelStaticData.starRating} Star
                           </span>
                           {selectedRate?.nonRefundable !== undefined && (
-                            <Badge
-                              bg={
-                                selectedRate.nonRefundable === true ||
-                                selectedRate.nonRefundable === "true"
-                                  ? "danger"
-                                  : "success"
-                              }
-                            >
-                              {selectedRate.nonRefundable === true ||
-                              selectedRate.nonRefundable === "true"
-                                ? "Non-Refundable"
-                                : "Flexible"}
-                            </Badge>
+                            <RefundBadge label={bookingRefundLabel} />
                           )}
                           {activePromotion && (
                             <Badge
@@ -1568,6 +1759,14 @@ export default function StudentBookingPage() {
                     </Card.Body>
                   </Card>
 
+                  {/* Quotation — under the Price Details it quotes, above
+                      the booking decision and Confirm Booking (a
+                      type="button", so it never submits this form). */}
+                  <QuotationPdfCard
+                    className="mt-2"
+                    buildPayload={buildStudentQuotationPayload}
+                  />
+
                   {/* Voucher Now / Voucher Later choice — shown above the
                       Confirm Booking button for refundable Available rates
                       inside the cancellation window (mirrors HotelBookingPage). */}
@@ -1659,12 +1858,19 @@ export default function StudentBookingPage() {
                     <h6 className="policy-section-title">Cancellation Policy</h6>
                     <div className="policy-item">
                       <div className="policy-text">
-                        {selectedRate?.nonRefundable === true ||
-                        selectedRate?.nonRefundable === "true"
-                          ? "Non-Refundable — once confirmed this booking cannot be cancelled for a refund."
-                          : "Flexible — cancellation is allowed per the hotel's refund terms."}
+                        {refundLabelText(bookingRefundLabel)}
+                        {bookingRefundLabel === REFUND_NON_REFUNDABLE
+                          ? " — once confirmed this booking cannot be cancelled for a refund."
+                          : bookingRefundLabel === REFUND_PARTIAL
+                            ? " — cancelling now costs part of the booking, per the hotel's refund terms."
+                            : " — cancellation is allowed per the hotel's refund terms."}
                       </div>
                     </div>
+                    {policyChargesFromLine && (
+                      <div className="policy-item">
+                        <div className="policy-text">{policyChargesFromLine}</div>
+                      </div>
+                    )}
                   </section>
 
                   <section className="policy-section policy-section-last">
@@ -1852,7 +2058,7 @@ export default function StudentBookingPage() {
                                 className="badge bg-danger"
                                 style={{ fontSize: "0.7rem" }}
                               >
-                                Non-refundable
+                                {refundLabelText(REFUND_NON_REFUNDABLE)}
                               </span>
                             </p>
                             <p
@@ -1887,6 +2093,8 @@ export default function StudentBookingPage() {
                                   >
                                     Passed
                                   </span>
+                                ) : bookingRefundLabel !== REFUND_FLEXIBLE ? (
+                                  <RefundBadge label={bookingRefundLabel} className="ms-2" />
                                 ) : (
                                   <span
                                     className="badge bg-success ms-2"

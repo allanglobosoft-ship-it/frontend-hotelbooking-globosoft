@@ -39,7 +39,7 @@ export const FLYER_CANVAS = { width: 794, height: 1123 };
 /** Values a brand-new flyer starts from, so a template never previews empty. */
 export const EMPTY_FLYER = {
   templateId: "royal-wave",
-  logoText: "DESERT BEDS",
+  logoText: "GLOBOSOFT",
   hotelName: "The Royal Luxury Hotel",
   headline: "Summer Escape Offer",
   description:
@@ -49,9 +49,9 @@ export const EMPTY_FLYER = {
   validFrom: "",
   validTo: "",
   services: ["Swimming Pool", "Catering", "Free WiFi", "Beach View"],
-  phone: "+971 56 326 9000",
-  email: "info@desertbeds.com",
-  website: "www.desertbeds.com",
+  phone: "+91 8086 677 990",
+  email: "info@globosoft.in",
+  website: "www.globosoft.in",
   // Used by the four poster designs. Optional everywhere: a flyer saved before
   // these existed still renders, it just leaves the slot out.
   tagline: "Comfort. Elegance. Warmth.",

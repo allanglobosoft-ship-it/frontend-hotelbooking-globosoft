@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { useAccordionButton } from "react-bootstrap/AccordionButton";
 import {
   Card,
@@ -35,10 +35,36 @@ import {
 import { useLocation, useNavigate } from "react-router-dom";
 import "../styles/RoomList.css";
 import axiosInstance from "../components/AxiosInstance";
+import { SUPPLIER_SEARCH_TIMEOUT_MS } from "../config/apiTimeouts";
+import { rateCheckErrorMessage } from "../utils/rateCheckErrors";
 import toast from "react-hot-toast";
 import { formatFlexibleDate } from "../utils/dateUtils";
+import { hideSupplierName, isAdminLogin, isAgentLogin, stripSupplierSuffix, supplierCodeForBlock, supplierDisplayName, withoutSupplierName } from "../utils/supplierDisplay";
+import {
+  isAtharvaV2,
+  fitsSlot as atharvaV2FitsSlot,
+  fitsCombination as atharvaV2FitsCombination,
+  pickConflict as atharvaV2PickConflict,
+  buildRateCheckRequest as buildAtharvaV2RateCheck,
+  fetchRateCheck as fetchAtharvaV2RateCheck,
+  toSelectedRates as atharvaV2SelectedRates,
+  rateCheckFailureMessage as atharvaV2FailureMessage,
+} from "../utils/atharvaV2Rates";
+import AdminSupplierStrip from "../components/AdminSupplierStrip";
+import { streamRoomSearch } from "../utils/roomSearchStream";
+import { cleanRoomName, fullRoomName, roomMatchKey } from "../utils/roomNameMatch";
+import {
+  isNonRefundableRate,
+  sumSelectedRooms,
+  slotRateValue,
+  buildInhouseSingleBookingData,
+  buildInhouseMultiBookingData,
+} from "../utils/inhouseBookingData";
 import RoomFilters from "../components/roomlist/RoomFilters";
+import CancellationSummary from "../components/roomlist/CancellationSummary";
+import HotelImportantInfo, { hasImportantInfo } from "../components/roomlist/HotelImportantInfo";
 import useRoomFilters from "../hooks/useRoomFilters";
+import { roomTypeNameForRate } from "../utils/mealPlanCategory";
 import {
   GrnRefundBadge,
   GrnDeadlinePill,
@@ -46,6 +72,29 @@ import {
   GrnChangeNoticeModal,
   grnPolicyFromRate,
 } from "../components/grn/GrnPolicy";
+import {
+  DEADLINE_TIME_EOD,
+  RateDeadlinePill,
+  formatDeadlineDay,
+  ratehawkPolicyLine,
+  resolveInhouseDeadline,
+} from "../utils/rateDeadline";
+import { describeCancellation } from "../utils/cancellationSummary";
+import RefundBadge from "../components/RefundBadge";
+import {
+  REFUND_FLEXIBLE,
+  labelOfRate,
+  recheckChanges,
+  refundFilterOfPolicy,
+  refundLabelText,
+  repricedTerms,
+} from "../utils/refundLabel";
+import { sanitizeSupplierHtml } from "../utils/safeHtml";
+import {
+  announceLiveHotelName,
+  liveHotelNameMessage,
+  withLiveHotelName,
+} from "../utils/liveHotelNames";
 
 /**
  * Renders "Valid: <from> - <to>" for a policy validity period, or null when
@@ -59,104 +108,13 @@ const renderPolicyValidity = (fromDate, toDate) => {
   return `Valid: ${from || "N/A"} - ${to || "N/A"}`;
 };
 
-/**
- * ATHARVA-only per-rate deadline pill for the room list card. Source is the
- * raw supplier DeadLineDate carried on rate.deadlineDate as "DD-MMM-YYYY"
- * (e.g. "18-Jun-2023") — see AtharvaSingleHotelOrchestrator.java. We format
- * to "DD MMM YYYY" and stamp a static "11:59 PM (UAE)" time per the operator
- * spec. Returns null when the field is missing or the string doesn't parse,
- * so the pill silently disappears for non-Atharva rates and malformed rows.
- */
-/**
- * Darina (apiId 16) per-rate free-cancellation deadline pill.
- * BE emits `rate.deadlineDate` as ISO `yyyy-MM-dd` — the toDate of the
- * "Free cancellation until X" band from Darina's WithFullResponseControl
- * search response. We render "Free cancellation until DD MMM YYYY, 11:59 PM UAE"
- * so the operator sees the exact cut-off before opening the policy modal.
- * Returns null for missing / malformed input.
- */
-const renderDarinaDeadlinePill = (deadlineDate) => {
-  if (!deadlineDate || typeof deadlineDate !== "string") return null;
-  const parts = deadlineDate.trim().split("-");
-  if (parts.length !== 3) return null;
-  const [y, mm, d] = parts;
-  const monthNames = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-  ];
-  const monIdx = parseInt(mm, 10) - 1;
-  if (!y || !d || Number.isNaN(monIdx) || monIdx < 0 || monIdx > 11) return null;
-  return (
-    <span
-      className="text-danger fw-normal"
-      title="deadline date"
-    >
-      Deadline Date:  {parseInt(d, 10)} {monthNames[monIdx]} {y}
-    </span>
-  );
-};
-
-const renderAtharvaDeadlinePill = (deadlineDate) => {
-  if (!deadlineDate || typeof deadlineDate !== "string") return null;
-  const parts = deadlineDate.trim().split("-");
-  if (parts.length !== 3) return null;
-  const [d, monShort, y] = parts;
-  const monthMap = {
-    jan: "Jan",
-    feb: "Feb",
-    mar: "Mar",
-    apr: "Apr",
-    may: "May",
-    jun: "Jun",
-    jul: "Jul",
-    aug: "Aug",
-    sep: "Sep",
-    oct: "Oct",
-    nov: "Nov",
-    dec: "Dec",
-  };
-  const mon = monthMap[String(monShort || "").toLowerCase().slice(0, 3)];
-  if (!d || !mon || !y) return null;
-  return (
-    <span
-      bg="warning"
-      text="dark"
-      className="fw-normal"
-      title="Cancel by this date/time to avoid charges"
-    >
-      Deadline: {d} {mon} {y}, 23:59
-    </span>
-  );
-};
-
-/**
- * GoGlobal (apiId 21) per-rate cancellation deadline pill. GoGlobal's
- * availability offer carries CxlDeadLine as "dd/MMM/yyyy" (e.g. "18/Nov/2026"),
- * surfaced on rate.deadlineDate. Rendered in red directly above the
- * Cancellation Policies link so the operator sees the cut-off before opening
- * the modal. Falls back to the raw string if the format is unexpected so a
- * deadline is never silently hidden.
- */
-const renderGoGlobalDeadlinePill = (deadlineDate) => {
-  if (!deadlineDate || typeof deadlineDate !== "string") return null;
-  const s = deadlineDate.trim();
-  if (!s) return null;
-  let label = s;
-  const parts = s.split("/");
-  if (parts.length === 3) {
-    const [d, mon, y] = parts;
-    const dd = parseInt(d, 10);
-    label = `${Number.isNaN(dd) ? d : dd} ${mon} ${y}`;
-  }
-  return (
-    <span
-      className="text-danger fw-semibold"
-      title="Cancel by this date to avoid charges"
-    >
-      Deadline Date: {label}
-    </span>
-  );
-};
+/* The per-supplier Atharva / Darina / GoGlobal deadline pills that used to
+   live here are gone. Every supplier except GRN now renders the shared
+   RateDeadlinePill from utils/rateDeadline, which reads the same
+   rate.deadlineDate those three used, falls back to the earliest
+   cancellation-policy fromDate for the suppliers that send no deadline
+   field at all, and prints one format in one colour. GRN keeps its own
+   IST-based, colour-coded pill. */
 
 /**
  * Strip HTML markup out of a policy string so the modal shows plain text.
@@ -193,6 +151,197 @@ const stripHtmlTags = (raw) => {
   return s;
 };
 
+/**
+ * First hotel of an IWTX / X3 accurate-rate (reprice) reply.
+ *
+ * When the picked rate can no longer be sold (typically fewer rooms of that
+ * type are left than were requested) the vendor answers with an empty
+ * <Hotels/> and an ErrorMessage such as "Not Available". The callers read
+ * `hotels.hotel[0]` straight away, so that reply surfaced to the agent as
+ * "Cannot read properties of null (reading '0')". Throw a readable error in
+ * the shape the callers' catch already reads instead. A reply that carries a
+ * hotel with rooms is returned untouched, so working flows are unchanged.
+ */
+const ROOM_NO_LONGER_AVAILABLE_MSG =
+  "This room is no longer available for the selected number of rooms. " +
+  "Please choose another room or reduce the number of rooms.";
+
+const repricedHotelOrThrow = (resp) => {
+  const hotel = resp?.data?.hotels?.hotel?.[0];
+  if (hotel?.roomTypeDetails?.rooms?.room) return hotel;
+  const vendorMsg = resp?.data?.errorMessage?.msg;
+  const message =
+    !vendorMsg || /not\s*available/i.test(vendorMsg)
+      ? ROOM_NO_LONGER_AVAILABLE_MSG
+      : vendorMsg;
+  const err = new Error(message);
+  err.response = { data: { message } };
+  throw err;
+};
+
+/**
+ * IWTX (12) / X3 (15) / RateHawk (14): what the room list showed for the
+ * picked rate, kept on the re-checked rate so the Room Details pop-up can say
+ * what changed (recheckChanges).
+ */
+const searchedFigures = (apiId, rate) =>
+  (apiId === 12 || apiId === 14 || apiId === 15) && rate
+    ? {
+        searched: {
+          rate: rate.totalRate,
+          nonRefundable: rate.nonRefundable,
+          refundTerms: rate.refundTerms,
+        },
+      }
+    : {};
+
+/**
+ * RateHawk (14) prices a multi-room search as ONE rate for every room: its
+ * amount is the total for all rooms and guests, for the same room type
+ * (certification, "Multiroom booking"). The booking keeps one row per room, so
+ * that total is split into one share per room, to the cent, the last room
+ * taking what is left. The rows then add up to RateHawk's total wherever they
+ * are summed (Room Details, booking page, credit check, the booking itself),
+ * instead of the total being counted once per room.
+ */
+const splitAcrossRooms = (total, rooms) => {
+  const n = Math.max(1, Number(rooms) || 1);
+  const cents = Math.round((Number(total) || 0) * 100);
+  const share = Math.floor(cents / n);
+  return Array.from({ length: n }, (_, i) =>
+    (i === n - 1 ? cents - share * (n - 1) : share) / 100,
+  );
+};
+
+/**
+ * Every adult of a searched room, for the IWTX / X3 re-check. The re-check used
+ * to send one adult whatever was searched. X3's contract token carries the adult
+ * count it was priced for; IWTX's does not, so it knows only the adults sent here.
+ */
+const repriceAdults = (room) =>
+  Array.from(
+    { length: Number(room?.adults) || room?.adultAges?.length || 1 },
+    (_, i) => ({ age: String(room?.adultAges?.[i] ?? 30) }),
+  );
+
+// ─── Hotels mapped across several suppliers ──────────────────────────────
+// /api/hotel-rooms/search returns ONE block per mapped supplier (hotel_mapping,
+// same master_hotel_id), each tagged with apiId / supplierHotelCode, and apiType
+// for logins that may see supplier names. Route on apiId: agents get no apiType.
+// This page shows ONE hotel and lists every block's room types one by one;
+// each rate keeps `_blockIndex` (set when there is more than one block, and
+// always on a streamed search) so it is re-checked and booked through its OWN
+// supplier's flow.
+
+// One-shot hand-off written by RoomList.jsx when the in-house room search came
+// back with other suppliers' blocks: { payloadKey, response }.
+const ROOM_LIST_PREFETCH_KEY = "roomListPrefetch";
+
+// In-house booking page — the route RoomList opens in the normal (non-
+// religious, non-24-hour) flow.
+const INHOUSE_BOOKING_PAGE_ROUTE = "/hotel-booking-page";
+
+// Every pop-up on this page. Its text can name a supplier: this page's own
+// per-supplier wording, or what a prebook or recheck endpoint answered. The
+// name is hidden for every login, admins included (client request).
+const alert = (message) => window.alert(hideSupplierName(message));
+
+const isInhouseResponseBlock = (h) =>
+  String(h?.apiType || "").trim().toUpperCase() === "INHOUSE" ||
+  Number(h?.apiId) === 1;
+
+/**
+ * One list of every supplier block's room types for a mapped hotel. Each
+ * supplier's room type stays its own entry, even when two suppliers use the
+ * same name (Room Mapping off; combineSameRooms below handles on); the render
+ * sorts them cheapest first. Each rate keeps its `_blockIndex`, and each room
+ * type gets a `_catKey` that does not change while more suppliers arrive, so an
+ * open room type stays open. A single block is returned untouched.
+ */
+const mergeRoomCategories = (blocks) => {
+  if (!Array.isArray(blocks) || blocks.length === 0) return [];
+  if (blocks.length === 1) return blocks[0]?.roomCategories || [];
+  return blocks.flatMap((block, blockIndex) =>
+    (block?.roomCategories || []).map((cat, catIndex) => ({
+      ...cat,
+      _catKey: `${blockIndex}-${catIndex}`,
+      availableRates: [...(cat.availableRates || [])],
+    })),
+  );
+};
+
+/**
+ * Room Mapping on: one entry per room across all suppliers, matching on each
+ * supplier's full room name, so "Club Room, 1 King Bed" and "Club Room, 2 Twin
+ * Beds" stay apart even though the backend shortens both to "Club Room". Rate
+ * objects are kept as they are, so a picked rate stays the same object and each
+ * rate still books through its own supplier. `_catKey` comes from the name, so a
+ * room stays open while more suppliers answer. A name that can't be matched
+ * keeps its own entry.
+ */
+const combineSameRooms = (categories) => {
+  const rooms = new Map();
+  categories.forEach((cat, index) => {
+    const nameKey = roomMatchKey(fullRoomName(cat));
+    const key = nameKey ? `room-${nameKey}` : cat?._catKey || `unnamed-${index}`;
+    const room = rooms.get(key);
+    if (room) {
+      room.availableRates.push(...(cat?.availableRates || []));
+    } else {
+      rooms.set(key, {
+        ...cat,
+        _catKey: key,
+        availableRates: [...(cat?.availableRates || [])],
+      });
+    }
+  });
+  return [...rooms.values()];
+};
+
+/**
+ * One line above the room types while a mapped hotel's suppliers are still
+ * answering (Admin / Super Admin only: `showCounts`). Afterwards staff (never
+ * agents) see which supplier was left out because it timed out or failed.
+ */
+function SupplierProgressNote({ progress, showNames, showCounts }) {
+  if (!progress || (progress.expected || 0) < 2) return null;
+  if (!progress.done) {
+    // "Checking N more suppliers" is for Admin / Super Admin only; other
+    // logins never see how many suppliers are still being asked.
+    if (!showCounts) return null;
+    const pending = Math.max(0, progress.expected - progress.answered);
+    if (pending === 0) return null;
+    return (
+      <Alert variant="info" className="py-2 small d-flex align-items-center gap-2 mb-3" role="status">
+        <Spinner animation="border" size="sm" />
+        <span>
+          Checking {pending} more supplier{pending === 1 ? "" : "s"} for this
+          hotel — more room types may still appear.
+        </span>
+      </Alert>
+    );
+  }
+  if (progress.interrupted) {
+    return (
+      <Alert variant="warning" className="py-2 small mb-3">
+        The connection dropped before every supplier answered. Search again to
+        see all room types.
+      </Alert>
+    );
+  }
+  const missing = (progress.statuses || []).filter((s) =>
+    ["TIMEOUT", "ERROR", "BUSY"].includes(s?.status),
+  );
+  if (!showNames || missing.length === 0) return null;
+  const why = { TIMEOUT: "no answer in time", BUSY: "busy", ERROR: "error" };
+  return (
+    <Alert variant="warning" className="py-2 small mb-3">
+      Not included this time:{" "}
+      {missing.map((s) => `${s.apiType} (${why[s.status]})`).join(", ")}
+    </Alert>
+  );
+}
+
 function AccordionToggleButton({ eventKey, isActive }) {
   const decoratedOnClick = useAccordionButton(eventKey);
   return (
@@ -218,12 +367,17 @@ const ExternalApiRoomList = () => {
   // ─────────────────────────────── state ───────────────────────────────
   const [roomData, setRoomData] = useState(null);
   const [loading, setLoading] = useState(true);
+  // Streamed search progress: { expected, answered, statuses[], done, interrupted }.
+  const [supplierProgress, setSupplierProgress] = useState(null);
   const [error, setError] = useState(null);
   const [showBookingModal, setShowBookingModal] = useState(false);
-  const [hotelStaticData, setHotelStaticData] = useState(null);
-  const [searchPayload, setSearchPayload] = useState(null);
+  const [, setHotelStaticData] = useState(null);
+  const [, setSearchPayload] = useState(null);
   const [loadingRate, setLoadingRate] = useState(false);
   const [showUnavailableModal, setShowUnavailableModal] = useState(false);
+  // RateHawk prebook said the picked rate is gone. RateHawk's rule: no
+  // looking for the same rate again — the user starts a new search.
+  const [rateGone, setRateGone] = useState(null); // { message } | null
   // Default view for rate cards. Changed to "list" so the first render
   // after clicking "View Details / Book" shows the vertical list layout
   // (denser, easier scanning of rate details) rather than the grid tiles.
@@ -235,6 +389,11 @@ const ExternalApiRoomList = () => {
   // modal (apiId 12/15). Kept as an array because ApiBookingPageForHotels
   // reads bookingData.selectedRate via .map/.flatMap.
   const [selectedRate, setSelectedRate] = useState([]);
+  // Index (in roomData.hotels) of the supplier block the Room Details modal's
+  // `selectedRate` belongs to. Always 0 for a single-supplier hotel; for a
+  // mapped hotel it is the block of the rate(s) being re-checked, so the
+  // modal's Continue books with that supplier's apiId + hotel code.
+  const [modalBlockIndex, setModalBlockIndex] = useState(0);
 
   // Display currency carried over from the hotel search. All rates remain
   // AED internally; this only re-formats numbers on screen.
@@ -263,7 +422,16 @@ const ExternalApiRoomList = () => {
   // Agent credit gate. Same pattern as Inhouse — soft warning, never
   // blocks; user clicks "OK, continue" and we resume the queued booking
   // handler with skipCreditCheck=true so downstream flow is unchanged.
+  // `agentBalance` stays in AED — every credit gate below compares against
+  // AED-denominated totals, so the value used by the gates MUST remain the
+  // raw AED number the backend already exposed on
+  // `effectiveAvailableCreditLimit`. See RoomList.jsx for the same rule.
   const [agentBalance, setAgentBalance] = useState(null);
+  // Display-only companions: the same figure rendered in the agent's
+  // configured currency (populated from the backend's
+  // effectiveAvailableCreditLimitInAgentCurrency + currencyCode).
+  const [agentBalanceDisplay, setAgentBalanceDisplay] = useState(null);
+  const [agentBalanceCurrency, setAgentBalanceCurrency] = useState("AED");
   const [showInsufficientCreditModal, setShowInsufficientCreditModal] =
     useState(false);
   const [pendingBookingFn, setPendingBookingFn] = useState(null);
@@ -285,10 +453,12 @@ const ExternalApiRoomList = () => {
   });
   const [prebookLoading, setPrebookLoading] = useState(false);
   const [prebookError, setPrebookError] = useState(null);
-  // GRN "price / policy changed since search" gate. Set after recheck when
+  // "Price / policy changed since search" gate. Set after a GRN recheck when
   // GRN's price_changed / cp_changed (or our own search-vs-recheck diff)
-  // reports a change: { items: [...], onAccept } — the Room Details modal
-  // only opens after the operator accepts the NEW terms.
+  // reports a change, and after a RateHawk prebook that returned another
+  // price (openRatehawkRoomDetails): { items: [...], onAccept, title?,
+  // intro?, acceptLabel? } — the Room Details modal only opens after the
+  // operator accepts the NEW terms.
   const [grnChangeNotice, setGrnChangeNotice] = useState(null);
   // rateKey -> AtharvaPreBookResponseDTO (fresh tokenId/hKey/rateKey/policies)
   const [atharvaPrebookCache, setAtharvaPrebookCache] = useState({});
@@ -306,13 +476,27 @@ const ExternalApiRoomList = () => {
   // out and GRN rejected the booking with 1513 "TW Issue".
   const [grnRecheckCache, setGrnRecheckCache] = useState({});
   const GRN_RECHECK_TTL_MS = 2 * 60 * 1000;
-  const grnRecheckKey = (rate) =>
-    [
-      roomData?.payload?.hotelCode,
-      roomData?.payload?.checkInDate,
-      roomData?.payload?.checkOutDate,
+  const grnRecheckKey = (rate) => {
+    // The rate's own supplier hotel code (mapped hotels hold several).
+    const ratePayload = payloadForRate(rate);
+    return [
+      ratePayload?.hotelCode,
+      ratePayload?.checkInDate,
+      ratePayload?.checkOutDate,
       rate?.rateKey,
+      // The GRN session the rate came from: a recheck only counts for it.
+      rate?.supplierSessionId,
     ].join("|");
+  };
+
+  // In-house rates of a mapped hotel (see INHOUSE handling below):
+  // Terms & Conditions are not in the search response, so they are
+  // lazy-fetched per local hotel id like RoomList does, and the
+  // free-cancellation deadline comes from the hotel's max cancellation
+  // nights (same rule RoomList / HotelBookingPage use).
+  const [inhouseTermsCache, setInhouseTermsCache] = useState({});
+  const [inhouseMaxCancellationNights, setInhouseMaxCancellationNights] =
+    useState(null);
 
   const location = useLocation();
   const navigate = useNavigate();
@@ -334,9 +518,122 @@ const ExternalApiRoomList = () => {
     // HotelSearchCode as the rateKey — GoGlobal's session handle for
     // Booking Valuation / Booking Creation. No page-load recheck.
     GOGLOBAL: 21,
+    // ATHARVA_V2 (Atharva XConnect Hotel Service API) — separate from
+    // ATHARVA (3). Rate check before booking: /api/hotel-booking/rate-check/22.
+    ATHARVA_V2: 22,
+    // In-house inventory. Only reachable on this page through a hotel mapped
+    // across several suppliers — its rates book via the in-house flow.
+    INHOUSE: 1,
   };
 
-  const activeUserRole = localStorage.getItem("currentActiveRole");
+  const activeUserRole = sessionStorage.getItem("currentActiveRole");
+
+  // ───────────────── per-supplier block helpers ───────────────────────
+  // For a hotel mapped across several suppliers roomData.hotels holds one
+  // block per supplier and every rate carries `_blockIndex`. For every other
+  // hotel there is one block, `_blockIndex` is absent and all of these
+  // resolve to hotels[0] / the search payload — i.e. today's behaviour.
+  const responseBlocks = roomData?.hotels || [];
+  const isMergedResponse = responseBlocks.length > 1;
+  // Room Mapping setting, only ever true for a mapped hotel: combine same-named
+  // rooms and show the cheapest rate. While the suppliers are still answering
+  // the value comes from the stream's first line (supplierProgress).
+  const combineRooms = Boolean(
+    roomData?.roomMappingEnabled ?? supplierProgress?.roomMappingEnabled,
+  );
+  const blockIndexOfRate = (rate) =>
+    Number.isInteger(rate?._blockIndex) && responseBlocks[rate._blockIndex]
+      ? rate._blockIndex
+      : 0;
+  const blockOfRate = (rate) => responseBlocks[blockIndexOfRate(rate)];
+
+  // Resolve the effective supplier apiId for a response block. Blocks of
+  // /api/hotel-rooms/search carry their own numeric `apiId` (and `apiType`);
+  // map `apiType` back to the numeric id that /api/hotel-booking/create and
+  // the accurate-rate endpoints expect when `apiId` is absent. Falls back to
+  // whatever the search payload carried.
+  const resolveApiId = (hotelObj) => {
+    const blockApiId = Number(hotelObj?.apiId);
+    if (Number.isFinite(blockApiId) && blockApiId > 0) return blockApiId;
+    const payloadApiId = roomData?.payload?.apiId;
+    const apiType =
+      hotelObj?.apiType ||
+      (typeof hotelObj?.hotelName === "string"
+        ? hotelObj.hotelName.split("(").pop().replace(")", "")
+        : "");
+    return apiIdMapping[String(apiType || "").toUpperCase()] || payloadApiId;
+  };
+  const apiIdOfRate = (rate) => resolveApiId(blockOfRate(rate));
+  // Supplier apiId the per-rate selection rules (Atharva vendor groups, GRN
+  // bundles) key on. Single-supplier hotels keep reading the search
+  // payload's apiId exactly as before.
+  const selectionApiIdOfRate = (rate) =>
+    isMergedResponse ? apiIdOfRate(rate) : roomData?.payload?.apiId;
+  // Multi-room, mapped hotel: index of another room slot holding a rate of a
+  // DIFFERENT supplier block than `rate` (→ the two can't be combined in one
+  // booking), or -1. Always -1 for single-supplier hotels.
+  const crossSupplierLockSlot = (roomIndex, rate) => {
+    if (!isMergedResponse) return -1;
+    const rateBlockIndex = blockIndexOfRate(rate);
+    return selectedRooms.findIndex(
+      (r, i) =>
+        i !== roomIndex &&
+        r?.selectedRate &&
+        blockIndexOfRate(r.selectedRate) !== rateBlockIndex,
+    );
+  };
+
+  // Search payload re-targeted at one supplier block: that supplier's apiId
+  // and the hotel code its room search ran with (supplierHotelCode). For the
+  // block of the supplier the search was made for this reduces to the search
+  // payload itself (+ the resolved apiId, as the booking handoff always did).
+  const payloadForBlock = (block) => {
+    const payload = roomData?.payload || {};
+    if (!block) return payload;
+    const apiId = resolveApiId(block);
+    const sameSupplier = Number(apiId) === Number(payload.apiId);
+    return {
+      ...payload,
+      apiId,
+      hotelCode:
+        block.supplierHotelCode ||
+        (sameSupplier ? payload.hotelCode : block.hotelId) ||
+        payload.hotelCode,
+    };
+  };
+  const payloadForRate = (rate) => payloadForBlock(blockOfRate(rate));
+
+  // Local (numeric) hotel id of an in-house block: hotelId is the local id
+  // as a string; supplierHotelCode is "IN<localId>".
+  const inhouseLocalHotelId = (block) => {
+    if (/^\d+$/.test(String(block?.hotelId ?? ""))) return Number(block.hotelId);
+    const m = /^IN(\d+)$/i.exec(String(block?.supplierHotelCode || ""));
+    return m ? Number(m[1]) : null;
+  };
+
+  // In-house rates book through HotelBookingPage, which reads payload.apiId
+  // (create payload) and selectedRate.hotelId (policies / terms / max
+  // cancellation nights / create). Re-target the search payload at the
+  // in-house block so this works even when the card the operator clicked on
+  // the search page was another supplier's.
+  const inhousePayloadForBlock = (block) => {
+    const payload = roomData?.payload || {};
+    const localId = inhouseLocalHotelId(block);
+    return {
+      ...payload,
+      apiId: apiIdMapping.INHOUSE,
+      hotelCode:
+        block?.supplierHotelCode ||
+        (localId != null ? `IN${localId}` : payload.hotelCode),
+      hotelId: localId ?? undefined,
+    };
+  };
+  // The in-house block as the shared builders read it — the header-style
+  // name (no " (INHOUSE)" supplier suffix) so it never reaches the booking.
+  const inhouseHotelForBooking = (block) => ({
+    ...block,
+    hotelName: stripSupplierSuffix(block?.hotelName),
+  });
 
   // ─────────────────────────── helpers ────────────────────────────────
 
@@ -362,7 +659,8 @@ const ExternalApiRoomList = () => {
     if (atharvaPrebookCache[rate.rateKey]) {
       return atharvaPrebookCache[rate.rateKey];
     }
-    const { payload } = roomData || {};
+    // The rate's own supplier block (hotel code) — mapped hotels hold several.
+    const payload = payloadForRate(rate);
     const req = {
       agentId: payload?.agentId ? String(payload.agentId) : null,
       cityId: payload?.cityId || null,
@@ -383,8 +681,9 @@ const ExternalApiRoomList = () => {
     };
     try {
       const resp = await axiosInstance.post(
-        "/api/hotel-booking/atharva/prebook",
+        "/api/hotel-booking/rate-check/3",
         req,
+        { timeout: SUPPLIER_SEARCH_TIMEOUT_MS },
       );
       const data = resp?.data || {};
       if (data.success) {
@@ -392,11 +691,7 @@ const ExternalApiRoomList = () => {
       }
       return data;
     } catch (err) {
-      const backendMsg =
-        err?.response?.data?.message ||
-        err?.response?.data?.error ||
-        err?.message ||
-        "Prebook request failed";
+      const backendMsg = rateCheckErrorMessage(err) || "Prebook request failed";
       return { success: false, message: backendMsg };
     }
   };
@@ -421,7 +716,8 @@ const ExternalApiRoomList = () => {
     if (cached && Date.now() - cached.at < GRN_RECHECK_TTL_MS) {
       return cached.data;
     }
-    const { payload } = roomData || {};
+    // The rate's own supplier block (hotel code) — mapped hotels hold several.
+    const payload = payloadForRate(rate);
     const req = {
       hotelCode: payload?.hotelCode,
       checkInDate: payload?.checkInDate,
@@ -432,11 +728,16 @@ const ExternalApiRoomList = () => {
       rateKey: rate.rateKey,
       groupCode: rate.tokenId || null,
       roomCode: rate.roomTypeCode || null,
+      // GRN search session the rate key belongs to (from the room list).
+      // Recheck runs on it, not on a newer search of the same hotel; once
+      // it has expired the answer is searchAgain.
+      supplierSessionId: rate.supplierSessionId || null,
     };
     try {
       const resp = await axiosInstance.post(
-        "/api/hotel-booking/grn/recheck",
+        "/api/hotel-booking/rate-check/20",
         req,
+        { timeout: SUPPLIER_SEARCH_TIMEOUT_MS },
       );
       const data = resp?.data || {};
       if (data.success) {
@@ -447,11 +748,7 @@ const ExternalApiRoomList = () => {
       }
       return data;
     } catch (err) {
-      const backendMsg =
-        err?.response?.data?.message ||
-        err?.response?.data?.error ||
-        err?.message ||
-        "Recheck request failed";
+      const backendMsg = rateCheckErrorMessage(err) || "Recheck request failed";
       return { success: false, message: backendMsg };
     }
   };
@@ -465,8 +762,9 @@ const ExternalApiRoomList = () => {
    *     nonRefundable, roomCategory, mealPlan }
    */
   const fetchDarinaPrebook = async (rate) => {
-    const payload = roomData?.payload || {};
-    const hotel = roomData?.hotels?.[0] || {};
+    // The rate's own supplier block — mapped hotels hold several.
+    const hotel = blockOfRate(rate) || {};
+    const payload = payloadForBlock(blockOfRate(rate));
     const firstRoom = payload?.rooms?.[0] || {};
     const req = {
       agentId: payload?.agentId ? String(payload.agentId) : null,
@@ -486,16 +784,13 @@ const ExternalApiRoomList = () => {
     };
     try {
       const resp = await axiosInstance.post(
-        "/api/hotel-booking/darina/prebook",
+        "/api/hotel-booking/rate-check/16",
         req,
+        { timeout: SUPPLIER_SEARCH_TIMEOUT_MS },
       );
       return resp?.data || { success: false, message: "Empty response" };
     } catch (err) {
-      const backendMsg =
-        err?.response?.data?.message ||
-        err?.response?.data?.error ||
-        err?.message ||
-        "Prebook request failed";
+      const backendMsg = rateCheckErrorMessage(err) || "Prebook request failed";
       return { success: false, message: backendMsg };
     }
   };
@@ -525,18 +820,88 @@ const ExternalApiRoomList = () => {
     };
     try {
       const resp = await axiosInstance.post(
-        "/api/hotel-booking/ratehawk/prebook",
+        "/api/hotel-booking/rate-check/14",
         req,
+        { timeout: SUPPLIER_SEARCH_TIMEOUT_MS },
       );
       return resp?.data || { success: false, message: "Empty response" };
     } catch (err) {
-      const backendMsg =
-        err?.response?.data?.message ||
-        err?.response?.data?.error ||
-        err?.message ||
-        "Prebook request failed";
+      const backendMsg = rateCheckErrorMessage(err) || "Prebook request failed";
       return { success: false, message: backendMsg };
     }
+  };
+
+  /**
+   * After the RateHawk prebook(s): when RateHawk returned a rate at another
+   * price (changes.price_changed — the backend lets it be up to
+   * app.ratehawk.booking.price-increase-percent higher), the user first sees
+   * the old and new price and Room Details opens only once they accept it;
+   * "Go back to rates" leaves them on the list (certification, "Prebook
+   * method usage"). Otherwise Room Details opens straight away.
+   * `searchRates[i]` is the room list's rate of room i, `liveResults[i]` its
+   * prebook answer. A multi-room search passes its one rate and
+   * `roomsTogether` (the number of rooms it books): RateHawk prices every room
+   * in that one rate, so its old and new prices are already the totals.
+   */
+  const openRatehawkRoomDetails = (searchRates, liveResults, roomsTogether = 1) => {
+    const items = searchRates
+      .map((r, i) => {
+        const live = liveResults[i];
+        if (live?.priceChanged !== true) return null;
+        return {
+          roomLabel: [
+            roomsTogether > 1
+              ? `All ${roomsTogether} rooms`
+              : searchRates.length > 1
+                ? `Room ${i + 1}`
+                : null,
+            live.roomCategory || r?.roomCategory,
+            live.mealPlan || r?.mealPlan,
+          ]
+            .filter(Boolean)
+            .join(" • "),
+          priceChanged: true,
+          policyChanged: false,
+          oldPrice: r?.totalRate ?? null,
+          newPrice: live.rate ?? null,
+        };
+      })
+      .filter(Boolean);
+    if (items.length === 0) {
+      setShowBookingModal(true);
+      return;
+    }
+    const before = items.reduce((sum, it) => sum + (Number(it.oldPrice) || 0), 0);
+    const after = items.reduce((sum, it) => sum + (Number(it.newPrice) || 0), 0);
+    const up = after > before;
+    const change =
+      before > 0 && Math.abs(after - before) >= 0.005
+        ? ` (${up ? "+" : "−"}${((Math.abs(after - before) / before) * 100).toFixed(1)}%)`
+        : "";
+    setGrnChangeNotice({
+      title: up ? "Price increased" : "Price changed",
+      intro: (
+        <>
+          The price of this rate {up ? "went up" : "changed"} when it was
+          checked just now, before booking
+          {before > 0 && (
+            <>
+              : <strong>{formatPrice(before)}</strong> →{" "}
+              <strong>{formatPrice(after)}</strong>
+              {change}
+            </>
+          )}
+          . The booking will use the <strong>new</strong> price. Accept it to
+          continue, or go back and choose another rate.
+        </>
+      ),
+      acceptLabel: "Accept new price & continue",
+      items,
+      onAccept: () => {
+        setGrnChangeNotice(null);
+        setShowBookingModal(true);
+      },
+    });
   };
 
   /**
@@ -561,24 +926,24 @@ const ExternalApiRoomList = () => {
       arrivalDate: payload.checkInDate,
       agentId: payload?.agentId != null ? String(payload.agentId) : null,
       currentTotalRate: rate?.totalRate ?? null,
+      // Valuation can move the deadline; the charges stay as the search gave them.
+      refundBands: rate?.refundTerms?.bands ?? null,
     };
     try {
       const resp = await axiosInstance.post(
-        "/api/hotel-booking/goglobal/valuation",
+        "/api/hotel-booking/rate-check/21",
         req,
+        { timeout: SUPPLIER_SEARCH_TIMEOUT_MS },
       );
       return resp?.data || { success: false, message: "Empty response" };
     } catch (err) {
-      const backendMsg =
-        err?.response?.data?.message ||
-        err?.response?.data?.error ||
-        err?.message ||
-        "Valuation request failed";
+      const backendMsg = rateCheckErrorMessage(err) || "Valuation request failed";
       return { success: false, message: backendMsg };
     }
   };
 
-  const openPoliciesModal = async (rate, hotelDetail) => {
+  // `roomPrice` is the price the rate's card shows, for the charges in the modal.
+  const openPoliciesModal = async (rate, hotelDetail, roomPrice) => {
     const label = [rate?.roomCategory, rate?.mealPlan]
       .filter(Boolean)
       .join(" • ");
@@ -655,6 +1020,7 @@ const ExternalApiRoomList = () => {
             underCancellation: recheck.underCancellation,
             policyTimezone: recheck.policyTimezone,
             nonRefundable: recheck.nonRefundable,
+            refundTerms: recheck.refundTerms,
           });
           setPoliciesModalData({
             cancellationPolicies: recheck.cancellationPolicies || fallbackCancellation,
@@ -686,6 +1052,11 @@ const ExternalApiRoomList = () => {
             // keeps showing GRN's free-text notes.
             rateComments: fallbackRateComments,
           });
+        } else if (recheck?.searchAgain) {
+          // Search session expired: the policy can't be verified and the
+          // rate can't be booked — offer the new search instead.
+          setShowPoliciesModal(false);
+          setRateGone({ message: recheck.message });
         } else {
           setPrebookError(recheck?.message || "Recheck failed.");
           console.warn("GRN recheck: no policy returned:", recheck?.message);
@@ -707,15 +1078,72 @@ const ExternalApiRoomList = () => {
       // modal. The GoGlobal Remark is already part of cancellation[] (the BE
       // appends it), so it renders in the policy list below the deadline.
       const isGoGlobal = supplierApiId === apiIdMapping.GOGLOBAL;
+      // In-house rate of a mapped hotel: Terms & Conditions are not in the
+      // search response, so lazy-fetch them (cached per local hotel id) from
+      // the same endpoint RoomList / HotelBookingPage use.
+      const inhouseTermsHotelId =
+        supplierApiId === apiIdMapping.INHOUSE && inlineTerms.length === 0
+          ? inhouseLocalHotelId(hotelDetail)
+          : null;
+      const cachedInhouseTerms =
+        inhouseTermsHotelId != null
+          ? inhouseTermsCache[inhouseTermsHotelId]
+          : undefined;
       setPrebookError(null);
       setPoliciesModalData({
         cancellationPolicies: cancellation,
-        termsAndConditions: inlineTerms,
+        termsAndConditions: cachedInhouseTerms || inlineTerms,
         selectedRoomLabel: label,
         nonRefundable: isNonRefundable,
         deadlineDate: isGoGlobal ? rate?.deadlineDate || null : null,
+        // RateHawk rows state their exact UAE times and time zone in their
+        // own words, so the date-only "Valid:" line is left off, and charges
+        // follow the display currency (ratehawkPolicyLine).
+        ratehawkRows: Number(supplierApiId) === apiIdMapping.RATEHAWK,
+        // IWTX: the terms in plain words instead of the supplier's raw rows.
+        summary:
+          Number(supplierApiId) === apiIdMapping.IWTX
+            ? describeCancellation({
+                terms: rate?.refundTerms,
+                rows: cancellation,
+                price: roomPrice ?? rate?.totalRate,
+                nights: stayNights,
+                checkIn: roomData?.payload?.checkInDate,
+                formatPrice,
+                timeLabel: DEADLINE_TIME_EOD,
+              })
+            : null,
+        // Marks the modal content the T&C fetch below belongs to, so a late
+        // response never lands on a modal since reopened for another rate.
+        inhouseTermsFor:
+          inhouseTermsHotelId != null ? `${inhouseTermsHotelId}|${label}` : null,
       });
       setShowPoliciesModal(true);
+      if (inhouseTermsHotelId != null && cachedInhouseTerms === undefined) {
+        const termsFor = `${inhouseTermsHotelId}|${label}`;
+        try {
+          const res = await axiosInstance.get(
+            `/api/hotels/${inhouseTermsHotelId}/terms-and-conditions`,
+          );
+          const terms = Array.isArray(res?.data) ? res.data : [];
+          setInhouseTermsCache((prev) => ({
+            ...prev,
+            [inhouseTermsHotelId]: terms,
+          }));
+          setPoliciesModalData((prev) =>
+            prev.inhouseTermsFor === termsFor
+              ? { ...prev, termsAndConditions: terms }
+              : prev,
+          );
+        } catch (err) {
+          console.error("T&C fetch failed:", err);
+          // Cache empty so re-opening the modal doesn't retry every time.
+          setInhouseTermsCache((prev) => ({
+            ...prev,
+            [inhouseTermsHotelId]: [],
+          }));
+        }
+      }
       return;
     }
 
@@ -736,6 +1164,7 @@ const ExternalApiRoomList = () => {
           cancellationPolicies: prebook.cancellationPolicies || [],
           termsAndConditions: inlineTerms,
           selectedRoomLabel: label,
+          nonRefundable: prebook.nonRefundable,
           // Aggregated Atharva Policies[].Remark from the prebook — shown as
           // a top-of-modal notice (includes "IMPORTANT NOTE …" content).
           remark: prebook.remark || null,
@@ -766,16 +1195,13 @@ const ExternalApiRoomList = () => {
     }
   };
 
-  const getRefundStatusBadgeInRoomList = (nonRefundable) => {
-    const value = String(nonRefundable).toLowerCase();
-    switch (value) {
-      case "false":
-        return <Badge bg="success">Flexible</Badge>;
-      case "true":
-        return <Badge bg="danger">Non-Refundable</Badge>;
-      default:
-        return <Badge bg="secondary">{String(nonRefundable)}</Badge>;
-    }
+  // A rate as the page should treat it: for Atharva, the prebook's answer
+  // replaces the search's estimate once the operator has opened the policies.
+  const rateWithPrebook = (rate) => {
+    const prebook = atharvaPrebookCache?.[rate?.rateKey];
+    return prebook?.refundTerms
+      ? { ...rate, refundTerms: prebook.refundTerms, nonRefundable: prebook.nonRefundable }
+      : rate;
   };
 
   // ─── GRN recheck → mapped-rate overlay ─────────────────────────────
@@ -794,6 +1220,7 @@ const ExternalApiRoomList = () => {
     if (recheck.totalPrice != null) mapped.rateWithoutMarkup = recheck.totalPrice;
     if (recheck.currency) mapped.currency = recheck.currency;
     if (recheck.nonRefundable != null) mapped.nonRefundable = recheck.nonRefundable;
+    if (recheck.refundTerms) mapped.refundTerms = recheck.refundTerms;
     if (Array.isArray(recheck.cancellationPolicies)) {
       mapped.cancellationPolicy = recheck.cancellationPolicies;
     }
@@ -823,6 +1250,8 @@ const ExternalApiRoomList = () => {
     // rooms[].rateKey.
     if (recheck.rateKey) mapped.atharvaRateKey = recheck.rateKey;
     if (recheck.groupCode) mapped.atharvaTokenId = recheck.groupCode;
+    // The session the recheck ran on — the booking must go out on it.
+    if (recheck.grnSearchId) mapped.supplierSessionId = recheck.grnSearchId;
     mapped.grnPriceChanged = recheck.priceChanged === true;
     mapped.grnPolicyChanged = recheck.policyChanged === true;
     mapped.contractLabel = mapped.contractLabel || "Verified rate (GRN)";
@@ -868,6 +1297,7 @@ const ExternalApiRoomList = () => {
         underCancellation: recheck.underCancellation,
         policyTimezone: recheck.policyTimezone,
         nonRefundable: recheck.nonRefundable,
+        refundTerms: recheck.refundTerms,
       }),
     };
   };
@@ -902,17 +1332,6 @@ const ExternalApiRoomList = () => {
     }
   };
 
-  const getRefundStatusBadge = (refundStatus) => {
-    switch (refundStatus) {
-      case "FLEXIBLE":
-        return <Badge bg="success">Flexible</Badge>;
-      case "NON REFUNDABLE":
-        return <Badge bg="danger">Non-Refundable</Badge>;
-      default:
-        return <Badge bg="secondary">{refundStatus}</Badge>;
-    }
-  };
-
   const formatPrice = (price) => {
     // Rates stay in AED; convert only for display using the carried-over
     // factor from the search page. bookingData / credit checks continue
@@ -936,6 +1355,20 @@ const ExternalApiRoomList = () => {
   // we convert with the same factor the rest of the page uses; when it's
   // in some other currency (a property charging locally) we render it
   // unconverted so an AED factor never touches the wrong quote.
+  // RateHawk taxes NOT included in the price (tax_data.taxes[] with
+  // included_by_supplier=false): the live prebook's figures win, else the
+  // search's. Paid at the hotel, shown separately, never added to the rate.
+  const ratehawkPayableAtHotel = (live, rate) => {
+    const fromLive =
+      live?.payableAtHotelAmount != null || !!live?.payableAtHotelDescription;
+    const src = fromLive ? live : rate;
+    return {
+      payableAtHotelAmount: src?.payableAtHotelAmount ?? null,
+      payableAtHotelCurrency: src?.payableAtHotelCurrency ?? null,
+      payableAtHotelDescription: src?.payableAtHotelDescription ?? null,
+    };
+  };
+
   const renderPayableAtHotelPill = (rate) => {
     const amount = rate?.payableAtHotelAmount;
     const label = rate?.payableAtHotelDescription;
@@ -978,13 +1411,62 @@ const ExternalApiRoomList = () => {
 
   // Shared filter state — same hook every other room-list page uses.
   const filters = useRoomFilters();
+  const { setRefundFilter } = filters;
 
   // Rate → normalised shape the shared predicate understands.
-  const rateMatches = (rate) =>
-    filters.rateMatches({
-      isNonRefundable: String(rate.nonRefundable).toLowerCase() === "true",
-      mealPlan: rate.mealPlan,
+  //
+  // Refund: read the same label the card badge shows. For ATHARVA the search
+  // can only estimate it and the prebook (cached per rateKey) has the answer.
+  //
+  // Room Type: the checkboxes are the inhouse master names ("Room with
+  // BreakFast", …) while suppliers send "Bed and Breakfast", "BB",
+  // "half-board", "nomeal", … — the shared predicate compares names exactly,
+  // so ticking any Room Type used to hide every API rate. Map the supplier
+  // meal plan onto the master name of the same board category first.
+  const rateMatches = (rate) => {
+    return filters.rateMatches({
+      label: labelOfRate(rateWithPrebook(rate)),
+      mealPlan: roomTypeNameForRate(rate, filters.roomTypeOptions),
     });
+  };
+
+  // Room-name search — matches on full name, and expands a handful of
+  // common trade abbreviations so shorthand like "DLX" hits "Deluxe".
+  const [roomSearch, setRoomSearch] = useState("");
+  const ROOM_ABBREVIATIONS = {
+    dlx: "deluxe",
+    dlux: "deluxe",
+    del: "deluxe",
+    sut: "suite",
+    ste: "suite",
+    std: "standard",
+    stnd: "standard",
+    sup: "superior",
+    supr: "superior",
+    exe: "executive",
+    exec: "executive",
+    pre: "premium",
+    prem: "premium",
+    pres: "presidential",
+    jr: "junior",
+    apt: "apartment",
+    twn: "twin",
+    kng: "king",
+    qn: "queen",
+    fmy: "family",
+  };
+  const matchesRoomSearch = (name) => {
+    const q = String(roomSearch || "").trim().toLowerCase();
+    if (!q) return true;
+    const n = String(name || "").toLowerCase();
+    if (n.includes(q)) return true;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return tokens.every((t) => {
+      if (n.includes(t)) return true;
+      const expanded = ROOM_ABBREVIATIONS[t];
+      return expanded ? n.includes(expanded) : false;
+    });
+  };
 
   // ─────────────────────────── effects ────────────────────────────────
   useEffect(() => {
@@ -992,10 +1474,12 @@ const ExternalApiRoomList = () => {
       try {
         setLoading(true);
         setError(null);
+        setSupplierProgress(null);
 
         let payload = location.state?.payload;
         let meta = location.state?.meta;
         let currencyInfo = location.state?.currency;
+        let refundPolicy = location.state?.refundPolicy;
 
         if (!payload) {
           try {
@@ -1005,6 +1489,7 @@ const ExternalApiRoomList = () => {
               payload = parsed.payload;
               meta = parsed.meta;
               currencyInfo = parsed.currency || currencyInfo;
+              refundPolicy = parsed.refundPolicy;
               setHotelStaticData(meta);
               setSearchPayload(payload);
             }
@@ -1012,6 +1497,12 @@ const ExternalApiRoomList = () => {
             console.error("Error parsing sessionStorage:", e);
           }
         }
+
+        // Open with the Refund Policy box ticked on the search page (or
+        // handed on by RoomList for a mapped hotel), before the rates
+        // arrive. Nothing ticked there leaves the filter as it is.
+        const passedRefundFilter = refundFilterOfPolicy(refundPolicy);
+        if (passedRefundFilter) setRefundFilter(passedRefundFilter);
 
         if (currencyInfo) {
           setDisplayCurrency({
@@ -1027,36 +1518,171 @@ const ExternalApiRoomList = () => {
           return;
         }
 
-        // For GRN multi-room searches, ask the backend to include
-        // non-bundled + partial-bundled rates alongside bundled ones in the
-        // response. The rates come back tagged with a `bundleType` field so
-        // the UI can toggle between "Book as one package" (bundled) and
-        // "Pick per room" (non-bundled) without a second network trip.
-        // Single-room and non-GRN searches are unaffected — the flag is
-        // GRN-scoped on the backend and other suppliers ignore it.
-        const isGrnMultiRoom =
-          Number(payload?.apiId) === 20 && (payload?.rooms || []).length > 1;
-        // GoGlobal (apiId 21) multi-room opt-in. When more than one room is
-        // requested, ask the backend to fan out to K parallel single-room
-        // HOTEL_SEARCH_REQUEST calls (spec §6) so each returned offer has
-        // its own HotelSearchCode covering exactly one physical room. The
-        // FE then filters offers per slot by roomSlotIndex and fires K
-        // valuations (§7) + K bookings (§8) under one BasketNumber.
-        // Single-room GoGlobal searches skip the flag → existing bundle
-        // path runs unchanged; other suppliers ignore the flag.
-        const isGoGlobalMultiRoomSearch =
-          Number(payload?.apiId) === 21 && (payload?.rooms || []).length > 1;
-        let searchBody = payload;
-        if (isGrnMultiRoom) {
-          searchBody = { ...searchBody, includeNonBundled: true };
+        // Hand-off from RoomList.jsx: the in-house room search of a hotel
+        // mapped across several suppliers already returned every supplier's
+        // block, so reuse that response — once, and only for this exact
+        // search — instead of running the search again. The key is removed
+        // either way so a stale hand-off can never be picked up later.
+        let searchData = null;
+        try {
+          const prefetchRaw = sessionStorage.getItem(ROOM_LIST_PREFETCH_KEY);
+          if (prefetchRaw) {
+            sessionStorage.removeItem(ROOM_LIST_PREFETCH_KEY);
+            const prefetch = JSON.parse(prefetchRaw);
+            if (
+              prefetch?.response &&
+              prefetch.payloadKey === JSON.stringify(payload)
+            ) {
+              searchData = prefetch.response;
+            }
+          }
+        } catch (e) {
+          console.error("Error reading roomListPrefetch:", e);
         }
-        if (isGoGlobalMultiRoomSearch) {
-          searchBody = { ...searchBody, goglobalPerRoomMode: true };
-        }
-        const res = await axiosInstance.post("/api/hotel-rooms/search", searchBody);
 
-        if (!res.data || res.data.success === false) {
-          const message = res.data?.message || "Search failed. Please try again.";
+        // Last-minute supplier flow (LastMinuteBookingPage → here): in-house
+        // last-minute deals have their own room list and booking flow, so a
+        // mapped hotel's in-house block is not offered on this page. Same for
+        // the Long Stay supplier flow: in-house long-stay contracts have their
+        // own room list too, and this block would carry normal contract rates.
+        // Same again for the Day Stay supplier flow (day-stay contracts have
+        // their own room list).
+        const keepBlock = (h) =>
+          !(
+            (payload?.lastMinuteBooking === true ||
+              payload?.longStayBooking === true ||
+              payload?.dayStayBooking === true) &&
+            isInhouseResponseBlock(h)
+          );
+        // Rates sorted cheapest first; for a mapped hotel each rate is tagged
+        // with the index of the block it came from so it is re-checked and
+        // booked through its own supplier.
+        const enrichBlock = (h, blockIndex, tagRates) => ({
+          ...h,
+          roomCategories: (h.roomCategories || []).map((c) => {
+            const sortedRates = (c.availableRates || [])
+              .slice()
+              .sort((a, b) => (a.totalRate || 0) - (b.totalRate || 0));
+            return {
+              ...c,
+              availableRates: tagRates
+                ? sortedRates.map((r) => ({ ...r, _blockIndex: blockIndex }))
+                : sortedRates,
+            };
+          }),
+        });
+
+        if (!searchData) {
+          // For GRN multi-room searches, ask the backend to include
+          // non-bundled + partial-bundled rates alongside bundled ones in the
+          // response. The rates come back tagged with a `bundleType` field so
+          // the UI can toggle between "Book as one package" (bundled) and
+          // "Pick per room" (non-bundled) without a second network trip.
+          // Single-room searches are unaffected — the flag is GRN-scoped on
+          // the backend and other suppliers ignore it.
+          //
+          // A mapped hotel asks every one of its suppliers at once, so both
+          // this flag and the GoGlobal one below go on EVERY multi-room
+          // search, not only when the clicked card was GRN / GoGlobal —
+          // otherwise a mapped GRN or GoGlobal hotel answers with rates its
+          // multi-room booking can't use.
+          const isMultiRoomSearch = (payload?.rooms || []).length > 1;
+          const isGrnMultiRoom = isMultiRoomSearch;
+          // GoGlobal (apiId 21) multi-room opt-in. When more than one room is
+          // requested, ask the backend to fan out to K parallel single-room
+          // HOTEL_SEARCH_REQUEST calls (spec §6) so each returned offer has
+          // its own HotelSearchCode covering exactly one physical room. The
+          // FE then filters offers per slot by roomSlotIndex and fires K
+          // valuations (§7) + K bookings (§8) under one BasketNumber.
+          // Single-room GoGlobal searches skip the flag → existing bundle
+          // path runs unchanged; other suppliers ignore the flag.
+          const isGoGlobalMultiRoomSearch = isMultiRoomSearch;
+          let searchBody = payload;
+          if (isGrnMultiRoom) {
+            searchBody = { ...searchBody, includeNonBundled: true };
+          }
+          if (isGoGlobalMultiRoomSearch) {
+            searchBody = { ...searchBody, goglobalPerRoomMode: true };
+          }
+
+          // Streamed search: every supplier of a mapped hotel is asked at once
+          // and its room types show the moment it answers — the page no longer
+          // waits for the slowest supplier. Earlier blocks are never rebuilt,
+          // so a rate the operator already picked stays the same object.
+          const streamed = [];
+          let shown = false;
+          try {
+            const done = await streamRoomSearch(searchBody, {
+              onStart: (ev) =>
+                setSupplierProgress({
+                  expected: (ev.suppliers || []).length,
+                  answered: 0,
+                  statuses: [],
+                  done: false,
+                  masterHotelId: ev.masterHotelId,
+                  masterHotelName: ev.masterHotelName,
+                  roomMappingEnabled: ev.roomMappingEnabled === true,
+                }),
+              onSupplier: (ev) => {
+                (ev.hotels || []).filter(keepBlock).forEach((h) => {
+                  streamed.push(enrichBlock(h, streamed.length, true));
+                });
+                setSupplierProgress((p) =>
+                  p
+                    ? { ...p, answered: p.answered + 1, statuses: [...p.statuses, ev.status] }
+                    : p,
+                );
+                if (streamed.length > 0) {
+                  setRoomData({
+                    success: true,
+                    hotels: [...streamed],
+                    meta: meta || {},
+                    payload,
+                  });
+                  if (!shown) {
+                    shown = true;
+                    setLoading(false);
+                  }
+                }
+              },
+            });
+            setSupplierProgress((p) => ({
+              ...(p || {}),
+              done: true,
+              statuses: done.supplierStatus || p?.statuses || [],
+            }));
+            if (streamed.length > 0) {
+              setRoomData({
+                ...done,
+                success: true,
+                hotels: [...streamed],
+                meta: meta || {},
+                payload,
+              });
+              return;
+            }
+            searchData = { ...done, hotels: [] };
+          } catch (streamErr) {
+            if (!streamErr?.beforeData) {
+              console.error("Room search stream broke off:", streamErr);
+              setSupplierProgress((p) => ({ ...(p || {}), done: true, interrupted: true }));
+              if (shown) return;
+            }
+            // Nothing arrived (expired login, older backend, network): the
+            // plain search, which also runs the silent token refresh.
+            setSupplierProgress(null);
+          }
+
+          if (!searchData) {
+            const res = await axiosInstance.post("/api/hotel-rooms/search", searchBody, {
+              timeout: SUPPLIER_SEARCH_TIMEOUT_MS,
+            });
+            searchData = res.data;
+          }
+        }
+
+        if (!searchData || searchData.success === false) {
+          const message = searchData?.message || "Search failed. Please try again.";
           if (message.toLowerCase().includes("no availability found")) {
             setShowUnavailableModal(true);
           } else {
@@ -1066,17 +1692,16 @@ const ExternalApiRoomList = () => {
           return;
         }
 
+        const searchBlocks = (searchData.hotels || []).filter(keepBlock);
+        // Mapped hotel (one block per supplier): tag every rate with its
+        // block. A single block stays untagged.
+        const tagRatesWithBlock = searchBlocks.length > 1;
+
         const enriched = {
-          ...res.data,
-          hotels: (res.data.hotels || []).map((h) => ({
-            ...h,
-            roomCategories: (h.roomCategories || []).map((c) => ({
-              ...c,
-              availableRates: (c.availableRates || [])
-                .slice()
-                .sort((a, b) => (a.totalRate || 0) - (b.totalRate || 0)),
-            })),
-          })),
+          ...searchData,
+          hotels: searchBlocks.map((h, blockIndex) =>
+            enrichBlock(h, blockIndex, tagRatesWithBlock),
+          ),
           meta: meta || {},
           payload,
         };
@@ -1091,40 +1716,219 @@ const ExternalApiRoomList = () => {
     };
 
     fetchRooms();
-  }, [location.state]);
+    // setRefundFilter is the hook's state setter and never changes, so this
+    // still runs once per search.
+  }, [location.state, setRefundFilter]);
+
+  // A renamed hotel: the supplier's live reply names it differently from the
+  // search results card the user came from. The server saves the live name for
+  // the next search; the room page tells the search tab still open behind this
+  // one, so its card changes now, and books under the live name, not the card's
+  // (utils/liveHotelNames, IWTX only). Null for a mapped hotel: its card and
+  // header show the group's name, not one supplier's.
+  const streamMasterHotelId = supplierProgress?.masterHotelId;
+  const streamMasterHotelName = supplierProgress?.masterHotelName;
+  const liveHotelName = useMemo(() => {
+    const blocks = roomData?.hotels;
+    if (!Array.isArray(blocks) || blocks.length === 0) return null;
+    if (roomData.masterHotelId != null || streamMasterHotelId != null || streamMasterHotelName) {
+      return null;
+    }
+    const hotelCode = String(roomData.payload?.hotelCode ?? "").trim();
+    if (!hotelCode) return null;
+    const block = blocks.find(
+      (h) => h?.hotelId != null && String(h.hotelId).trim() === hotelCode,
+    );
+    if (!block) return null;
+    return liveHotelNameMessage({
+      apiId: roomData.payload?.apiId,
+      hotelCode,
+      hotelName: stripSupplierSuffix(block.hotelName),
+    });
+  }, [roomData, streamMasterHotelId, streamMasterHotelName]);
+  useEffect(() => {
+    if (liveHotelName) announceLiveHotelName(liveHotelName);
+  }, [liveHotelName]);
+  // Hotel details for the booking page when booking `block`'s rates.
+  const bookingHotelStaticData = (block) =>
+    withLiveHotelName(roomData?.meta, liveHotelName, {
+      apiId: resolveApiId(block),
+      hotelCode: block?.hotelId,
+    });
 
   // Agent credit balance — same endpoint / same fallback keys as Inhouse.
   useEffect(() => {
     const aId = roomData?.payload?.agentId;
     if (!aId) {
       setAgentBalance(null);
+      setAgentBalanceDisplay(null);
+      setAgentBalanceCurrency("AED");
       return;
     }
     let cancelled = false;
     axiosInstance
       .get(`/api/agent-credit-limit/agent/${aId}`)
       .then((res) => {
-        if (!cancelled) {
-          setAgentBalance(
+        if (cancelled) return;
+        setAgentBalance(
+          res?.data?.effectiveAvailableCreditLimit ??
+            res?.data?.availableCreditLimit ??
+            null,
+        );
+        setAgentBalanceDisplay(
+          res?.data?.effectiveAvailableCreditLimitInAgentCurrency ??
+            res?.data?.availableCreditLimitInAgentCurrency ??
             res?.data?.effectiveAvailableCreditLimit ??
-              res?.data?.availableCreditLimit ??
-              null,
-          );
-        }
+            res?.data?.availableCreditLimit ??
+            null,
+        );
+        setAgentBalanceCurrency(res?.data?.currencyCode || "AED");
       })
       .catch(() => {
-        if (!cancelled) setAgentBalance(null);
+        if (!cancelled) {
+          setAgentBalance(null);
+          setAgentBalanceDisplay(null);
+          setAgentBalanceCurrency("AED");
+        }
       });
     return () => {
       cancelled = true;
     };
   }, [roomData]);
 
+  // Mapped hotel with an in-house block: the in-house free-cancellation
+  // deadline is checkInDate − the hotel's max cancellation nights (same
+  // fetch + rule as RoomList / HotelBookingPage), not a per-rate field.
+  // Skipped (null) for every hotel without an in-house block.
+  useEffect(() => {
+    const inhouseBlock = (roomData?.hotels || []).find(
+      (h) => resolveApiId(h) === apiIdMapping.INHOUSE,
+    );
+    const localId = inhouseBlock ? inhouseLocalHotelId(inhouseBlock) : null;
+    if (localId == null) {
+      setInhouseMaxCancellationNights(null);
+      return undefined;
+    }
+    let cancelled = false;
+    axiosInstance
+      .get(`/api/hotels/${localId}/max-cancellation-nights`, {
+        params: { checkIn: roomData?.payload?.checkInDate },
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const n = Number(res?.data);
+        setInhouseMaxCancellationNights(Number.isFinite(n) ? n : 0);
+      })
+      .catch(() => {
+        // No policy configured / call failed — leave null so the pill falls
+        // back to the rate's own policy rows rather than inventing a date.
+        if (!cancelled) setInhouseMaxCancellationNights(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomData]);
+
+  const inhouseDeadline = resolveInhouseDeadline(
+    roomData?.payload?.checkInDate,
+    inhouseMaxCancellationNights,
+  );
   // Initialise one selection slot per requested room the first time (or
   // whenever the slot count changes). Preserves picks across filter /
   // view-mode toggles.
   const numRooms = (roomData?.payload?.rooms || []).length || 1;
   const isMultiRoom = numRooms > 1;
+
+  // IWTX (12) / X3 (15), rooms with different guests: each rate is priced for
+  // one of the rooms (rate.roomSrNo), so a room may only take its own rates.
+  // Rooms with the same guests keep the full list in every room, as before. So
+  // does a block whose rates name no room past the first: its supplier does
+  // not say which room a rate is for.
+  const searchedRoomsDiffer =
+    isMultiRoom &&
+    new Set(
+      (roomData?.payload?.rooms || []).map((r) =>
+        JSON.stringify([Number(r?.adults) || 0, (r?.childAges || []).map(Number)]),
+      ),
+    ).size > 1;
+  const blocksPricedPerRoom = new Set(
+    searchedRoomsDiffer
+      ? responseBlocks.filter((block) =>
+          (block?.roomCategories || []).some((c) =>
+            (c?.availableRates || []).some((r) => Number(r?.roomSrNo) > 1),
+          ),
+        )
+      : [],
+  );
+  const isRateOfAnotherRoom = (rate, roomSlotIndex) =>
+    ["12", "15"].includes(String(selectionApiIdOfRate(rate) || "")) &&
+    rate?.roomSrNo != null &&
+    blocksPricedPerRoom.has(blockOfRate(rate)) &&
+    Number(rate.roomSrNo) !== roomSlotIndex + 1;
+
+  // RateHawk (14), multi-room search: each rate is ONE offer for every room
+  // and guest of the search, at one total, for the same room type
+  // (certification, "Multiroom booking"). Picking it in any room picks it for
+  // all of them, and its price reads as the total for all rooms.
+  const ratehawkRateCoversAllRooms = (rate) =>
+    isMultiRoom && String(selectionApiIdOfRate(rate) || "") === "14";
+  const hasRatehawkRates =
+    isMultiRoom &&
+    responseBlocks.some((block) =>
+      (block?.roomCategories || []).some((c) =>
+        (c?.availableRates || []).some(ratehawkRateCoversAllRooms),
+      ),
+    );
+
+  // Amount a rate card prints as its price (multi-room: the rate's total;
+  // single room: rate × rooms, falling back to the total). All suppliers
+  // put the MARKED-UP figure in these two fields, so the accordion header
+  // ("From …") reads the same number as the cards beneath it.
+  const displayTotalOf = (rate) =>
+    Number(
+      isMultiRoom
+        ? rate?.totalRate || 0
+        : rate?.roomRateBasedOnRoomCount || rate?.totalRate || 0,
+    ) || 0;
+
+  /**
+   * Room Mapping on: what a combined room shows for one room slot, out of the
+   * rates already allowed there. That is its cheapest rate, plus a rate already
+   * picked for this slot if a cheaper one has since appeared, so the pick can
+   * still be seen and removed. In a multi-room search "cheapest" means cheapest
+   * among the rates this slot can still take (one booking = one supplier, and
+   * Atharva needs one rate group); otherwise, once Room 1 is picked, Room 2
+   * could show only another supplier's rate that can't be chosen.
+   */
+  const cheapestRatesForSlot = (rates, roomSlotIndex) => {
+    const canBePicked = (rate) => {
+      if (!isMultiRoom) return true;
+      if (crossSupplierLockSlot(roomSlotIndex, rate) !== -1) return false;
+      if (isAtharvaV2(selectionApiIdOfRate(rate))) {
+        return (
+          atharvaV2FitsSlot(rate, roomSlotIndex, isMultiRoom) &&
+          atharvaV2FitsCombination(rate, roomSlotIndex, selectedRooms, isMultiRoom)
+        );
+      }
+      if (String(selectionApiIdOfRate(rate) || "") !== "3" || !rate?.hKey) return true;
+      const otherPick = selectedRooms.find(
+        (r, i) => i !== roomSlotIndex && r?.selectedRate,
+      );
+      const otherHKey = otherPick?.selectedRate?.hKey;
+      return !otherHKey || otherHKey === rate.hKey;
+    };
+    const pool = rates.filter(canBePicked);
+    // A rate with no price must not win and hide the real ones.
+    const priceToCompare = (rate) => displayTotalOf(rate) || Infinity;
+    const cheapest = (pool.length > 0 ? pool : rates).reduce((best, rate) =>
+      priceToCompare(rate) < priceToCompare(best) ? rate : best,
+    );
+    const picked = isMultiRoom ? selectedRooms[roomSlotIndex]?.selectedRate : null;
+    return picked && picked !== cheapest && rates.includes(picked)
+      ? [cheapest, picked]
+      : [cheapest];
+  };
 
   // Nights across the searched stay — derived once at the render scope so
   // both the rate-card breakdown ("N nights × M rooms") and the Booking
@@ -1169,8 +1973,12 @@ const ExternalApiRoomList = () => {
   // toggle, per-room picker, and group_code guard are all no-ops otherwise.
   // Derived once so all downstream render code (filter chain, click handler,
   // empty-state message) reads a single truthy value.
+  // Mapped hotel: on when one of its supplier blocks is GRN; the bundle
+  // filters below then apply to that block's rates only.
   const isGrnMultiRoomFlow =
-    Number(roomData?.payload?.apiId) === 20 && isMultiRoom;
+    (isMergedResponse
+      ? responseBlocks.some((b) => resolveApiId(b) === apiIdMapping.GRN)
+      : Number(roomData?.payload?.apiId) === 20) && isMultiRoom;
   const isNonBundledMode = isGrnMultiRoomFlow && bundleMode === "non-bundled";
 
   // For the empty-state banner: does the search response actually contain
@@ -1215,19 +2023,8 @@ const ExternalApiRoomList = () => {
     return required > available;
   };
 
-  // Resolve the effective supplier apiId for the current search. External
-  // responses come back with `apiType` on the hotel — map it back to the
-  // numeric id that /api/hotel-booking/create and the accurate-rate
-  // endpoints expect. Falls back to whatever the search payload carried.
-  const resolveApiId = (hotelObj) => {
-    const payloadApiId = roomData?.payload?.apiId;
-    const apiType =
-      hotelObj?.apiType ||
-      (typeof hotelObj?.hotelName === "string"
-        ? hotelObj.hotelName.split("(").pop().replace(")", "")
-        : "");
-    return apiIdMapping[String(apiType || "").toUpperCase()] || payloadApiId;
-  };
+  // `resolveApiId` (supplier apiId of a response block) lives with the
+  // per-supplier block helpers near the top of the component.
 
   // Map a single rate onto the shape ApiBookingPageForHotels expects
   // (selectedRate is an ARRAY of these — .map / .flatMap on the far side).
@@ -1261,7 +2058,9 @@ const ExternalApiRoomList = () => {
       roomCategory: rate?.roomCategory,
       mealPlan: rate?.mealPlan,
       contractLabel: rate?.contractLabel,
-      nonRefundable: rate?.nonRefundable,
+      // ATHARVA: the prebook's answer, when the operator has opened the policies.
+      nonRefundable: rateWithPrebook(rate)?.nonRefundable,
+      refundTerms: rateWithPrebook(rate)?.refundTerms,
       rate: rate?.totalRate,
       rateWithoutMarkup: rate?.totalRateWithoutMarkup,
       roomRateBasedOnRoomCount: rate?.roomRateBasedOnRoomCount,
@@ -1373,10 +2172,24 @@ const ExternalApiRoomList = () => {
       // rooms share one key → one common policy) from non-bundled (each
       // room has its own key → its own policy).
       rateKey: rate?.rateKey || null,
+      // GRN: the search session that rate key belongs to (sent back on
+      // booking). Null for other suppliers.
+      supplierSessionId: rate?.supplierSessionId || null,
     };
   };
 
   const handleRateSelect = (roomIndex, rate, hotelId, hotelName) => {
+    // Mapped hotel: one booking = one supplier. Once any room holds a rate,
+    // the other rooms can only take rates of that same supplier block (the
+    // cards of other suppliers are disabled with a hint; this is the guard).
+    const crossSupplierSlot = crossSupplierLockSlot(roomIndex, rate);
+    if (crossSupplierSlot !== -1) {
+      toast.error(
+        `This rate can't be combined with the rate chosen for Room ${crossSupplierSlot + 1}.`,
+      );
+      return;
+    }
+
     // ATHARVA (apiId=3) multi-room constraint: every rateKey sent to
     // HPreBooking must belong to the same VendorList (same HKey). The
     // search response splits identical-looking rates across multiple
@@ -1385,7 +2198,7 @@ const ExternalApiRoomList = () => {
     // "1005: Invalid RateKey" on prebook. Reject cross-vendor picks up
     // front with a clear message so the operator reselects instead of
     // discovering the mismatch on the booking page.
-    const currentApiId = String(roomData?.payload?.apiId || "");
+    const currentApiId = String(selectionApiIdOfRate(rate) || "");
     if (currentApiId === "3" && rate?.hKey) {
       const otherSelected = selectedRooms.find(
         (r, i) => i !== roomIndex && r?.selectedRate,
@@ -1393,8 +2206,20 @@ const ExternalApiRoomList = () => {
       const otherHKey = otherSelected?.selectedRate?.hKey;
       if (otherHKey && otherHKey !== rate.hKey) {
         toast.error(
-          "Atharva multi-room bookings require every room to be selected from the SAME rate group. Please clear the other room's selection first, or pick a rate from the same vendor group.",
+          hideSupplierName(
+            "Atharva multi-room bookings require every room to be selected from the SAME rate group. Please clear the other room's selection first, or pick a rate from the same vendor group.",
+          ),
         );
+        return;
+      }
+    }
+
+    // ATHARVA_V2 (apiId=22): every room from the same rate group (hKey) and,
+    // for a fixed group, in a combination the supplier allows.
+    if (isAtharvaV2(currentApiId)) {
+      const conflict = atharvaV2PickConflict(rate, roomIndex, selectedRooms, isMultiRoom);
+      if (conflict) {
+        toast.error(hideSupplierName(conflict));
         return;
       }
     }
@@ -1411,7 +2236,15 @@ const ExternalApiRoomList = () => {
     // different rate per room, all sharing the same group_code (enforced
     // by the picker filter above + the backend guard). Fall through to the
     // generic per-slot setter below — do NOT mirror.
-    if (currentApiId === "20" && selectedRooms.length > 1 && bundleMode === "bundled") {
+    //
+    // RATEHAWK (apiId=14) multi-room: always mirrored. A RateHawk rate is
+    // one offer for every room and guest of the search (one book_hash, one
+    // total, one room type), so rooms can't take different rates; another
+    // room type means a separate booking (certification, "Multiroom booking").
+    if (
+      selectedRooms.length > 1 &&
+      ((currentApiId === "20" && bundleMode === "bundled") || currentApiId === "14")
+    ) {
       setSelectedRooms((prev) => {
         const currentlySelectedInClicked =
           prev[roomIndex]?.selectedRate === rate;
@@ -1547,9 +2380,44 @@ const ExternalApiRoomList = () => {
    * re-fetch flow.
    */
   const handleBooking = (rate, skipCreditCheck = false) => {
-    const { payload, hotels } = roomData;
-    const hotel = hotels?.[0];
+    // The rate's OWN supplier block + the search payload re-targeted at it
+    // (apiId / hotel code). Single-supplier hotels: hotels[0] and the
+    // search payload, exactly as before.
+    const hotel = blockOfRate(rate);
     if (!hotel) return;
+    const payload = payloadForBlock(hotel);
+    const currentApiId = resolveApiId(hotel);
+
+    // ─── INHOUSE rate of a mapped hotel → in-house booking flow. ────────
+    // Same bookingData shape, credit gate and booking page as RoomList's
+    // handleBooking (shared builder in utils/inhouseBookingData). The gate
+    // only applies to NON-REFUNDABLE in-house rates, as on /room-list.
+    if (currentApiId === apiIdMapping.INHOUSE) {
+      if (
+        !skipCreditCheck &&
+        isNonRefundableRate(rate.nonRefundable) &&
+        isInsufficientBalance(rate.roomRateBasedOnRoomCount)
+      ) {
+        setPendingBookingFn(() => () => handleBooking(rate, true));
+        setShowInsufficientCreditModal(true);
+        return;
+      }
+      try {
+        const bookingData = buildInhouseSingleBookingData({
+          rate,
+          hotel: inhouseHotelForBooking(hotel),
+          meta: roomData.meta,
+          payload: inhousePayloadForBlock(hotel),
+          currency: displayCurrency,
+        });
+        sessionStorage.setItem("bookingData", JSON.stringify(bookingData));
+        window.open(INHOUSE_BOOKING_PAGE_ROUTE, "_blank");
+      } catch (err) {
+        console.error("Error preparing in-house booking data:", err);
+        alert("Unable to proceed with booking. Please try again.");
+      }
+      return;
+    }
 
     if (
       !skipCreditCheck &&
@@ -1560,7 +2428,8 @@ const ExternalApiRoomList = () => {
       return;
     }
 
-    const currentApiId = resolveApiId(hotel);
+    // The Room Details modal's Continue books with this rate's supplier.
+    setModalBlockIndex(blockIndexOfRate(rate));
 
     // ─── DARINA (apiId=16) live-rate re-check per v5.1 docs. ────────────
     // Cached search response → LIVE re-check (CheckAvailabilityWithCancellation
@@ -1600,6 +2469,7 @@ const ExternalApiRoomList = () => {
                 live.nonRefundable != null
                   ? live.nonRefundable
                   : rate.nonRefundable,
+              refundTerms: live.refundTerms ?? rate.refundTerms,
               rate: live.rate ?? rate.totalRate,
               rateWithoutMarkup:
                 live.rateWithoutMarkup ?? rate.totalRateWithoutMarkup,
@@ -1623,10 +2493,7 @@ const ExternalApiRoomList = () => {
         } catch (err) {
           console.error("Darina live-rate fetch failed:", err);
           setLoadingRate(false);
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to fetch live rate: ${backendMsg}`
@@ -1650,6 +2517,10 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
 
       if (!live?.success) {
         setLoadingRate(false);
+        if (live?.searchAgain) {
+          setRateGone({ message: live.message });
+          return;
+        }
         alert(
           live?.message ||
             "RateHawk prebook failed. Please retry or reselect the rate.",
@@ -1670,22 +2541,21 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
             live.nonRefundable != null
               ? live.nonRefundable
               : rate.nonRefundable,
+          refundTerms: live.refundTerms ?? rate.refundTerms,
           rate: live.rate ?? rate.totalRate,
           rateWithoutMarkup:
             live.rateWithoutMarkup ?? rate.totalRateWithoutMarkup,
           currency: live.currency || rate.currency,
 
           // Keep the ORIGINAL search-time h-… hash on roomTypeCode.
-          // RateHawk prebook hashes (p-…) expire quickly and, more
-          // importantly, RateHawk's /hotel/prebook/ endpoint only
-          // accepts h-… hashes — RatehawkHotelBookingService.createBooking
-          // ALWAYS runs its own prebook step 1 to obtain a fresh p-…
-          // hash right before booking/form/, per RateHawk's Recommended
-          // Flow. This FE prebook call is for display only (accurate
-          // rate + cancellation policies for the modal); reusing its
-          // p-… hash at booking time causes "hotel_not_found" once
-          // it expires (typically well within the time the operator
-          // takes to fill in guest details).
+          // This prebook is the booking's only prebook: the backend
+          // keeps its p-… hash (RatehawkPrebookHandoff, keyed by this
+          // h-… hash, 30 minutes) and createBooking goes straight to
+          // booking/form/ with it instead of prebooking again
+          // (RateHawk certification, "Workflow"). Only when that
+          // hand-off has expired does createBooking prebook itself,
+          // which needs the h-… hash (RateHawk's /hotel/prebook/
+          // rejects p-… hashes).
           roomTypeCode: rate.roomTypeCode,
           mealPlanCode: rate.mealPlanCode,
 
@@ -1695,25 +2565,59 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
               live.cancellationPolicies) ||
             rate.cancellationPolicies,
           deadlineDate: live.deadlineDate ?? rate.deadlineDate,
+
+          // Taxes RateHawk did NOT include in the price (paid at the
+          // hotel) — the live prebook's figures, else the search's.
+          ...ratehawkPayableAtHotel(live, rate),
+          // The room list's price and terms, so Room Details can say
+          // what the prebook changed.
+          ...searchedFigures(currentApiId, rate),
         },
       ];
 
       setSelectedRate(accurateRates);
       setLoadingRate(false);
-      setShowBookingModal(true);
+      // A higher price from the prebook is shown first; Room Details
+      // opens once the user accepts it.
+      openRatehawkRoomDetails([rate], [live]);
         } catch (err) {
           console.error("RateHawk live-rate fetch failed:", err);
           setLoadingRate(false);
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to fetch accurate rate: ${backendMsg}`
               : "Unable to fetch accurate rate. Please try again.",
           );
         }
+      })();
+      return;
+    }
+
+    if (isAtharvaV2(currentApiId)) {
+      // ATHARVA_V2 (apiId 22): ratedetails + pricecheck before the booking
+      // page — the price that will be honoured, the policy, the remarks and
+      // the BookingKey the booking needs. Same confirm modal as the others.
+      setLoadingRate(true);
+      (async () => {
+        const check = await fetchAtharvaV2RateCheck(
+          axiosInstance,
+          buildAtharvaV2RateCheck([rate], payload),
+        );
+        setLoadingRate(false);
+        if (!check?.success) {
+          alert(withoutSupplierName(atharvaV2FailureMessage(check)));
+          return;
+        }
+        setSelectedRate(
+          atharvaV2SelectedRates(
+            [rate],
+            check,
+            [mapRateForPayload(rate, hotel, 1)],
+            payload.hotelCode || hotel.hotelId,
+          ),
+        );
+        setShowBookingModal(true);
       })();
       return;
     }
@@ -1753,7 +2657,13 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
               mealPlan: rate.mealPlan,
               contractLabel: rate.contractLabel || "Valuated rate (GoGlobal)",
               // Confirm modal renders the refund badge on === "Y".
-              nonRefundable: rate.nonRefundable ? "Y" : "N",
+              nonRefundable:
+                rate.nonRefundable || live.refundTerms?.label === "NON_REFUNDABLE"
+                  ? "Y"
+                  : "N",
+              refundTerms: rate.nonRefundable
+                ? rate.refundTerms
+                : (live.refundTerms ?? rate.refundTerms),
               rate: valuatedTotal,
               rateWithoutMarkup: valuatedNoMarkup,
               roomRateBasedOnRoomCount: valuatedTotal,
@@ -1781,10 +2691,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
         } catch (err) {
           console.error("GoGlobal valuation fetch failed:", err);
           setLoadingRate(false);
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to fetch latest rate: ${backendMsg}`
@@ -1818,6 +2725,12 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
           const recheck = await fetchGrnRecheck(rate);
           if (!recheck?.success) {
             setLoadingRate(false);
+            // The search session behind this rate has expired (or the
+            // supplier no longer knows the rate): only a new search helps.
+            if (recheck?.searchAgain) {
+              setRateGone({ message: recheck.message });
+              return;
+            }
             alert(
               recheck?.message ||
                 "This rate is no longer available. Please reselect and try again.",
@@ -1861,10 +2774,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
         } catch (err) {
           console.error("GRN recheck fetch failed:", err);
           setLoadingRate(false);
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to verify rate: ${backendMsg}`
@@ -1893,11 +2803,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
 
           const roomsArray = [
             {
-              adult: {
-                age: (
-                  payload.rooms?.[0]?.adultAges?.[0] ?? 30
-                ).toString(),
-              },
+              adult: repriceAdults(payload.rooms?.[0]),
               ...(childArr.length ? { child: childArr } : {}),
               roomTypeCode: rate.roomTypeCode,
               mealPlanCode: rate.mealPlanCode,
@@ -1927,11 +2833,11 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
 
           const endpoint =
             currentApiId === 12
-              ? "/api/iwtx/hotel/availability"
-              : "/api/x3/hotel/availability";
+              ? "/api/hotel-rates/12/availability"
+              : "/api/hotel-rates/15/availability";
 
-          const response = await axiosInstance.post(endpoint, priceCheckReq);
-          const respHotel = response.data.hotels.hotel[0];
+          const response = await axiosInstance.post(endpoint, priceCheckReq, { timeout: SUPPLIER_SEARCH_TIMEOUT_MS });
+          const respHotel = repricedHotelOrThrow(response);
           const rooms = respHotel.roomTypeDetails.rooms.room;
           const accurateRates = rooms
             .filter((room) => room != null)
@@ -1945,6 +2851,12 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
               mealPlan: room.mealPlan,
               contractLabel: room.contractLabel,
               nonRefundable: room.nonRefundable,
+              refundTerms: repricedTerms(
+                room.nonRefundable,
+                rate.refundTerms,
+                room.refundTerms,
+              ),
+              ...searchedFigures(currentApiId, rate),
               // IWTX Rate = total for stay (matches the room-list card).
               // rateDetails.rate is per-night, which was previously used
               // here and silently under-priced the booking. Both fields
@@ -1961,11 +2873,12 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
               roomTypeCode: room.roomTypeCode ?? rate.roomTypeCode,
               mealPlanCode: room.mealPlanCode ?? rate.mealPlanCode,
               contractTokenId: room.contractTokenId ?? rate.contractTokenId,
-              // Carry the search-time cancellation policies through so
-              // ApiBookingPageForHotels can compute the deadlineDate
-              // (2 days before the earliest fromDate). Without this the
-              // deadline column on the booking list stays blank.
-              cancellationPolicy: rate.cancellationPolicies || [],
+              // The re-check's own policy rows when it sends them, else
+              // the search-time ones, so ApiBookingPageForHotels can
+              // show and save the policy the booking is made under.
+              cancellationPolicy: room.cancellationPolicies?.length
+                ? room.cancellationPolicies
+                : rate.cancellationPolicies || [],
             }));
 
           setSelectedRate(accurateRates);
@@ -1977,10 +2890,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
           // Surface backend context when available so the operator has
           // something more actionable than "please try again" — e.g. a
           // supplier config error or an upstream 502.
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to fetch accurate rate: ${backendMsg}`
@@ -1994,7 +2904,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
       try {
         const bookingData = {
           selectedRate: [mapRateForPayload(rate, hotel, 1)],
-          hotelStaticData: roomData.meta,
+          hotelStaticData: bookingHotelStaticData(hotel),
           payload: { ...payload, apiId: currentApiId },
           // See modal Continue handler for rationale.
           displayCurrency,
@@ -2016,12 +2926,28 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
    */
   const handleProceedBooking = (skipCreditCheck = false) => {
     if (!allRoomsSelected || !roomData) return;
-    const { payload, hotels } = roomData;
-    const hotel = hotels?.[0];
+    // One booking = one supplier: every slot's rate comes from the same
+    // supplier block (handleRateSelect enforces it), so the first slot's
+    // block decides the flow. Single-supplier hotels: hotels[0] and the
+    // search payload, exactly as before.
+    const hotel = blockOfRate(selectedRooms[0]?.selectedRate);
     if (!hotel) {
       alert("Hotel context missing. Please refresh and try again.");
       return;
     }
+    const bookingBlockIndex = blockIndexOfRate(selectedRooms[0]?.selectedRate);
+    if (
+      selectedRooms.some(
+        (r) => blockIndexOfRate(r.selectedRate) !== bookingBlockIndex,
+      )
+    ) {
+      alert(
+        "The selected rooms can't be booked together. Please choose all rooms from rates that can be combined.",
+      );
+      return;
+    }
+    const payload = payloadForBlock(hotel);
+    const currentApiId = resolveApiId(hotel);
 
     // NOTE: GRN partial-bundled pick-count guard used to live here as a
     // blocking modal. handleRateSelect now auto-links partial-bundled
@@ -2029,11 +2955,45 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
     // is unreachable through the UI. Backend still enforces the same
     // invariant as a safety net.
 
+    // RateHawk: every room holds the same rate, whose price is already the
+    // total for all rooms, so it is counted once, not once per room.
     const sum = (key) =>
-      selectedRooms.reduce(
-        (acc, r) => acc + (Number(r.selectedRate?.[key]) || 0),
-        0,
+      currentApiId === apiIdMapping.RATEHAWK
+        ? Number(slotRateValue(selectedRooms[0]?.selectedRate, 0, key)) || 0
+        : sumSelectedRooms(selectedRooms, key);
+
+    // ─── INHOUSE rates of a mapped hotel → in-house booking flow. ───────
+    // Same combined bookingData, credit gate (only when ANY room is
+    // non-refundable) and booking page as RoomList's handleProceedBooking.
+    if (currentApiId === apiIdMapping.INHOUSE) {
+      const anyRoomNonRefundable = selectedRooms.some((r) =>
+        isNonRefundableRate(r.selectedRate?.nonRefundable),
       );
+      if (
+        !skipCreditCheck &&
+        anyRoomNonRefundable &&
+        isInsufficientBalance(sum("totalRate"))
+      ) {
+        setPendingBookingFn(() => () => handleProceedBooking(true));
+        setShowInsufficientCreditModal(true);
+        return;
+      }
+      try {
+        const bookingData = buildInhouseMultiBookingData({
+          selectedRooms,
+          hotel: inhouseHotelForBooking(hotel),
+          meta: roomData.meta,
+          payload: inhousePayloadForBlock(hotel),
+          currency: displayCurrency,
+        });
+        sessionStorage.setItem("bookingData", JSON.stringify(bookingData));
+        window.open(INHOUSE_BOOKING_PAGE_ROUTE, "_blank");
+      } catch (err) {
+        console.error("Error preparing in-house multi-room bookingData:", err);
+        alert("Unable to proceed with booking. Please try again.");
+      }
+      return;
+    }
 
     if (!skipCreditCheck && isInsufficientBalance(sum("totalRate"))) {
       setPendingBookingFn(() => () => handleProceedBooking(true));
@@ -2041,7 +3001,8 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
       return;
     }
 
-    const currentApiId = resolveApiId(hotel);
+    // The Room Details modal's Continue books with this supplier.
+    setModalBlockIndex(bookingBlockIndex);
 
     // ─── GRN "Continue with Booking" recheck. Mirrors what IWTX / X3 /
     //    DARINA do on this same click: fire the supplier-mandated
@@ -2084,6 +3045,13 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
           const failed = results.find((r) => !r?.success);
           if (failed) {
             setLoadingRate(false);
+            // Search session expired (or rate unknown to the supplier) on
+            // any of the rates → the whole selection needs a new search.
+            const expired = results.find((r) => r?.searchAgain);
+            if (expired) {
+              setRateGone({ message: expired.message });
+              return;
+            }
             alert(
               failed.message ||
                 "This rate is no longer available. Please reselect and try again.",
@@ -2137,10 +3105,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
         } catch (err) {
           console.error("GRN recheck fetch failed:", err);
           setLoadingRate(false);
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to verify rate: ${backendMsg}`
@@ -2184,6 +3149,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 live.nonRefundable != null
                   ? live.nonRefundable
                   : r.nonRefundable,
+              refundTerms: live.refundTerms ?? r.refundTerms,
               rate: live.rate ?? r.totalRate,
               rateWithoutMarkup:
                 live.rateWithoutMarkup ?? r.totalRateWithoutMarkup,
@@ -2204,10 +3170,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
         } catch (err) {
           console.error("Darina multi-room live-rate fetch failed:", err);
           setLoadingRate(false);
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to fetch live rate: ${backendMsg}`
@@ -2218,27 +3181,57 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
       return;
     }
 
-    // ─── RATEHAWK multi-room prebook. One prebook per selected rate
-    //    (RateHawk's /hotel/prebook/ takes a single book_hash per call).
-    //    Fire in parallel, stitch the responses into the same "Room
-    //    Details" modal IWTX/X3/Darina use.
+    // ─── RATEHAWK multi-room prebook. A RateHawk rate is ONE offer for
+    //    every room and guest of the search: one book_hash, one total for
+    //    all rooms, one room type (certification, "Multiroom booking").
+    //    handleRateSelect gives every room the same rate, so there is
+    //    exactly one prebook (prebooking the same hash twice is a duplicate
+    //    call RateHawk flags — certification, "Workflow"). Its total is
+    //    split into per-room shares (splitAcrossRooms) so the rooms add up
+    //    to it instead of each carrying it. Same "Room Details" modal as
+    //    IWTX/X3/Darina.
     if (currentApiId === apiIdMapping.RATEHAWK) {
       const rates = selectedRooms.map((r) => r.selectedRate);
+      if (new Set(rates.map((r) => r?.roomTypeCode)).size !== 1) {
+        alert(
+          "These rates cover all rooms together, so every room must have the same rate. " +
+            "To book different room types, make a separate booking for each.",
+        );
+        return;
+      }
+      const roomsTogether = rates.length;
       setLoadingRate(true);
       (async () => {
         try {
-          const results = await Promise.all(rates.map((r) => fetchRatehawkPrebook(r)));
-          const firstFail = results.find((r) => !r?.success);
-          if (firstFail) {
+          const live = (await fetchRatehawkPrebook(rates[0])) || {};
+          if (!live.success) {
             setLoadingRate(false);
+            if (live.searchAgain) {
+              setRateGone({ message: live.message });
+              return;
+            }
             alert(
-              firstFail.message ||
-                "One of the selected rates is no longer available. Please reselect.",
+              live.message ||
+                "The selected rate is no longer available. Please reselect.",
             );
             return;
           }
+          const searchedRate = rates[0];
+          const shares = splitAcrossRooms(
+            live.rate ?? searchedRate.totalRate,
+            roomsTogether,
+          );
+          const totalWithoutMarkup =
+            live.rateWithoutMarkup ?? searchedRate.totalRateWithoutMarkup;
+          const sharesWithoutMarkup =
+            totalWithoutMarkup == null
+              ? null
+              : splitAcrossRooms(totalWithoutMarkup, roomsTogether);
+          const searchedShares = splitAcrossRooms(
+            searchedRate.totalRate,
+            roomsTogether,
+          );
           const accurateRates = rates.map((r, i) => {
-            const live = results[i] || {};
             return {
               roomNo: i + 1,
               hotelId: hotel.hotelId,
@@ -2251,12 +3244,16 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 live.nonRefundable != null
                   ? live.nonRefundable
                   : r.nonRefundable,
-              rate: live.rate ?? r.totalRate,
-              rateWithoutMarkup:
-                live.rateWithoutMarkup ?? r.totalRateWithoutMarkup,
+              refundTerms: live.refundTerms ?? r.refundTerms,
+              // This room's share of RateHawk's one total for all rooms.
+              rate: shares[i],
+              rateWithoutMarkup: sharesWithoutMarkup ? sharesWithoutMarkup[i] : null,
+              // How many rooms the one rate books: Room Details shows its
+              // total once, not a price per room.
+              roomsPricedTogether: roomsTogether,
               currency: live.currency || r.currency,
               // ORIGINAL search-time h-… hash — see single-room branch
-              // above for rationale (BE re-prebooks at booking time).
+              // above (the booking reuses this prebook via the backend).
               roomTypeCode: r.roomTypeCode,
               mealPlanCode: r.mealPlanCode,
               cancellationPolicy:
@@ -2264,24 +3261,64 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                   live.cancellationPolicies) ||
                 r.cancellationPolicies,
               deadlineDate: live.deadlineDate ?? r.deadlineDate,
+              ...ratehawkPayableAtHotel(live, r),
+              // The searched total split the same way, so "price changed
+              // since search" compares like with like.
+              ...searchedFigures(currentApiId, { ...r, totalRate: searchedShares[i] }),
             };
           });
           setSelectedRate(accurateRates);
           setLoadingRate(false);
-          setShowBookingModal(true);
+          openRatehawkRoomDetails([searchedRate], [live], roomsTogether);
         } catch (err) {
           console.error("RateHawk multi-room live-rate fetch failed:", err);
           setLoadingRate(false);
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to fetch accurate rate: ${backendMsg}`
               : "Unable to fetch accurate rate. Please try again.",
           );
         }
+      })();
+      return;
+    }
+
+    if (isAtharvaV2(currentApiId)) {
+      // ATHARVA_V2 (apiId 22) multi-room: one rate check for all rooms (they
+      // share one rate group), then the confirm modal.
+      const picks = selectedRooms.map((sr) => sr?.selectedRate);
+      if (picks.some((r) => !r)) {
+        alert("Please select a rate for each room before continuing.");
+        return;
+      }
+      const conflict = picks
+        .map((r, i) => atharvaV2PickConflict(r, i, selectedRooms, true))
+        .find(Boolean);
+      if (conflict) {
+        alert(withoutSupplierName(conflict));
+        return;
+      }
+      setLoadingRate(true);
+      (async () => {
+        const check = await fetchAtharvaV2RateCheck(
+          axiosInstance,
+          buildAtharvaV2RateCheck(picks, payload),
+        );
+        setLoadingRate(false);
+        if (!check?.success) {
+          alert(withoutSupplierName(atharvaV2FailureMessage(check)));
+          return;
+        }
+        setSelectedRate(
+          atharvaV2SelectedRates(
+            picks,
+            check,
+            picks.map((r, i) => mapRateForPayload(r, hotel, i + 1)),
+            payload.hotelCode || hotel.hotelId,
+          ),
+        );
+        setShowBookingModal(true);
       })();
       return;
     }
@@ -2334,7 +3371,13 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
               roomCategory: r.roomCategory,
               mealPlan: r.mealPlan,
               contractLabel: r.contractLabel || "Valuated rate (GoGlobal)",
-              nonRefundable: r.nonRefundable ? "Y" : "N",
+              nonRefundable:
+                r.nonRefundable || live.refundTerms?.label === "NON_REFUNDABLE"
+                  ? "Y"
+                  : "N",
+              refundTerms: r.nonRefundable
+                ? r.refundTerms
+                : (live.refundTerms ?? r.refundTerms),
               rate: stayTotal,
               rateWithoutMarkup: stayTotalNoMarkup,
               roomRateBasedOnRoomCount: stayTotal,
@@ -2359,10 +3402,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
         } catch (err) {
           console.error("GoGlobal multi-room valuation fetch failed:", err);
           setLoadingRate(false);
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to fetch latest rate: ${backendMsg}`
@@ -2390,13 +3430,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
               .filter((n) => Number(n) > 0)
               .map((age) => ({ age: String(age) }));
             return {
-              adult: {
-                age: (
-                  payload.rooms?.[i]?.adultAges?.[0] ??
-                  payload.rooms?.[0]?.adultAges?.[0] ??
-                  30
-                ).toString(),
-              },
+              adult: repriceAdults(payload.rooms?.[i] ?? payload.rooms?.[0]),
               ...(childArr.length ? { child: childArr } : {}),
               roomTypeCode: r.selectedRate?.roomTypeCode,
               mealPlanCode: r.selectedRate?.mealPlanCode,
@@ -2430,7 +3464,16 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
             const perRoomRequests = selectedRooms.map((r, i) => ({
               searchCriteria: {
                 roomConfiguration: {
-                  room: [{ ...buildRoomBlock(r, i), roomConfigurationId: 1 }],
+                  room: [
+                    {
+                      ...buildRoomBlock(r, i),
+                      // Rooms with different guests: the id the rate was
+                      // searched with, which X3 keeps in its contract token.
+                      roomConfigurationId: searchedRoomsDiffer
+                        ? r.selectedRate?.roomSrNo ?? 1
+                        : 1,
+                    },
+                  ],
                 },
                 ...baseSearchCriteria,
               },
@@ -2439,7 +3482,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
 
             const responses = await Promise.all(
               perRoomRequests.map((req) =>
-                axiosInstance.post("/api/x3/hotel/availability", req),
+                axiosInstance.post("/api/hotel-rates/15/availability", req, { timeout: SUPPLIER_SEARCH_TIMEOUT_MS }),
               ),
             );
 
@@ -2458,7 +3501,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
             });
 
             accurateRates = responses.map((resp, i) => {
-              const respHotel = resp.data.hotels.hotel[0];
+              const respHotel = repricedHotelOrThrow(resp);
               const room = respHotel.roomTypeDetails.rooms.room.find(
                 (rr) => rr != null,
               );
@@ -2476,6 +3519,12 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 mealPlan: room.mealPlan,
                 contractLabel: room.contractLabel,
                 nonRefundable: room.nonRefundable,
+                refundTerms: repricedTerms(
+                  room.nonRefundable,
+                  selectedRooms[i]?.selectedRate?.refundTerms,
+                  room.refundTerms,
+                ),
+                ...searchedFigures(currentApiId, selectedRooms[i]?.selectedRate),
                 rate: room.rate,
                 rateWithoutMarkup: room.rateWithoutMarkup,
                 currency: room.currCode,
@@ -2488,8 +3537,10 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 contractTokenId:
                   room.contractTokenId ??
                   selectedRooms[i]?.selectedRate?.contractTokenId,
-                cancellationPolicy:
-                  selectedRooms[i]?.selectedRate?.cancellationPolicies || [],
+                // The re-check's own policy rows, else the search-time ones.
+                cancellationPolicy: room.cancellationPolicies?.length
+                  ? room.cancellationPolicies
+                  : selectedRooms[i]?.selectedRate?.cancellationPolicies || [],
               };
             });
           } else {
@@ -2512,11 +3563,11 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
 
             const endpoint =
               currentApiId === 12
-                ? "/api/iwtx/hotel/availability"
-                : "/api/x3/hotel/availability";
+                ? "/api/hotel-rates/12/availability"
+                : "/api/hotel-rates/15/availability";
 
-            const response = await axiosInstance.post(endpoint, priceCheckReq);
-            const respHotel = response.data.hotels.hotel[0];
+            const response = await axiosInstance.post(endpoint, priceCheckReq, { timeout: SUPPLIER_SEARCH_TIMEOUT_MS });
+            const respHotel = repricedHotelOrThrow(response);
             const rooms = respHotel.roomTypeDetails.rooms.room;
             accurateRates = rooms
               .filter((room) => room != null)
@@ -2530,6 +3581,12 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 mealPlan: room.mealPlan,
                 contractLabel: room.contractLabel,
                 nonRefundable: room.nonRefundable,
+                refundTerms: repricedTerms(
+                  room.nonRefundable,
+                  selectedRooms[i]?.selectedRate?.refundTerms,
+                  room.refundTerms,
+                ),
+                ...searchedFigures(currentApiId, selectedRooms[i]?.selectedRate),
                 // IWTX Rate = total for stay (matches the room-list card).
                 // rateDetails.rate is per-night, which was previously used
                 // here and silently under-priced the booking. Both fields
@@ -2549,11 +3606,11 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 contractTokenId:
                   room.contractTokenId ??
                   selectedRooms[i]?.selectedRate?.contractTokenId,
-                // Cancellation policies from search — needed so the
-                // booking page can compute deadlineDate. Same reason as
-                // single-room path.
-                cancellationPolicy:
-                  selectedRooms[i]?.selectedRate?.cancellationPolicies || [],
+                // The re-check's own policy rows, else the search-time
+                // ones. Same reason as the single-room path.
+                cancellationPolicy: room.cancellationPolicies?.length
+                  ? room.cancellationPolicies
+                  : selectedRooms[i]?.selectedRate?.cancellationPolicies || [],
               }));
           }
 
@@ -2566,10 +3623,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
           // Surface backend context when available so the operator has
           // something more actionable than "please try again" — e.g. a
           // supplier config error or an upstream 502.
-          const backendMsg =
-            err?.response?.data?.message ||
-            err?.response?.data?.error ||
-            err?.message;
+          const backendMsg = rateCheckErrorMessage(err);
           alert(
             backendMsg
               ? `Unable to fetch accurate rate: ${backendMsg}`
@@ -2583,7 +3637,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
           selectedRate: selectedRooms.map((r, i) =>
             mapRateForPayload(r.selectedRate, hotel, i + 1),
           ),
-          hotelStaticData: roomData.meta,
+          hotelStaticData: bookingHotelStaticData(hotel),
           payload: { ...payload, apiId: currentApiId },
           // See modal Continue handler for rationale.
           displayCurrency,
@@ -2596,19 +3650,6 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
       }
     }
   };
-
-  const sampleGallery = [
-    "/images/01.png",
-    "/images/02.png",
-    "/images/03.png",
-    "/images/04.jpg",
-    "/images/04.png",
-    "/images/05.jpg",
-    "/images/06.png",
-    "/images/07.png",
-    "/images/main-slider.jpg",
-    "/images/small-img.jpg",
-  ];
 
   // ─────────────────── loading / error / empty ────────────────────────
   if (loading) {
@@ -2690,8 +3731,81 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
     );
   }
 
-  const hotel = roomData.hotels[0];
+  // Hotel header + the room list the page renders. A hotel mapped across
+  // several suppliers is ONE hotel: the header shows the group's name
+  // (masterHotelName). Its rooms follow the Room Mapping setting: on, same-named
+  // rooms are combined; off, every supplier's room types are listed one by one.
+  // Either way the list is cheapest first and each rate still knows its own block
+  // (`_blockIndex`). Single-supplier hotels render hotels[0] exactly as before.
+  const hotel = isMergedResponse || combineRooms
+    ? {
+        ...roomData.hotels[0],
+        roomCategories: combineRooms
+          ? combineSameRooms(mergeRoomCategories(roomData.hotels))
+          : mergeRoomCategories(roomData.hotels),
+      }
+    : roomData.hotels[0];
   const payload = roomData.payload || {};
+
+  // Admin / staff see which supplier each rate of a mapped hotel comes from;
+  // agents never see supplier names.
+  // Admins always see each rate's supplier; staff only on a mapped hotel.
+  const showSupplierBadge =
+    isAdminLogin() || ((isMergedResponse || combineRooms) && !isAgentLogin());
+  // A mapped hotel, even while only one of its suppliers has answered.
+  const isMappedRoomList =
+    isMergedResponse ||
+    combineRooms ||
+    roomData?.masterHotelId != null ||
+    (supplierProgress?.expected || 0) > 1;
+  // The room row carries it too on a mapped hotel, where the list mixes
+  // suppliers. A single-supplier hotel already has it in the page header.
+  const showRoomRowSupplier = showSupplierBadge && isMappedRoomList;
+
+  // Supplier block (and its apiId / payload) of the rate(s) currently shown
+  // in the Room Details modal — what that modal's Continue books with.
+  const modalBlock = roomData.hotels[modalBlockIndex] || roomData.hotels[0];
+  const modalPayload = payloadForBlock(modalBlock);
+
+  // Hotel policies travel on the supplier block that has them (today only
+  // RateHawk's, as `importantInfo`). A mapped hotel shows them from whichever
+  // block carries them; the Room Details pop-up repeats its own block's.
+  const hotelImportantInfo =
+    (roomData.hotels || []).map((b) => b?.importantInfo).find(hasImportantInfo) || null;
+  const modalIsGrnSupplier = isMergedResponse
+    ? resolveApiId(modalBlock) === apiIdMapping.GRN
+    : Number(roomData?.payload?.apiId) === apiIdMapping.GRN;
+
+  // GRN: the room-list response carries the hotel's own description from
+  // GRN's /availability/{sid}?hcode= refetch (hotelDescription, HTML). The
+  // header shows it instead of the generic "Please note" text. Other
+  // suppliers (and GRN hotels with no description) keep the static text.
+  const isGrnHotel =
+    resolveApiId(hotel) === apiIdMapping.GRN ||
+    Number(payload?.apiId) === apiIdMapping.GRN;
+  const grnHotelDescription = (() => {
+    if (!isGrnHotel) return null;
+    const raw = typeof hotel?.hotelDescription === "string"
+      ? hotel.hotelDescription.trim()
+      : "";
+    if (!raw) return null;
+    // Supplier HTML — reduced by DOMPurify to plain formatting tags (no
+    // attributes, scripts or event handlers) before the section is cut out,
+    // and the cut-out piece is cleaned again. GRN's descriptions are plain
+    // <p>/<b>/<br /> markup, so they look the same as before.
+    const safe = sanitizeSupplierHtml(raw);
+    // Show only the "Property Location" section. GRN's full description
+    // (Attractions, Amenities, Business Amenities, Rooms, Dining …) runs to
+    // dozens of lines and pushed the room list below the fold. The section
+    // ends at its closing </p> or at the next paragraph/heading tag.
+    const location = safe.match(
+      /<b>\s*Property Location\s*<\/b>[\s\S]*?(?=<\/p>|<p\b|<b>|$)/i,
+    );
+    if (location) return sanitizeSupplierHtml(`<p>${location[0]}</p>`);
+    // No headed sections — fall back to the first paragraph, else as-is.
+    const firstParagraph = safe.match(/<p\b[^>]*>[\s\S]*?<\/p>/i);
+    return firstParagraph ? sanitizeSupplierHtml(firstParagraph[0]) : safe;
+  })();
 
   return (
     <div className="min-vh-100 bg-light d-flex flex-column room-list-container">
@@ -2713,7 +3827,28 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
               <Button
                 variant="outline-primary"
                 size="sm"
-                onClick={() => navigate("/new-booking/hotel")}
+                onClick={() => {
+                  // HotelSearch's "View Rooms" opens this page via
+                  // window.open in a new tab, so navigate(-1) is a
+                  // no-op here. Close the new tab (opener refocuses)
+                  // and fall back to in-app navigation only when
+                  // window.close is unavailable.
+                  try {
+                    if (window.opener && !window.opener.closed) {
+                      try {
+                        window.opener.focus();
+                      } catch (_) {
+                        /* cross-origin — best effort only */
+                      }
+                      window.close();
+                      return;
+                    }
+                  } catch (_) {
+                    /* ignore and fall through */
+                  }
+                  if (window.history.length > 1) navigate(-1);
+                  else navigate("/new-booking/hotel");
+                }}
                 className="back-to-search-btn"
               >
                 ← Back to Search
@@ -2723,7 +3858,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                   className="fw-bold"
                   style={{ color: "#dc3545", fontSize: "0.95rem" }}
                 >
-                  Available Balance: {Number(agentBalance).toFixed(2)}
+                  Available Balance: {Number(agentBalanceDisplay ?? agentBalance).toFixed(2)} {agentBalanceCurrency || "AED"}
                 </span>
               )}
             </div>
@@ -2739,6 +3874,10 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 <Spinner animation="border" variant="primary" />
                 <p className="mt-3 mb-0 fw-bold text-primary">
                   Fetching accurate rate...
+                </p>
+                <p className="mt-2 mb-0 text-muted small">
+                  Checking the live price can take a few minutes. Please keep
+                  this page open.
                 </p>
               </Modal.Body>
             </Modal>
@@ -2824,6 +3963,44 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
               </Modal.Footer>
             </Modal>
 
+            {/* RateHawk: the picked rate is no longer available (prebook
+                rejected it). Per RateHawk the user searches again rather
+                than the system looking for the same rate. GRN: the search
+                session behind the rate has expired (30 minutes) — same
+                answer, search again. */}
+            <Modal
+              show={!!rateGone}
+              onHide={() => setRateGone(null)}
+              centered
+            >
+              <Modal.Header closeButton>
+                <Modal.Title>Rate No Longer Available</Modal.Title>
+              </Modal.Header>
+              <Modal.Body>
+                <p className="mb-0">
+                  {hideSupplierName(rateGone?.message) ||
+                    "This rate is no longer available. Please search again and choose a new rate."}
+                </p>
+              </Modal.Body>
+              <Modal.Footer>
+                <Button
+                  variant="outline-secondary"
+                  onClick={() => setRateGone(null)}
+                >
+                  Close
+                </Button>
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setRateGone(null);
+                    navigate("/new-booking/hotel");
+                  }}
+                >
+                  Search again
+                </Button>
+              </Modal.Footer>
+            </Modal>
+
             {/* Hotel header — visually identical to Inhouse. */}
             <Card className="hotel-header-card mb-4">
               <Card.Body className="p-4">
@@ -2834,7 +4011,18 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                         <FaHotel size={40} className="text-primary" />
                       </div>
                       <div className="hotel-info">
-                        <h2 className="hotel-name mb-2">{hotel.hotelName}</h2>
+                        {/* The header is the hotel, not one supplier's
+                            block — shown without the " (SUPPLIER)" suffix
+                            mapped hotels carry, for every login. */}
+                        <h2 className="hotel-name mb-2">
+                          {roomData.masterHotelName ||
+                            supplierProgress?.masterHotelName ||
+                            stripSupplierSuffix(hotel.hotelName)}
+                        </h2>
+                        <AdminSupplierStrip
+                          supplier={supplierCodeForBlock(responseBlocks[0], roomData?.payload?.apiId)}
+                          hotelCode={responseBlocks[0]?.supplierHotelCode || roomData?.payload?.hotelCode}
+                        />
                         <div className="d-flex align-items-center gap-3 mb-2">
                           <div className="star-rating">
                             {renderStars(hotel.starRating)}
@@ -2858,17 +4046,31 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                             </p>
                           )}
                           <div className="mt-2">
-                            <small className="text-muted">
-                              <strong>Please note:</strong>{" "}
-                              <p className="someproperties">
-                                Some properties may collect additional charges
-                                such as city tax, resort fees, or security
-                                deposits during check-in. Policies such as
-                                check-in time, child accommodation, and
-                                cancellation rules can vary by room and
-                                provider.
-                              </p>
-                            </small>
+                            {grnHotelDescription ? (
+                              /* GRN: hotel description exactly as returned by
+                                 GRN's availability refetch, in place of the
+                                 generic note. */
+                              <small className="text-muted">
+                                <div
+                                  className="someproperties grn-hotel-description"
+                                  dangerouslySetInnerHTML={{
+                                    __html: grnHotelDescription,
+                                  }}
+                                />
+                              </small>
+                            ) : (
+                              <small className="text-muted">
+                                <strong>Please note:</strong>{" "}
+                                <p className="someproperties">
+                                  Some properties may collect additional charges
+                                  such as city tax, resort fees, or security
+                                  deposits during check-in. Policies such as
+                                  check-in time, child accommodation, and
+                                  cancellation rules can vary by room and
+                                  provider.
+                                </p>
+                              </small>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2992,6 +4194,11 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
               </Card.Body>
             </Card>
 
+            {/* Hotel policies (check-in rules, children, extra beds, deposits,
+                extra fees …) from the supplier's hotel content — RateHawk asks
+                that these are shown. Nothing renders when there are none. */}
+            <HotelImportantInfo info={hotelImportantInfo} />
+
             {/* Room categories area — grid/list toggle + filter sidebar +
                 per-room accordion (only in multi-room mode). */}
             <div className="room-categories-section">
@@ -3047,35 +4254,67 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 </div>
               )}
 
-              <div className="d-flex justify-content-between align-items-center mb-4">
+              {/* RateHawk, multi-room search: its rates are priced for every
+                  room together (certification, "Multiroom booking"). No
+                  supplier name: agents don't see it. */}
+              {hasRatehawkRates && (
+                <Alert variant="info" className="mb-3 py-2 small">
+                  {isMergedResponse
+                    ? `Rates marked “Select for all ${numRooms} rooms” book`
+                    : "These rates book"}{" "}
+                  all {numRooms} rooms together, in the same room type: their
+                  price is the total for every room and guest. Picking one
+                  selects it for all rooms. To book different room types, make
+                  a separate booking for each.
+                </Alert>
+              )}
+
+              <div className="d-flex justify-content-between align-items-center mb-4 gap-2 flex-wrap">
                 <h4 className="mb-0">Available Room Categories</h4>
-                <div className="btn-group shadow-sm gap-1" role="group">
-                  <Button
-                    variant={
-                      viewMode === "grid" ? "primary" : "outline-primary"
-                    }
-                    onClick={() => setViewMode("grid")}
-                    className="d-flex align-items-center gap-2"
+                <div className="d-flex align-items-center gap-2 flex-wrap ms-auto">
+                  <Form.Control
+                    type="search"
                     size="sm"
-                  >
-                    <span className="fs-5" style={{ lineHeight: 1 }}>
-                      ⊞
-                    </span>
-                  </Button>
-                  <Button
-                    variant={
-                      viewMode === "list" ? "primary" : "outline-primary"
-                    }
-                    onClick={() => setViewMode("list")}
-                    className="d-flex align-items-center gap-2"
-                    size="sm"
-                  >
-                    <span className="fs-5" style={{ lineHeight: 1 }}>
-                      ☰
-                    </span>
-                  </Button>
+                    placeholder="Search room (e.g. DLX, SUT)"
+                    value={roomSearch}
+                    onChange={(e) => setRoomSearch(e.target.value)}
+                    style={{ width: 220 }}
+                    aria-label="Search room categories"
+                  />
+                  <div className="btn-group shadow-sm gap-1" role="group">
+                    <Button
+                      variant={
+                        viewMode === "grid" ? "primary" : "outline-primary"
+                      }
+                      onClick={() => setViewMode("grid")}
+                      className="d-flex align-items-center gap-2"
+                      size="sm"
+                    >
+                      <span className="fs-5" style={{ lineHeight: 1 }}>
+                        ⊞
+                      </span>
+                    </Button>
+                    <Button
+                      variant={
+                        viewMode === "list" ? "primary" : "outline-primary"
+                      }
+                      onClick={() => setViewMode("list")}
+                      className="d-flex align-items-center gap-2"
+                      size="sm"
+                    >
+                      <span className="fs-5" style={{ lineHeight: 1 }}>
+                        ☰
+                      </span>
+                    </Button>
+                  </div>
                 </div>
               </div>
+
+              <SupplierProgressNote
+                progress={supplierProgress}
+                showNames={!isAgentLogin()}
+                showCounts={isAdminLogin()}
+              />
 
               <Row className="g-3">
                 <Col lg={3} md={4}>
@@ -3093,13 +4332,49 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                           [roomSlotIndex]: key,
                         }));
 
+                      // Sort room categories ascending by their cheapest
+                      // rate, and — inside each category — sort the
+                      // individual rate cards the same way, so the
+                      // operator always sees the most affordable option
+                      // first. Same helper as the inhouse /room-list.
+                      // Mapped hotel (several suppliers' rates in one list):
+                      // sort by the price the card actually prints —
+                      // `rate.rate` means different things per supplier
+                      // (per night / pre-markup), so it can't be compared
+                      // across suppliers.
+                      const priceOf = (r) => {
+                        const v = isMergedResponse || combineRooms
+                          ? displayTotalOf(r)
+                          : Number(r?.rate);
+                        return Number.isFinite(v)
+                          ? v
+                          : Number.POSITIVE_INFINITY;
+                      };
+                      const sortedRoomCategories = [
+                        ...(hotel.roomCategories || []),
+                      ]
+                        .map((cat) => ({
+                          ...cat,
+                          availableRates: [
+                            ...(cat.availableRates || []),
+                          ].sort((a, b) => priceOf(a) - priceOf(b)),
+                        }))
+                        .sort((a, b) => {
+                          const minA = a.availableRates.length
+                            ? priceOf(a.availableRates[0])
+                            : Number.POSITIVE_INFINITY;
+                          const minB = b.availableRates.length
+                            ? priceOf(b.availableRates[0])
+                            : Number.POSITIVE_INFINITY;
+                          return minA - minB;
+                        });
                       const inner = (
                         <Accordion
                           activeKey={slotActiveKey}
                           onSelect={(key) => setSlotActiveKey(key)}
                         >
-                          {hotel.roomCategories.map((category, index) => {
-                            const eventKey = index.toString();
+                          {sortedRoomCategories.map((category, index) => {
+                            const eventKey = category._catKey || index.toString();
                             const isActive = slotActiveKey === eventKey;
                             const filteredRates = (
                               category.availableRates || []
@@ -3115,6 +4390,8 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                               // non-GRN suppliers and single-room searches.
                               .filter((rate) => {
                                 if (!isGrnMultiRoomFlow) return true;
+                                // Mapped hotel: only the GRN block's rates.
+                                if (isMergedResponse && apiIdOfRate(rate) !== apiIdMapping.GRN) return true;
                                 const bt = rate?.bundleType;
                                 if (bundleMode === "bundled") {
                                   return bt == null || bt === "bundled";
@@ -3132,6 +4409,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                               // they invest attention in picking it.
                               .filter((rate) => {
                                 if (!isNonBundledMode) return true;
+                                if (isMergedResponse && apiIdOfRate(rate) !== apiIdMapping.GRN) return true;
                                 const anchor = selectedRooms.find(
                                   (r, i) => i !== roomSlotIndex && r?.selectedRate,
                                 );
@@ -3151,6 +4429,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                               // other suppliers) the filter passes through.
                               .filter((rate) => {
                                 if (!isNonBundledMode) return true;
+                                if (isMergedResponse && apiIdOfRate(rate) !== apiIdMapping.GRN) return true;
                                 if (rate?.paxAdults == null) return true;
                                 const searchRoom = roomData?.payload?.rooms?.[roomSlotIndex];
                                 if (!searchRoom) return true;
@@ -3169,7 +4448,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                               // RateKey on prebook.
                               .filter((rate) => {
                                 if (
-                                  String(roomData?.payload?.apiId || "") !== "3" ||
+                                  String(selectionApiIdOfRate(rate) || "") !== "3" ||
                                   !isMultiRoom ||
                                   rate?.roomSrNo == null
                                 ) {
@@ -3177,6 +4456,25 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                 }
                                 return rate.roomSrNo === roomSlotIndex + 1;
                               })
+                              // IWTX / X3, rooms with different guests: each
+                              // room shows only the rates priced for it.
+                              .filter((rate) => !isRateOfAnotherRoom(rate, roomSlotIndex))
+                              // ATHARVA_V2 (apiId=22): each slot shows only its
+                              // own room's rates, and once an earlier room is
+                              // picked, only rates of the same rate group that
+                              // form an allowed combination with it.
+                              .filter(
+                                (rate) =>
+                                  !isAtharvaV2(selectionApiIdOfRate(rate)) ||
+                                  (atharvaV2FitsSlot(rate, roomSlotIndex, isMultiRoom) &&
+                                    atharvaV2FitsCombination(
+                                      rate,
+                                      roomSlotIndex,
+                                      selectedRooms,
+                                      isMultiRoom,
+                                      true,
+                                    )),
+                              )
                               // GoGlobal (apiId=21) per-slot filter — REMOVED
                               // per operator request. Rates from every slot's
                               // fanout search now appear under every accordion,
@@ -3190,11 +4488,11 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                               // For Atharva multi-room with FixedOption=true,
                               // once an EARLIER slot has picked a rate, this
                               // slot must be restricted to rates whose
-                              // atharvaIndex forms a valid pair with the
+                              // comboIndex forms a valid pair with the
                               // earlier picks per the vendor's Options[]
                               // combinations. Options entries look like
                               // "1,28" — one index per room slot in order.
-                              // atharvaFixedOption / atharvaOptions are
+                              // comboFixed / comboOptions are
                               // per-VENDOR (Atharva returns multiple vendors
                               // per hotel, each with its own FixedOption +
                               // Options[]), so they're carried on the RATE
@@ -3203,12 +4501,12 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                               // another vendor's rate.
                               .filter((rate) => {
                                 if (
-                                  String(roomData?.payload?.apiId || "") !== "3" ||
+                                  String(selectionApiIdOfRate(rate) || "") !== "3" ||
                                   !isMultiRoom ||
-                                  rate?.atharvaFixedOption !== true ||
-                                  !Array.isArray(rate?.atharvaOptions) ||
-                                  rate.atharvaOptions.length === 0 ||
-                                  rate?.atharvaIndex == null
+                                  rate?.comboFixed !== true ||
+                                  !Array.isArray(rate?.comboOptions) ||
+                                  rate.comboOptions.length === 0 ||
+                                  rate?.comboIndex == null
                                 ) {
                                   return true;
                                 }
@@ -3216,7 +4514,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                 // earlier slot with a selection; positions
                                 // without a selection become wildcards.
                                 const requiredIndices = selectedRooms.map(
-                                  (r) => r?.selectedRate?.atharvaIndex ?? null,
+                                  (r) => r?.selectedRate?.comboIndex ?? null,
                                 );
                                 const earlierPickHKey = selectedRooms
                                   .slice(0, roomSlotIndex)
@@ -3241,12 +4539,12 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                 ) {
                                   return false;
                                 }
-                                return rate.atharvaOptions.some((opt) => {
+                                return rate.comboOptions.some((opt) => {
                                   const parts = String(opt)
                                     .split(",")
                                     .map((p) => Number(p.trim()));
                                   if (parts.length <= roomSlotIndex) return false;
-                                  if (parts[roomSlotIndex] !== rate.atharvaIndex)
+                                  if (parts[roomSlotIndex] !== rate.comboIndex)
                                     return false;
                                   return requiredIndices.every((idx, i) => {
                                     if (i === roomSlotIndex) return true;
@@ -3256,6 +4554,19 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                 });
                               });
                             if (filteredRates.length === 0) return null;
+                            // A mapped hotel's rows show the supplier's full
+                            // room name: the shortened one repeats, so one
+                            // supplier could list "Studio" eight times.
+                            const roomRowName = isMappedRoomList
+                              ? cleanRoomName(fullRoomName(category)) ||
+                                category.roomCategory
+                              : category.roomCategory;
+                            if (!matchesRoomSearch(roomRowName)) return null;
+                            // Picked last, so the cheapest rate is one that
+                            // passes the filters and suits this room slot.
+                            const shownRates = combineRooms
+                              ? cheapestRatesForSlot(filteredRates, roomSlotIndex)
+                              : filteredRates;
 
                             return (
                               <Accordion.Item
@@ -3270,31 +4581,51 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                   <div className="d-flex justify-content-between align-items-center w-100">
                                     <div className="room-category-info">
                                       <h5 className="mb-1">
-                                        {category.roomCategory}
+                                        {roomRowName}
                                       </h5>
-                                      <p className="mb-0 text-muted small">
-                                        {category.baseRoomType}
-                                      </p>
+                                      {showRoomRowSupplier && (
+                                        <div className="d-flex flex-wrap gap-1">
+                                          {[
+                                            ...new Set(
+                                              shownRates.map((r) =>
+                                                supplierDisplayName(
+                                                  supplierCodeForBlock(blockOfRate(r), apiIdOfRate(r)),
+                                                ),
+                                              ),
+                                            ),
+                                          ].map((name) => (
+                                            <Badge
+                                              key={name}
+                                              bg="light"
+                                              text="dark"
+                                              className="border"
+                                            >
+                                              {name}
+                                            </Badge>
+                                          ))}
+                                        </div>
+                                      )}
                                     </div>
 
                                     <div className="d-flex align-items-center gap-3">
                                       <div className="room-category-price text-end">
                                         <div className="price-range">
                                           From{" "}
+                                          {/* Cheapest card in this category, read
+                                              through the same expression the cards
+                                              use (marked-up total). `rate.rate` was
+                                              used before, and GRN / GoGlobal fill
+                                              that field with the PRE-markup price,
+                                              so their headers under-quoted. */}
                                           {formatPrice(
                                             Math.min(
-                                              ...filteredRates.map(
-                                                (rate) =>
-                                                  rate.rate ||
-                                                  rate.totalRate ||
-                                                  0,
-                                              ),
+                                              ...shownRates.map(displayTotalOf),
                                             ),
                                           )}
                                         </div>
                                         <div className="rates-count small text-muted">
-                                          {filteredRates.length} rate
-                                          {filteredRates.length !== 1
+                                          {shownRates.length} rate
+                                          {shownRates.length !== 1
                                             ? "s"
                                             : ""}{" "}
                                           available
@@ -3316,17 +4647,39 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                   style={isMultiRoom ? { padding: "0.5rem" } : undefined}
                                 >
                                   <Row className={isMultiRoom ? "g-2" : ""}>
-                                    {filteredRates.map((rate, rateIndex) => {
+                                    {shownRates.map((rate, rateIndex) => {
+                                      // The rate's own supplier block (mapped
+                                      // hotels hold several; otherwise this
+                                      // is hotels[0], i.e. `hotel`).
+                                      const rateBlock = blockOfRate(rate);
+                                      const rateApiId = resolveApiId(rateBlock);
+                                      const isInhouseRate =
+                                        rateApiId === apiIdMapping.INHOUSE;
                                       const isSelectedForThisSlot =
                                         isMultiRoom &&
                                         selectedRooms[roomSlotIndex]
                                           ?.selectedRate === rate;
+                                      // Multi-room, mapped hotel: another
+                                      // room already holds a rate of a
+                                      // different supplier → this one can't
+                                      // join that booking (disabled + hint).
+                                      const crossSupplierSlot = isMultiRoom
+                                        ? crossSupplierLockSlot(roomSlotIndex, rate)
+                                        : -1;
+                                      const isCrossSupplierLocked =
+                                        crossSupplierSlot !== -1;
+                                      const crossSupplierHint = isCrossSupplierLocked
+                                        ? `Can't be combined with the rate chosen for Room ${crossSupplierSlot + 1}`
+                                        : null;
                                       // Auto-link visibility: does this rate
                                       // cover >1 slot (partial-bundled), and
                                       // if it's picked here, which OTHER
                                       // slots is it currently linked to?
+                                      // (Mapped hotel: GRN rates only.)
                                       const rateCovers =
-                                        Number(rate?.numberOfRooms) || 1;
+                                        isMergedResponse && rateApiId !== apiIdMapping.GRN
+                                          ? 1
+                                          : Number(rate?.numberOfRooms) || 1;
                                       const linkedSlotNumbers =
                                         isNonBundledMode && rateCovers > 1
                                           ? selectedRooms
@@ -3339,6 +4692,13 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                               )
                                               .filter(Boolean)
                                           : [];
+                                      // RateHawk, multi-room: one rate for
+                                      // every room, priced for all of them.
+                                      const coversAllRooms =
+                                        ratehawkRateCoversAllRooms(rate);
+                                      const coversAllRoomsPriceNote = `total for ${numRooms} rooms · ${stayNights} night${
+                                        stayNights === 1 ? "" : "s"
+                                      }`;
                                       return (
                                         <Col
                                           key={rateIndex}
@@ -3360,7 +4720,9 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                     backgroundColor: "#e8f5ec",
                                                     position: "relative",
                                                   }
-                                                : undefined
+                                                : isCrossSupplierLocked
+                                                  ? { opacity: 0.6 }
+                                                  : undefined
                                             }
                                           >
                                             {isSelectedForThisSlot && (
@@ -3406,32 +4768,31 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                         rate.roomStatus,
                                                       )}
                                                     </div>
+                                                    {/* Mapped hotel: supplier of this
+                                                        rate — admin / staff only. */}
+                                                    {showSupplierBadge && (
+                                                        <div className="mt-1">
+                                                          <Badge
+                                                            bg="light"
+                                                            text="dark"
+                                                            className="border"
+                                                          >
+                                                            {supplierDisplayName(supplierCodeForBlock(rateBlock, rateApiId))}
+                                                          </Badge>
+                                                        </div>
+                                                      )}
                                                   </div>
-                                                  {resolveApiId(hotel) ===
+                                                  {rateApiId ===
                                                   apiIdMapping.GRN
                                                     ? renderGrnRefundBadge(rate)
-                                                    : getRefundStatusBadgeInRoomList(
-                                                        // Prefer the prebook-time
-                                                        // signal (derived from the
-                                                        // supplier's Remark text)
-                                                        // when a prebook has been
-                                                        // fetched for this rate;
-                                                        // fall back to the search-
-                                                        // time flag before that so
-                                                        // the badge still shows on
-                                                        // first render.
-                                                        atharvaPrebookCache?.[
-                                                          rate.rateKey
-                                                        ]?.nonRefundable ??
-                                                          rate.nonRefundable,
-                                                      )}
+                                                    : <RefundBadge rate={rateWithPrebook(rate)} />}
                                                 </div>
 
                                                 <div className="rate-pricing text-center py-2">
                                                   <div className="current-price">
                                                     {formatPrice(
                                                       isMultiRoom
-                                                        ? rate.totalRate || 0
+                                                        ? slotRateValue(rate, roomSlotIndex, "totalRate") || 0
                                                         : rate.roomRateBasedOnRoomCount ||
                                                             rate.totalRate ||
                                                             0,
@@ -3448,9 +4809,12 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                         EVERY room in the rate (no_of_rooms=N),
                                                         so say so — otherwise the same figure
                                                         shown under Room 1 and Room 2 reads as
-                                                        two separate prices. */}
-                                                    {isGrnMultiRoomFlow &&
-                                                    Number(rate?.numberOfRooms) > 1
+                                                        two separate prices. RateHawk's covers
+                                                        every room of the search. */}
+                                                    {coversAllRooms
+                                                      ? coversAllRoomsPriceNote
+                                                      : isGrnMultiRoomFlow &&
+                                                    rateCovers > 1
                                                       ? `for ${rate.numberOfRooms} rooms · ${
                                                           stayNights > 1
                                                             ? `${stayNights} nights`
@@ -3493,57 +4857,32 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                     )}
                                                   <div className="feature-item">
                                                     <FaInfoCircle className="me-2 text-muted" />
-                                                    {rate.contractLabel}
+                                                    {withoutSupplierName(rate.contractLabel)}
                                                   </div>
 
-                                                  {/* ATHARVA (apiId 3) per-rate DeadLineDate pill,
-                                                      sourced from HSearchByHotelCode_V2. Sits directly
-                                                      above the Cancellation link so the operator
-                                                      sees the cut-off before opening the policy
-                                                      modal. Guarded on apiId now that Darina also
-                                                      populates rate.deadlineDate (ISO yyyy-MM-dd) —
-                                                      the Atharva helper expects DD-MMM-YYYY. */}
-                                                  {resolveApiId(hotel) ===
-                                                    apiIdMapping.ATHARVA &&
-                                                    rate.deadlineDate && (
-                                                      <div className="feature-item">
-                                                        {renderAtharvaDeadlinePill(
-                                                          rate.deadlineDate,
-                                                        )}
-                                                      </div>
-                                                    )}
-
-                                                  {/* Darina (apiId 16) free-cancellation deadline —
-                                                      BE emits rate.deadlineDate in ISO yyyy-MM-dd
-                                                      as the "Free cancellation until X" band's
-                                                      toDate. Hidden for non-refundable / no-free
-                                                      band rates (deadlineDate is null there). */}
-                                                  {resolveApiId(hotel) ===
-                                                    apiIdMapping.DARINA &&
-                                                    rate.deadlineDate && (
-                                                      <div className="feature-item">
-                                                        {renderDarinaDeadlinePill(
-                                                          rate.deadlineDate,
-                                                        )}
-                                                      </div>
-                                                    )}
-
-                                                  {/* GoGlobal (apiId 21) cancellation deadline —
-                                                      CxlDeadLine (dd/MMM/yyyy) shown in red directly
-                                                      above the Cancellation Policies link. */}
-                                                  {resolveApiId(hotel) ===
-                                                    apiIdMapping.GOGLOBAL &&
-                                                    rate.deadlineDate && (
-                                                      <div className="feature-item">
-                                                        {renderGoGlobalDeadlinePill(
-                                                          rate.deadlineDate,
-                                                        )}
-                                                      </div>
-                                                    )}
-
-                                                  {resolveApiId(hotel) === apiIdMapping.GRN && (
+                                                  {/* Free-cancellation cut-off, shown for every
+                                                      supplier. GRN keeps its own colour-coded,
+                                                      IST-based pill; everything else goes through
+                                                      the shared red one, which falls back to the
+                                                      earliest cancellation-policy fromDate for the
+                                                      suppliers that send no deadline field.
+                                                      In-house rates of a mapped hotel use
+                                                      the hotel-policy deadline, as on
+                                                      /room-list. */}
+                                                  {rateApiId === apiIdMapping.GRN ? (
                                                     <div className="feature-item">
                                                       <GrnDeadlinePill rate={rate} />
+                                                    </div>
+                                                  ) : (
+                                                    <div className="feature-item">
+                                                      <RateDeadlinePill
+                                                        rate={rateWithPrebook(rate)}
+                                                        deadline={
+                                                          isInhouseRate
+                                                            ? inhouseDeadline
+                                                            : undefined
+                                                        }
+                                                      />
                                                     </div>
                                                   )}
                                                   {renderPayableAtHotelPill(rate)}
@@ -3556,7 +4895,10 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                         e.stopPropagation();
                                                         openPoliciesModal(
                                                           rate,
-                                                          hotel,
+                                                          rateBlock,
+                                                          isMultiRoom
+                                                            ? slotRateValue(rate, roomSlotIndex, "totalRate")
+                                                            : rate.roomRateBasedOnRoomCount || rate.totalRate,
                                                         );
                                                       }}
                                                     >
@@ -3576,7 +4918,11 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                       name={`rate-radio-grid-room-${roomSlotIndex}`}
                                                       className="w-100 mt-1 mb-1"
                                                       label={
-                                                        isSelectedForThisSlot
+                                                        coversAllRooms
+                                                          ? isSelectedForThisSlot
+                                                            ? `Selected for all ${numRooms} rooms`
+                                                            : `Select for all ${numRooms} rooms`
+                                                          : isSelectedForThisSlot
                                                           ? linkedSlotNumbers.length > 0
                                                             ? `Selected for Room ${roomSlotIndex + 1} + ${linkedSlotNumbers.join(", ")}`
                                                             : `Selected for Room ${roomSlotIndex + 1}`
@@ -3589,12 +4935,13 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                           roomSlotIndex
                                                         ]?.selectedRate === rate
                                                       }
+                                                      disabled={isCrossSupplierLocked}
                                                       onChange={() =>
                                                         handleRateSelect(
                                                           roomSlotIndex,
                                                           rate,
-                                                          hotel.hotelId,
-                                                          hotel.hotelName,
+                                                          rateBlock?.hotelId,
+                                                          rateBlock?.hotelName,
                                                         )
                                                       }
                                                       onClick={() => {
@@ -3607,12 +4954,23 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                           handleRateSelect(
                                                             roomSlotIndex,
                                                             rate,
-                                                            hotel.hotelId,
-                                                            hotel.hotelName,
+                                                            rateBlock?.hotelId,
+                                                            rateBlock?.hotelName,
                                                           );
                                                         }
                                                       }}
                                                     />
+                                                    {crossSupplierHint && (
+                                                      <div
+                                                        className="small text-muted"
+                                                        style={{
+                                                          marginTop: "-4px",
+                                                          paddingLeft: "1.5rem",
+                                                        }}
+                                                      >
+                                                        {crossSupplierHint}
+                                                      </div>
+                                                    )}
                                                     {isSelectedForThisSlot &&
                                                       linkedSlotNumbers.length >
                                                         0 && (
@@ -3667,26 +5025,10 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                       </span>
                                                     </div>
                                                     <div className="d-flex align-items-center gap-2 flex-shrink-0">
-                                                      {resolveApiId(hotel) ===
+                                                      {rateApiId ===
                                                       apiIdMapping.GRN
                                                         ? renderGrnRefundBadge(rate)
-                                                        : getRefundStatusBadgeInRoomList(
-                                                            // Same override the grid
-                                                            // view uses: prefer the
-                                                            // prebook-time signal
-                                                            // (derived from Atharva's
-                                                            // Policies[].Remark
-                                                            // "Rates are
-                                                            // Non-refundable" match)
-                                                            // when a prebook has been
-                                                            // fetched for this rate,
-                                                            // else fall back to the
-                                                            // search-time flag.
-                                                            atharvaPrebookCache?.[
-                                                              rate.rateKey
-                                                            ]?.nonRefundable ??
-                                                              rate.nonRefundable,
-                                                          )}
+                                                        : <RefundBadge rate={rateWithPrebook(rate)} />}
                                                       {rate.roomStatus ===
                                                       "On Request" ? (
                                                         <Badge
@@ -3701,6 +5043,17 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                           Available
                                                         </Badge>
                                                       )}
+                                                      {/* Mapped hotel: supplier of this
+                                                          rate — admin / staff only. */}
+                                                      {showSupplierBadge && (
+                                                          <Badge
+                                                            bg="light"
+                                                            text="dark"
+                                                            className="border"
+                                                          >
+                                                            {supplierDisplayName(supplierCodeForBlock(rateBlock, rateApiId))}
+                                                          </Badge>
+                                                        )}
                                                     </div>
                                                   </div>
                                                   <div
@@ -3711,55 +5064,31 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                       <div className={`feature-item d-flex align-items-center text-truncate ${isMultiRoom ? "w-100" : ""}`}>
                                                         <FaInfoCircle className="me-2 flex-shrink-0" />
                                                         <span className="text-truncate">
-                                                          {rate.contractLabel}
+                                                          {withoutSupplierName(rate.contractLabel)}
                                                         </span>
                                                       </div>
                                                     )}
-                                                    {/* ATHARVA (apiId 3) per-rate DeadLineDate pill,
-                                                        sourced from HSearchByHotelCode_V2. Guarded
-                                                        on apiId now that Darina also populates
-                                                        rate.deadlineDate (different format). */}
-                                                    {resolveApiId(hotel) ===
-                                                      apiIdMapping.ATHARVA &&
-                                                      rate.deadlineDate && (
-                                                        <div className="feature-item d-flex align-items-center">
-                                                          <FaInfoCircle className="me-2 flex-shrink-0" />
-                                                          {renderAtharvaDeadlinePill(
-                                                            rate.deadlineDate,
-                                                          )}
-                                                        </div>
-                                                      )}
-                                                    {/* Darina (apiId 16) free-cancellation deadline
-                                                        pill. BE emits ISO yyyy-MM-dd; helper renders
-                                                        "Free cancellation until DD MMM YYYY,
-                                                        11:59 PM UAE". */}
-                                                    {resolveApiId(hotel) ===
-                                                      apiIdMapping.DARINA &&
-                                                      rate.deadlineDate && (
-                                                        <div className="feature-item d-flex align-items-center">
-                                                          <FaInfoCircle className="me-2 flex-shrink-0" />
-                                                          {renderDarinaDeadlinePill(
-                                                            rate.deadlineDate,
-                                                          )}
-                                                        </div>
-                                                      )}
-                                                    {/* GoGlobal (apiId 21) cancellation deadline —
-                                                        CxlDeadLine (dd/MMM/yyyy) in red above the link. */}
-                                                    {resolveApiId(hotel) ===
-                                                      apiIdMapping.GOGLOBAL &&
-                                                      rate.deadlineDate && (
-                                                        <div className="feature-item d-flex align-items-center">
-                                                          <FaInfoCircle className="me-2 flex-shrink-0" />
-                                                          {renderGoGlobalDeadlinePill(
-                                                            rate.deadlineDate,
-                                                          )}
-                                                        </div>
-                                                      )}
-                                                    {resolveApiId(hotel) === apiIdMapping.GRN && (
-                                                    <div className="feature-item">
-                                                      <GrnDeadlinePill rate={rate} />
-                                                    </div>
-                                                  )}
+                                                    {/* Free-cancellation cut-off for every supplier;
+                                                        GRN keeps its own colour-coded IST pill;
+                                                        in-house rates of a mapped hotel use the
+                                                        hotel-policy deadline, as on /room-list. */}
+                                                    {rateApiId === apiIdMapping.GRN ? (
+                                                      <div className="feature-item">
+                                                        <GrnDeadlinePill rate={rate} />
+                                                      </div>
+                                                    ) : (
+                                                      <div className="feature-item d-flex align-items-center">
+                                                        <FaInfoCircle className="me-2 flex-shrink-0" />
+                                                        <RateDeadlinePill
+                                                          rate={rateWithPrebook(rate)}
+                                                          deadline={
+                                                            isInhouseRate
+                                                              ? inhouseDeadline
+                                                              : undefined
+                                                          }
+                                                        />
+                                                      </div>
+                                                    )}
                                                   {renderPayableAtHotelPill(rate)}
                                                     <div className="feature-item d-flex align-items-center">
                                                       <Button
@@ -3770,7 +5099,10 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                           e.stopPropagation();
                                                           openPoliciesModal(
                                                             rate,
-                                                            hotel,
+                                                            rateBlock,
+                                                            isMultiRoom
+                                                              ? slotRateValue(rate, roomSlotIndex, "totalRate")
+                                                              : rate.roomRateBasedOnRoomCount || rate.totalRate,
                                                           );
                                                         }}
                                                       >
@@ -3790,7 +5122,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                   <div className="fs-5 fw-bold text-primary">
                                                     {formatPrice(
                                                       isMultiRoom
-                                                        ? rate.totalRate || 0
+                                                        ? slotRateValue(rate, roomSlotIndex, "totalRate") || 0
                                                         : rate.roomRateBasedOnRoomCount ||
                                                             rate.totalRate ||
                                                             0,
@@ -3800,8 +5132,10 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                       simplification: drop the multiplication
                                                       breakdown, show only "for N nights". */}
                                                   <div className="small text-muted">
-                                                    {isGrnMultiRoomFlow &&
-                                                    Number(rate?.numberOfRooms) > 1
+                                                    {coversAllRooms
+                                                      ? coversAllRoomsPriceNote
+                                                      : isGrnMultiRoomFlow &&
+                                                    rateCovers > 1
                                                       ? `for ${rate.numberOfRooms} rooms · ${
                                                           stayNights > 1
                                                             ? `${stayNights} nights`
@@ -3852,7 +5186,11 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                         id={`rate-radio-list-${roomSlotIndex}-${index}-${rateIndex}`}
                                                         name={`rate-radio-list-room-${roomSlotIndex}`}
                                                         label={
-                                                          isSelectedForThisSlot
+                                                          coversAllRooms
+                                                            ? isSelectedForThisSlot
+                                                              ? `Selected for all ${numRooms} rooms`
+                                                              : `Select for all ${numRooms} rooms`
+                                                            : isSelectedForThisSlot
                                                             ? linkedSlotNumbers.length > 0
                                                               ? `Selected for Room ${roomSlotIndex + 1} + ${linkedSlotNumbers.join(", ")}`
                                                               : `Selected for Room ${roomSlotIndex + 1}`
@@ -3865,12 +5203,13 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                             roomSlotIndex
                                                           ]?.selectedRate === rate
                                                         }
+                                                        disabled={isCrossSupplierLocked}
                                                         onChange={() =>
                                                           handleRateSelect(
                                                             roomSlotIndex,
                                                             rate,
-                                                            hotel.hotelId,
-                                                            hotel.hotelName,
+                                                            rateBlock?.hotelId,
+                                                            rateBlock?.hotelName,
                                                           )
                                                         }
                                                         onClick={() => {
@@ -3884,8 +5223,8 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                             handleRateSelect(
                                                               roomSlotIndex,
                                                               rate,
-                                                              hotel.hotelId,
-                                                              hotel.hotelName,
+                                                              rateBlock?.hotelId,
+                                                              rateBlock?.hotelName,
                                                             );
                                                           }
                                                         }}
@@ -3893,6 +5232,18 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                                           whiteSpace: "nowrap",
                                                         }}
                                                       />
+                                                      {crossSupplierHint && (
+                                                        <div
+                                                          className="small text-muted"
+                                                          style={{
+                                                            marginTop: "2px",
+                                                            paddingLeft: "1.5rem",
+                                                            whiteSpace: "normal",
+                                                          }}
+                                                        >
+                                                          {crossSupplierHint}
+                                                        </div>
+                                                      )}
                                                       {isSelectedForThisSlot &&
                                                         linkedSlotNumbers.length >
                                                           0 && (
@@ -3943,7 +5294,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                 .length === 0,
                           ) && (
                             <Alert variant="info" className="mb-0">
-                              No rates match the selected filters.
+                              No rates match the selected filters, please check other filters.
                             </Alert>
                           )}
                         </Accordion>
@@ -4001,8 +5352,11 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                                       {slotSelection.selectedRate.roomCategory}
                                       {" — "}
                                       {formatPrice(
-                                        slotSelection.selectedRate.totalRate ||
-                                          0,
+                                        slotRateValue(
+                                          slotSelection.selectedRate,
+                                          roomSlotIndex,
+                                          "totalRate",
+                                        ) || 0,
                                       )}
                                     </Badge>
                                   )
@@ -4156,9 +5510,11 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
             // bundle price, not double. Non-bundled slots have distinct keys
             // and add up. Other suppliers: plain per-slot sum as before.
             // apiIdMapping.GRN is the NUMBER 20 — compare numerically.
+            // Mapped hotel: the supplier of the rate(s) in this modal.
             const isGrnHere =
-              resolveApiId(hotel) === apiIdMapping.GRN ||
-              Number(payload?.apiId) === apiIdMapping.GRN;
+              resolveApiId(modalBlock) === apiIdMapping.GRN ||
+              (!isMergedResponse &&
+                Number(payload?.apiId) === apiIdMapping.GRN);
             const slotsPerKey = new Map();
             if (isGrnHere) {
               (selectedRate || []).forEach((r, i) => {
@@ -4177,6 +5533,65 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
             }, 0);
             return (
               <>
+                {/* ATHARVA_V2 (apiId 22) rate-check banner — price change
+                    and the supplier's remarks, before the operator commits.
+                    atharvaV2 is set only on this supplier's rates. */}
+                {selectedRate?.[0]?.atharvaV2 && (
+                  <div
+                    className={`alert ${
+                      selectedRate[0].atharvaV2PriceChanged
+                        ? "alert-warning"
+                        : "alert-success"
+                    } py-2`}
+                    role="alert"
+                  >
+                    <div className="fw-semibold mb-1">
+                      {selectedRate[0].atharvaV2PriceChanged
+                        ? "Rate re-checked — the price has changed since search. Please review before booking."
+                        : "Rate confirmed — no price change since search."}
+                    </div>
+                    {selectedRate[0].atharvaV2Remarks && (
+                      <div
+                        className="small mt-1"
+                        style={{ whiteSpace: "pre-wrap", maxHeight: 200, overflowY: "auto" }}
+                      >
+                        <span className="fw-semibold">Remarks:</span>{" "}
+                        {withoutSupplierName(stripHtmlTags(selectedRate[0].atharvaV2Remarks))}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {/* IWTX / X3 / RateHawk (apiId 12 / 15 / 14) re-check notice — only
+                    when the supplier answered with another price or another
+                    cancellation rule than the room list showed. */}
+                {(() => {
+                  const change = recheckChanges(selectedRate);
+                  if (!change || (!change.priceChanged && !change.termsChanged)) {
+                    return null;
+                  }
+                  const lastFreeDay =
+                    change.label === REFUND_FLEXIBLE
+                      ? formatDeadlineDay(change.cutoff)
+                      : null;
+                  return (
+                    <div className="alert alert-warning py-2" role="alert">
+                      {change.priceChanged && (
+                        <div className="fw-semibold">
+                          Rate re-checked — the price has changed since search:{" "}
+                          {formatPrice(change.before)} → {formatPrice(change.after)}.
+                          Please review before booking.
+                        </div>
+                      )}
+                      {change.termsChanged && (
+                        <div className="fw-semibold">
+                          The cancellation terms have changed since search: now{" "}
+                          {refundLabelText(change.label)}
+                          {lastFreeDay ? `, free until ${lastFreeDay}, 11:59 PM (UAE)` : ""}.
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 {/* GoGlobal (apiId 21) valuation banner — surfaces the
                     Booking-Valuation outcome (price change / cancellation
                     deadline / late remarks) before the operator commits.
@@ -4194,7 +5609,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                     <div className="fw-semibold mb-1">
                       {selectedRate[0].goglobalPriceChanged
                         ? "Rate re-valuated — the price has changed since search. Please review before booking."
-                        : "Rate confirmed by GoGlobal — no price change since search."}
+                        : withoutSupplierName("Rate confirmed by GoGlobal — no price change since search.")}
                     </div>
                     {selectedRate[0].deadlineDate && (
                       <div className="small">
@@ -4235,41 +5650,31 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                   const perNight = perRoomStayTotal / stayNights;
                   return (
                     <Row key={index} className="g-4 mb-4">
-                      <Col md={6}>
+                      {/* Stock room photos and the hardcoded amenity badges
+                          used to sit here. Both were the same for every hotel,
+                          so the modal now shows only what the supplier
+                          actually returned for this rate. */}
+                      <Col md={12}>
                         <h5>Room {index + 1}</h5>
-                        <div
-                          id={`roomGallery-${index}`}
-                          className="carousel slide acuurate-rate-details-modal"
-                          data-bs-ride="carousel"
-                        >
-                          <div className="carousel-inner rounded">
-                            {sampleGallery
-                              .slice(index * 3, index * 3 + 3)
-                              .map((img, idx) => (
-                                <div
-                                  key={idx}
-                                  className={`carousel-item ${idx === 0 ? "active" : ""}`}
-                                >
-                                  <img src={img} className="d-block w-100" alt="Room" />
-                                </div>
-                              ))}
-                          </div>
-                        </div>
-                      </Col>
-                      <Col md={6}>
                         <h5 className="mb-2">{rate.roomCategory}</h5>
                         <p className="text-muted">{rate.roomTypeDescription}</p>
-                        <div className="d-flex flex-wrap gap-2 mb-3">
-                          <Badge bg="secondary">High speed internet</Badge>
-                          <Badge bg="secondary">Private bathroom</Badge>
-                          <Badge bg="secondary">Kitchen</Badge>
-                          <Badge bg="secondary">TV</Badge>
-                        </div>
                         <div className="booking-details-modal">
-                          <div className="d-flex justify-content-between mb-2">
+                          <div className="d-flex align-items-center gap-2 mb-2">
                             <span>Meal Plan:</span>
                             <span className="fw-semibold">{rate.mealPlan}</span>
                           </div>
+                          {/* RateHawk, multi-room: one rate priced for all
+                              rooms together — its total (and any taxes paid
+                              at the hotel) is shown once, below the rooms. */}
+                          {rate?.roomsPricedTogether > 1 ? (
+                            <div className="d-flex justify-content-between mb-2">
+                              <span>Price:</span>
+                              <span className="text-muted">
+                                One total for all {rate.roomsPricedTogether} rooms (below)
+                              </span>
+                            </div>
+                          ) : (
+                          <>
                           {activeUserRole === "ADMIN" && (
                             <div className="d-flex justify-content-between mb-2">
                               <span>
@@ -4288,19 +5693,22 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                               {formatPrice(perRoomStayTotal)}
                             </span>
                           </div>
+                          {/* Taxes / charges paid at the hotel (RateHawk
+                              non-included taxes, GRN hotel charges): shown
+                              separately, not part of the total above. */}
+                          {(rate?.payableAtHotelAmount != null ||
+                            rate?.payableAtHotelDescription) && (
+                            <div className="mb-2">{renderPayableAtHotelPill(rate)}</div>
+                          )}
+                          </>
+                          )}
                           <div className="d-flex justify-content-between mb-2">
                             <span>Refund Status:</span>
                             <span>
-                              {Number(roomData?.payload?.apiId) === apiIdMapping.GRN ? (
+                              {modalIsGrnSupplier ? (
                                 <GrnRefundBadge rate={rate} />
                               ) : (
-                                getRefundStatusBadge(
-                                  rate.nonRefundable === "Y" ||
-                                    rate.nonRefundable === true ||
-                                    rate.nonRefundable === "true"
-                                    ? "NON REFUNDABLE"
-                                    : "FLEXIBLE",
-                                )
+                                <RefundBadge rate={rate} />
                               )}
                             </span>
                           </div>
@@ -4308,21 +5716,21 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                               (rechecked just now). Non-bundled → each room
                               shows its own; bundled → identical on every
                               room. */}
-                          {Number(roomData?.payload?.apiId) === apiIdMapping.GRN && (
+                          {modalIsGrnSupplier && (
                             <GrnPolicyBlock
                               rate={rate}
                               compact
                               note={
                                 rate.grnPriceChanged || rate.grnPolicyChanged
-                                  ? "Updated by GRN since your search — accepted."
-                                  : "Verified with GRN."
+                                  ? withoutSupplierName("Updated by GRN since your search — accepted.")
+                                  : "Verified."
                               }
                             />
                           )}
                           {/* <div className="d-flex justify-content-between">
                             <span>Contract:</span>
                             <span className="small text-muted">
-                              {rate.contractLabel}
+                              {withoutSupplierName(rate.contractLabel)}
                             </span>
                           </div> */}
                         </div>
@@ -4337,17 +5745,32 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 {selectedRate && selectedRate.length > 1 && (
                   <div className="d-flex justify-content-between align-items-center pt-3 mt-2 border-top">
                     <span className="fw-semibold">
-                      Grand Total ({selectedRate.length} rooms
-                      {stayNights > 1 ? ` × ${stayNights} nights` : ""}):
+                      {selectedRate[0]?.roomsPricedTogether > 1
+                        ? `Total for all ${selectedRate.length} rooms${
+                            stayNights > 1 ? `, ${stayNights} nights` : ""
+                          }:`
+                        : `Grand Total (${selectedRate.length} rooms${
+                            stayNights > 1 ? ` × ${stayNights} nights` : ""
+                          }):`}
                     </span>
                     <span className="fs-5 fw-bold text-primary">
                       {formatPrice(grandTotal)}
                     </span>
                   </div>
                 )}
+                {/* RateHawk, multi-room: the one rate's taxes paid at the
+                    hotel, once for all rooms (each room row carries them). */}
+                {selectedRate?.[0]?.roomsPricedTogether > 1 &&
+                  (selectedRate[0].payableAtHotelAmount != null ||
+                    selectedRate[0].payableAtHotelDescription) && (
+                    <div className="mt-2">{renderPayableAtHotelPill(selectedRate[0])}</div>
+                  )}
               </>
             );
           })()}
+          {/* The hotel's policies once more, right before Continue — for the
+              supplier this pop-up books with (RateHawk metapolicy). */}
+          <HotelImportantInfo info={modalBlock?.importantInfo} compact />
         </Modal.Body>
         <Modal.Footer>
           <Button
@@ -4362,13 +5785,15 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
             size="sm"
             onClick={() => {
               try {
-                const currentApiId = resolveApiId(hotel);
+                // Supplier of the rate(s) in this modal — for a mapped hotel
+                // its own apiId + hotel code, not the clicked card's.
+                const currentApiId = resolveApiId(modalBlock);
                 sessionStorage.setItem(
                   "bookingData",
                   JSON.stringify({
                     selectedRate,
-                    hotelStaticData: roomData.meta,
-                    payload: { ...payload, apiId: currentApiId },
+                    hotelStaticData: bookingHotelStaticData(modalBlock),
+                    payload: { ...modalPayload, apiId: currentApiId },
                     // Carry the operator's display-currency preference (code
                     // + factor) picked at search time so the booking page
                     // renders prices the same way this modal does. Without
@@ -4479,7 +5904,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
           )}
           {prebookError && (
             <div className="alert alert-warning py-2 mb-3" role="alert">
-              {prebookError}
+              {hideSupplierName(prebookError)}
             </div>
           )}
 
@@ -4514,7 +5939,10 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
             <FaTimesCircle className="me-2" />
             Cancellation Policies
           </h6>
-          {policiesModalData.isGrn ? (
+          {policiesModalData.summary ? (
+            /* IWTX: what cancelling costs and from when, in plain words. */
+            <CancellationSummary summary={policiesModalData.summary} />
+          ) : policiesModalData.isGrn ? (
             /* GRN: category (Fully / Partially / Non-refundable), "Free
                cancellation until … IST", penalty timeline, no-show fee and
                the IST note — from GrnCancellationPolicyMapper. Search-time
@@ -4546,7 +5974,7 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
                 policy={policiesModalData.grnPolicy}
                 note={
                   policiesModalData.grnVerified
-                    ? "Verified with GRN just now — this is the policy that will apply to the booking."
+                    ? "Verified just now — this is the policy that will apply to the booking."
                     : prebookLoading
                       ? "Search-time policy shown; verifying with GRN…"
                       : "Search-time policy shown."
@@ -4556,14 +5984,15 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
           ) : policiesModalData.cancellationPolicies?.length > 0 ? (
             <ul className="mb-4 ps-3">
               {policiesModalData.cancellationPolicies.map((policy, idx) => {
-                const validity = renderPolicyValidity(
-                  policy?.fromDate,
-                  policy?.toDate,
-                );
+                const validity = policiesModalData.ratehawkRows
+                  ? null
+                  : renderPolicyValidity(policy?.fromDate, policy?.toDate);
                 return (
                   <li key={idx} className="mb-2">
                     <div style={{ whiteSpace: "pre-line" }}>
-                      {stripHtmlTags(policy?.policyText)}
+                      {policiesModalData.ratehawkRows
+                        ? ratehawkPolicyLine(policy, formatPrice)
+                        : stripHtmlTags(policy?.policyText)}
                     </div>
                     {validity && (
                       <small className="text-muted">{validity}</small>
@@ -4714,11 +6143,16 @@ if (currentApiId === apiIdMapping.RATEHAWK) {
       </Modal>
 
       {/* GRN: price / cancellation-policy changed between search and
-          recheck. The Room Details modal opens only after the operator
-          accepts the NEW terms; "Go back" leaves them on the rate list. */}
+          recheck. RateHawk: the prebook returned another price
+          (changes.price_changed). The Room Details modal opens only after
+          the operator accepts the NEW terms; "Go back" leaves them on the
+          rate list. */}
       <GrnChangeNoticeModal
         show={!!grnChangeNotice}
         items={grnChangeNotice?.items || []}
+        title={grnChangeNotice?.title}
+        intro={grnChangeNotice?.intro}
+        acceptLabel={grnChangeNotice?.acceptLabel}
         formatPrice={formatPrice}
         onAccept={() => grnChangeNotice?.onAccept?.()}
         onCancel={() => setGrnChangeNotice(null)}

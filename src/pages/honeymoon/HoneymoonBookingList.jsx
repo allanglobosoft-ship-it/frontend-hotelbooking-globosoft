@@ -26,6 +26,7 @@ import { toast } from "react-hot-toast";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
+import RoomCountSummary from "../../components/RoomCountSummary";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 
@@ -40,32 +41,30 @@ const STATUS_META = {
   Cancelled: { label: "Cancelled", bg: "#fdecec", color: "#b42318", dot: "#ef4444" },
 };
 
+// Status / Notification text — plain coloured words with no pill background,
+// matching the Notification column on /booking-details/24hr-booking-list.
+// Each "/"-separated segment is coloured on its own so a compound label like
+// "Confirmed / Cancelled" reads green then red. Labels outside the shared
+// palette keep their STATUS_META colour.
+const statusSegColor = (part, fallback) => {
+  const p = (part || "").replace(/\s+/g, "").toLowerCase();
+  if (p.startsWith("reconfirmed") || p.startsWith("confirmed")) return "#06a301";
+  if (p.includes("cancelled") || p.includes("canceled") || p.startsWith("rejected")) return "#dc3545";
+  if (p === "onrequest" || p === "requested" || p === "notconfirmed" || p.startsWith("pending")) return "#e67e22";
+  return fallback;
+};
+
 const StatusPill = ({ meta, raw }) => {
   if (!meta) return <span className="text-muted">{raw || "-"}</span>;
+  const parts = String(meta.label ?? "-").split("/");
   return (
-    <span
-      className="d-inline-flex align-items-center gap-1 px-2 py-1 rounded-pill"
-      style={{
-        backgroundColor: meta.bg,
-        color: meta.color,
-        fontSize: "0.7rem",
-        fontWeight: 600,
-        lineHeight: 1,
-        whiteSpace: "nowrap",
-      }}
-    >
-      {meta.dot && (
-        <span
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: "50%",
-            backgroundColor: meta.dot,
-            display: "inline-block",
-          }}
-        />
-      )}
-      {meta.label}
+    <span style={{ fontSize: "0.82rem", fontWeight: 600, whiteSpace: "nowrap" }}>
+      {parts.map((part, i) => (
+        <React.Fragment key={i}>
+          {i > 0 && <span style={{ color: "#6c757d" }}>/</span>}
+          <span style={{ color: statusSegColor(part, meta.color) }}>{part}</span>
+        </React.Fragment>
+      ))}
     </span>
   );
 };
@@ -176,10 +175,19 @@ const HoneymoonBookingList = () => {
 
   const handleCancel = async () => {
     if (!toCancel) return;
+    // Cancel reason mandatory (2026-12-03): same as the Hotel page. The button
+    // is already disabled without a reason; this guards any other way to submit.
+    const reason = (cancelReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     setCancelling(true);
     try {
       await axiosInstance.put(`/api/honeymoon/booking/${toCancel.id}/cancel`, {
-        reason: cancelReason || "Cancelled by user",
+        // Cancel reason mandatory (2026-12-03) — was:
+        // reason: cancelReason || "Cancelled by user",
+        reason,
       });
       toast.success("Booking cancelled");
       setToCancel(null);
@@ -337,7 +345,10 @@ const HoneymoonBookingList = () => {
                             <th>Booking</th>
                             <th>Package</th>
                             <th>Start</th>
-                            <th className="text-center">Pax / Rooms</th>
+                            {/* Rooms moved out of the old "Pax / Rooms" column
+                                into their own No. of Rooms column. */}
+                            <th className="text-center">No. of Rooms</th>
+                            <th className="text-center">Pax</th>
                             <th>Customer</th>
                             <th className="text-end">Base</th>
                             <th className="text-end">Markup</th>
@@ -349,7 +360,7 @@ const HoneymoonBookingList = () => {
                         <tbody>
                           {filteredContent.length === 0 ? (
                             <tr>
-                              <td colSpan={11} className="text-center py-5 text-muted">
+                              <td colSpan={12} className="text-center py-5 text-muted">
                                 No bookings found
                               </td>
                             </tr>
@@ -378,11 +389,13 @@ const HoneymoonBookingList = () => {
                                   <td style={{ whiteSpace: "nowrap" }}>
                                     {fmtDate(b.startingDate)}
                                   </td>
+                                  {/* Honeymoon bookings store only the room
+                                      count — no room type to break down. */}
+                                  <td className="text-center">
+                                    <RoomCountSummary total={b.rooms} />
+                                  </td>
                                   <td className="text-center">
                                     <div>{(b.adults || 0) + (b.children || 0)} pax</div>
-                                    <div className="text-muted" style={{ fontSize: "0.7rem" }}>
-                                      {b.rooms || 0} room{(b.rooms || 0) === 1 ? "" : "s"}
-                                    </div>
                                   </td>
                                   <td>
                                     <div className="fw-medium text-dark">
@@ -680,21 +693,36 @@ const HoneymoonBookingList = () => {
         </Modal.Header>
         <Modal.Body>
           Cancel booking <strong>{toCancel?.bookingNumber}</strong>?
-          <Form.Group className="mt-3">
-            <Form.Label>Reason (optional)</Form.Label>
+          {/* Cancel reason mandatory (2026-12-03) — was:
+              <Form.Label>Reason (optional)</Form.Label> */}
+          <Form.Group className="mt-3" controlId="honeymoonCancellationReason">
+            <Form.Label>
+              Reason <span className="text-danger">*</span>
+            </Form.Label>
             <Form.Control
               as="textarea"
               rows={2}
               value={cancelReason}
               onChange={(e) => setCancelReason(e.target.value)}
+              disabled={cancelling}
+              isInvalid={!cancelReason.trim()}
+              required
             />
+            <Form.Control.Feedback type="invalid">
+              Cancellation reason is required.
+            </Form.Control.Feedback>
           </Form.Group>
         </Modal.Body>
         <Modal.Footer>
           <Button variant="outline-secondary" disabled={cancelling} onClick={() => setToCancel(null)}>
             Back
           </Button>
-          <Button variant="danger" disabled={cancelling} onClick={handleCancel}>
+          <Button
+            variant="danger"
+            // Cancel reason mandatory (2026-12-03) — was: disabled={cancelling}
+            disabled={cancelling || !cancelReason.trim()}
+            onClick={handleCancel}
+          >
             {cancelling ? "Cancelling..." : "Confirm Cancel"}
           </Button>
         </Modal.Footer>

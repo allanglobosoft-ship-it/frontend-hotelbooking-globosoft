@@ -169,6 +169,38 @@
   border-color: #ECECE8 !important;
 }
 
+/* ── Brand pager (1 2 3 … 28 29 30) ──
+   A list that opts in with className="pagination-modern" (Hotel Booking
+   List, 24 Hour, Religious) gets the HotelSearch.css pager used on the
+   report pages. The chip rules above are !important, so this block puts
+   that look back for the opted-in pager only; pagers without the class
+   keep the chips. */
+.hbl-modern .pagination-modern { gap: 0; }
+.hbl-modern .pagination-modern .page-link {
+  border: none !important;
+  border-radius: 8px !important;
+  color: #EC0B43 !important;
+  background: #fff !important;
+  padding: 8px 12px !important;
+  margin: 0 4px;
+  font-weight: 400;
+  font-size: 1rem;
+  transition: all 0.3s ease;
+}
+.hbl-modern .pagination-modern .page-link:hover {
+  background: #EC0B43 !important;
+  color: #fff !important;
+  transform: translateY(-1px);
+}
+.hbl-modern .pagination-modern .page-item.active .page-link {
+  background: #EC0B43 !important;
+  color: #fff !important;
+}
+.hbl-modern .pagination-modern .page-item.disabled .page-link {
+  background: var(--bs-pagination-disabled-bg) !important;
+  color: var(--bs-pagination-disabled-color) !important;
+}
+
 /* ── Empty / loading row ── */
 .hbl-modern .text-center.py-5 { padding: 48px 12px !important; color: #9A9A95; }
 
@@ -257,4 +289,25 @@
     width: 100%;
     text-align: center;
   }
+}
+
+/* All Bookings list: horizontal scroll wrapper with a scrollbar that is
+   actually visible (the shared .thin-scrollbar is only 4px tall). */
+.abl-scroll {
+  scrollbar-width: auto;
+  scrollbar-color: #9aa4ae #eef0f2;
+}
+.abl-scroll::-webkit-scrollbar {
+  height: 10px;
+}
+.abl-scroll::-webkit-scrollbar-track {
+  background: #eef0f2;
+  border-radius: 6px;
+}
+.abl-scroll::-webkit-scrollbar-thumb {
+  background-color: #9aa4ae;
+  border-radius: 6px;
+}
+.abl-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: #6c757d;
 }

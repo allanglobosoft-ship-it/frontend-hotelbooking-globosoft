@@ -29,10 +29,14 @@ import AgentSelect from "../../../components/AgentSelect";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import { logAgentSearch } from "../../../utils/agentSearchLog";
+import { apiIdOfResult } from "../../../utils/hotelSearchResults";
 import AdvertisementCarousel from "../../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import DateInput from "../../../components/DateInput";
 import "../../../styles/HotelSearch.css";
+import { isAgentLogin } from "../../../utils/supplierDisplay";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 
 // ─────────────────────────────────────────────
 // Counter — inlined copy of the same widget defined in HotelSearch.jsx
@@ -250,19 +254,22 @@ export default function GovEmployeeSearch() {
   // agent-required validation is skipped. currentActiveRole isn't set for
   // single-role logins, so fall back to userRole; admin/super-admin/staff
   // keep the picker exactly as before.
-  const activeRole = (localStorage.getItem("currentActiveRole") || "")
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
 
   // Logged-in agent's name — for agent logins the booking is done by the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
   // this name is shown instead. Empty for admin/staff.
   const loggedInAgentName =
-    localStorage.getItem("UserName") ||
     sessionStorage.getItem("UserName") ||
     "";
 
@@ -296,7 +303,8 @@ export default function GovEmployeeSearch() {
   const [agentBalanceLoading, setAgentBalanceLoading] = useState(false);
 
   // ── Display currency (rates are AED; this lets the operator view them in
-  // another currency). Defaults to the agent's configured currency; the
+  // another currency). Admin/staff logins open on AED; agent logins default to
+  // the agent's configured currency. The
   // chosen {code, factor} rides the navigate state to the room list / booking
   // page / create payload. Rates stay AED. ──────────────────────────────────
   const [currencyOptions, setCurrencyOptions] = useState([]);
@@ -330,10 +338,10 @@ export default function GovEmployeeSearch() {
 
   useEffect(() => {
     if (!isAgentRole) return;
-    const cached = localStorage.getItem("userId");
+    const cached = sessionStorage.getItem("userId");
     if (cached) { setSelfAgentId(cached); return; }
     const userName =
-      localStorage.getItem("UserName") || sessionStorage.getItem("UserName");
+      sessionStorage.getItem("UserName");
     if (!userName) return;
     let cancelled = false;
     axiosInstance
@@ -341,7 +349,7 @@ export default function GovEmployeeSearch() {
       .then((res) => {
         if (!cancelled && res?.data?.id != null) {
           const idv = String(res.data.id);
-          localStorage.setItem("userId", idv);
+          sessionStorage.setItem("userId", idv);
           setSelfAgentId(idv);
         }
       })
@@ -351,6 +359,11 @@ export default function GovEmployeeSearch() {
 
   const currencyAgentId = isAgentRole ? selfAgentId : agent;
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!currencyAgentId || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -364,18 +377,24 @@ export default function GovEmployeeSearch() {
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [currencyAgentId, currencyOptions]);
+  }, [currencyAgentId, currencyOptions, isAgentRole]);
 
   const aedBaseRate = useMemo(() => {
     const aed = currencyOptions.find((o) => o.code === "AED");
     return aed && Number.isFinite(aed.rate) && aed.rate > 0 ? aed.rate : 1;
   }, [currencyOptions]);
 
+  // factor = AED → target multiplier. master_currency.value is "AED per 1 unit"
+  // of the target, so the multiplier is aedBaseRate / value (= 1/value when AED
+  // itself has value 1), NOT value / aedBaseRate.
   const displayCurrency = useMemo(() => ({
     code: selectedCurrency?.code || "AED",
     factor:
-      selectedCurrency && Number.isFinite(selectedCurrency.rate) && aedBaseRate
-        ? selectedCurrency.rate / aedBaseRate
+      selectedCurrency &&
+      Number.isFinite(selectedCurrency.rate) &&
+      selectedCurrency.rate > 0 &&
+      aedBaseRate
+        ? aedBaseRate / selectedCurrency.rate
         : 1,
   }), [selectedCurrency, aedBaseRate]);
   const displayCurrencyCode = displayCurrency.code;
@@ -584,7 +603,7 @@ export default function GovEmployeeSearch() {
       }
     })();
 
-    (async () => {
+    if (!isSupplier) (async () => {
       try {
         const { data } = await axiosInstance.get("/api/agent?activeOnly=true");
         const list = Array.isArray(data) ? data : data?.content || [];
@@ -628,7 +647,7 @@ export default function GovEmployeeSearch() {
     if (!selectedNationality) e.nationality = "Nationality is required";
     if (!checkIn) e.checkIn = "Check-in is required";
     if (!checkOut) e.checkOut = "Check-out is required";
-    if (!isAgentRole && !agent) e.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Agent is required";
     setErrors(e);
     return Object.keys(e).length === 0;
   };
@@ -689,6 +708,20 @@ export default function GovEmployeeSearch() {
         })),
       };
 
+      // Agent search log (Unbooked Opportunities → Searches tab) —
+      // fire-and-forget, agent-only, non-blocking. See utils/agentSearchLog.js.
+      logAgentSearch({
+        agentId: effectiveAgentId,
+        agentName: loggedInAgentName,
+        destinationId: selectedDestination?.value,
+        destinationLabel: selectedDestination?.label,
+        nationalityLabel: selectedNationality?.label,
+        checkIn,
+        checkOut,
+        rooms,
+        source: "gov-employee",
+      });
+
       const { data } = await axiosInstance.post(
         "/api/gov-employee-hotel-search/search",
         payload,
@@ -725,18 +758,6 @@ export default function GovEmployeeSearch() {
   };
 
   // ── click "View Rooms" → navigate to gov-employee room-list ─────
-  const apiIdFromType = (apiType) => {
-    const map = {
-      inhouse: 1,
-      jumeirah: 10,
-      iwtx: 12,
-      x3: 15,
-      ratehawk: 14,
-      darina: 16,
-      atharva: 3,
-    };
-    return map[(apiType || "").toLowerCase()] || 1;
-  };
   const handleBookHotel = (h) => {
     // Use the first room's counts as the "primary" room for the
     // room-list page header; the page itself shows all rooms in the
@@ -754,7 +775,7 @@ export default function GovEmployeeSearch() {
       address: h.hotelAddress,
       starRating: h.starRating,
       apiType: h.apiType,
-      apiId: apiIdFromType(h.apiType),
+      apiId: apiIdOfResult(h),
       nationalityCode:
         (selectedNationality?.code || "").length === 2
           ? selectedNationality.code
@@ -787,7 +808,9 @@ export default function GovEmployeeSearch() {
     } catch (e) {
       /* ignore quota / serialization issues — new tab can still open */
     }
-    window.open("/gov-employee-room-list", "_blank", "noopener");
+    // No "noopener": the login lives in per-tab sessionStorage
+    // (utils/authSession.js), which a new tab only inherits from its opener.
+    window.open("/gov-employee-room-list", "_blank");
   };
 
   const hasResultsView = results.length > 0;
@@ -890,7 +913,7 @@ export default function GovEmployeeSearch() {
                 <Row className="g-4">
                   {/* 1. Agent — hidden for agent-role logins (booking is
                        forced to the logged-in agent by the backend). */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                     <Col lg={4} md={6}>
                       <Form.Group>
                         <Form.Label className="fw-semibold text-dark">
@@ -1343,7 +1366,7 @@ export default function GovEmployeeSearch() {
                               Hidden for AGENT logins (agents book only
                               through their contracted channel and the
                               backend already scopes results). */}
-                          {!isAgentRole && (
+                          {!isAgentLogin() && (
                             <>
                               <hr />
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Container,
@@ -20,17 +20,25 @@ import {
   FaInbox,
   FaUser,
   FaUsers,
+  FaArrowLeft,
 } from "react-icons/fa";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
 import toast from "react-hot-toast";
 import { formatDateTime } from "../../utils/dateUtils";
+import RoomCountSummary from "../../components/RoomCountSummary";
 // Shared "hotel booking list" look (Lexend, red/white theme, table/card/
 // pagination styling). Scoped under .hbl-modern — same stylesheet the
 // /booking-details/hotel-booking-list and long-stay list use, so all three
 // pages share one uniform look. Visual only; no logic change.
 import "../../styles/HotelBookingListModern.css";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import { getCurrentActiveRole } from "../../utils/authSession";
+// .pagination-modern — the orange rounded pager used on /new-booking/hotel and
+// the report pages. Every rule in this stylesheet is namespaced under its own
+// class names, so importing it here changes nothing else on this page.
+import "../../styles/HotelSearch.css";
 
 // Rows-per-page choices — same set as /booking-details/hotel-booking-list.
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
@@ -50,6 +58,7 @@ const COLUMN_WIDTHS = {
   confirmationNo: "130px",
   bookDate: "95px",
   bookingDetails: "240px",
+  noOfRooms: "120px",
   nights: "70px",
   total: "110px",
   paymentStatus: "110px",
@@ -213,32 +222,30 @@ const matchesBookingType = (booking, type) => {
   return true;
 };
 
+// Status / Notification text — plain coloured words with no pill background,
+// matching the Notification column on /booking-details/24hr-booking-list.
+// Each "/"-separated segment is coloured on its own so a compound label like
+// "Confirmed / Cancelled" reads green then red. Labels outside the shared
+// palette keep their STATUS_META colour.
+const statusSegColor = (part, fallback) => {
+  const p = (part || "").replace(/\s+/g, "").toLowerCase();
+  if (p.startsWith("reconfirmed") || p.startsWith("confirmed")) return "#06a301";
+  if (p.includes("cancelled") || p.includes("canceled") || p.startsWith("rejected")) return "#dc3545";
+  if (p === "onrequest" || p === "requested" || p === "notconfirmed" || p.startsWith("pending")) return "#e67e22";
+  return fallback;
+};
+
 const StatusPill = ({ meta, raw }) => {
   if (!meta) return <span className="text-muted">{raw || "-"}</span>;
+  const parts = String(meta.label ?? "-").split("/");
   return (
-    <span
-      className="d-inline-flex align-items-center gap-1 px-2 py-1 rounded-pill"
-      style={{
-        backgroundColor: meta.bg,
-        color: meta.color,
-        fontSize: "0.7rem",
-        fontWeight: 600,
-        lineHeight: 1,
-        whiteSpace: "nowrap",
-      }}
-    >
-      {meta.dot && (
-        <span
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: "50%",
-            backgroundColor: meta.dot,
-            display: "inline-block",
-          }}
-        />
-      )}
-      {meta.label}
+    <span style={{ fontSize: "0.82rem", fontWeight: 600, whiteSpace: "nowrap" }}>
+      {parts.map((part, i) => (
+        <React.Fragment key={i}>
+          {i > 0 && <span style={{ color: "#6c757d" }}>/</span>}
+          <span style={{ color: statusSegColor(part, meta.color) }}>{part}</span>
+        </React.Fragment>
+      ))}
     </span>
   );
 };
@@ -367,10 +374,54 @@ export default function LastMinuteBookingList() {
     setCurrentPage(1);
   }, [search, bookingType, checkInDateFilter, selectedMonth, selectedYear, perPage]);
 
+  // "Clear" next to the Check-in Date filter resets every filter on the
+  // page — search, Booking Type, Check-in Date and the Time Period month /
+  // year — back to their defaults (the effect above then returns to page 1).
+  // It is enabled as soon as any one of them is set (it used to clear only
+  // the date). Same behaviour as /booking-details/hotel-booking-list.
+  const hasActiveFilters =
+    Boolean(search.trim()) ||
+    bookingType !== "all" ||
+    Boolean(checkInDateFilter) ||
+    Boolean(selectedMonth) ||
+    Boolean(selectedYear);
+
+  const handleClearFilters = () => {
+    setSearch("");
+    setBookingType("all");
+    setCheckInDateFilter("");
+    setSelectedMonth("");
+    setSelectedYear("");
+  };
+
   const goToPage = (p) => {
     if (p < 1 || p > totalPages) return;
     setCurrentPage(p);
   };
+
+  // Page buttons, as on /booking-details/hotel-booking-list and the report
+  // pages: always the first 3 and last 3 pages, plus the current page and its
+  // neighbours; "…" fills each gap. A gap of a single page shows that page
+  // instead — an ellipsis there would hide nothing. 30 pages on page 1 →
+  // 1 2 3 … 28 29 30.
+  const pageNumbers = useMemo(() => {
+    const EDGE_PAGES = 3;
+    const shown = new Set();
+    for (let i = 1; i <= Math.min(EDGE_PAGES, totalPages); i++) shown.add(i);
+    for (let i = Math.max(1, totalPages - EDGE_PAGES + 1); i <= totalPages; i++) shown.add(i);
+    for (let i = Math.max(1, safePage - 1); i <= Math.min(totalPages, safePage + 1); i++) {
+      shown.add(i);
+    }
+    const sorted = Array.from(shown).sort((a, b) => a - b);
+    const nums = [];
+    sorted.forEach((n, idx) => {
+      const prev = sorted[idx - 1];
+      if (prev !== undefined && n - prev === 2) nums.push(prev + 1);
+      else if (prev !== undefined && n - prev > 2) nums.push(`ellipsis-${prev}`);
+      nums.push(n);
+    });
+    return nums;
+  }, [totalPages, safePage]);
 
   // Shared table cell/header styling — identical to HotelBookingList /
   // LongStayBookingList so the three tables render uniformly.
@@ -412,6 +463,18 @@ export default function LastMinuteBookingList() {
               paddingRight: "0.5rem",
             }}
           >
+            {/* Back to the signed-in user's dashboard — top-left, above the header row */}
+            <div className="mb-3">
+              <Button
+                variant="outline-secondary"
+                onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+                className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+              >
+                <FaArrowLeft />
+                Back
+              </Button>
+            </div>
+
             {/* Header: Title + Search (left) | Time Period (right) — mirrors
                 /booking-details/hotel-booking-list */}
             <div className="d-flex justify-content-between align-items-end mb-3 hbl-header">
@@ -540,9 +603,9 @@ export default function LastMinuteBookingList() {
                           <Button
                             variant="outline-secondary"
                             size="sm"
-                            onClick={() => setCheckInDateFilter("")}
-                            disabled={!checkInDateFilter}
-                            aria-label="Clear check-in date filter"
+                            onClick={handleClearFilters}
+                            disabled={!hasActiveFilters}
+                            aria-label="Clear all filters"
                             style={{
                               fontSize: "0.85rem",
                               height: "46px",
@@ -650,6 +713,9 @@ export default function LastMinuteBookingList() {
                             </th>
                             <th style={{ ...baseHeaderStyle, width: COLUMN_WIDTHS.bookingDetails }}>
                               Booking Details
+                            </th>
+                            <th style={{ ...baseHeaderStyle, textAlign: "center", width: COLUMN_WIDTHS.noOfRooms }}>
+                              No. of Rooms
                             </th>
                             <th style={{ ...baseHeaderStyle, textAlign: "center", width: COLUMN_WIDTHS.nights }}>
                               Nights
@@ -800,6 +866,9 @@ export default function LastMinuteBookingList() {
                                       )}
                                   </div>
                                 </td>
+                                <td style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.noOfRooms }}>
+                                  <RoomCountSummary total={b.totalRooms} lines={b.roomSummary} />
+                                </td>
                                 <td
                                   className="text-muted"
                                   style={{ ...baseCellStyle, textAlign: "center", fontFamily: "monospace", width: COLUMN_WIDTHS.nights }}
@@ -912,39 +981,29 @@ export default function LastMinuteBookingList() {
                           ))}
                         </Form.Select>
                       </div>
-                      <Pagination className="mb-0">
+                      {/* The /new-booking/hotel pager (pagination-modern) —
+                          same as /booking-details/hotel-booking-list. */}
+                      <Pagination className="mb-0 pagination-modern">
                         <Pagination.Prev
                           disabled={safePage === 1}
                           onClick={() => goToPage(safePage - 1)}
-                          style={{
-                            cursor: safePage === 1 ? "not-allowed" : "pointer",
-                            opacity: safePage === 1 ? 0.5 : 1,
-                          }}
                         />
-                        {Array.from({ length: totalPages }, (_, i) => i + 1).map(
-                          (pageNumber) => (
+                        {pageNumbers.map((n) =>
+                          typeof n === "number" ? (
                             <Pagination.Item
-                              key={pageNumber}
-                              active={safePage === pageNumber}
-                              onClick={() => goToPage(pageNumber)}
-                              style={{
-                                cursor: "pointer",
-                                minWidth: "38px",
-                                textAlign: "center",
-                              }}
+                              key={n}
+                              active={n === safePage}
+                              onClick={() => goToPage(n)}
                             >
-                              {pageNumber}
+                              {n}
                             </Pagination.Item>
+                          ) : (
+                            <Pagination.Ellipsis key={n} disabled />
                           ),
                         )}
                         <Pagination.Next
-                          disabled={safePage === totalPages}
+                          disabled={safePage >= totalPages}
                           onClick={() => goToPage(safePage + 1)}
-                          style={{
-                            cursor:
-                              safePage === totalPages ? "not-allowed" : "pointer",
-                            opacity: safePage === totalPages ? 0.5 : 1,
-                          }}
                         />
                       </Pagination>
                     </div>

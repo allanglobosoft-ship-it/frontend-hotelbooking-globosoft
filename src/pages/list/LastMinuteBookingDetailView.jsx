@@ -37,6 +37,7 @@ import Swal from "sweetalert2";
 import axiosInstance from "../../components/AxiosInstance";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
+import RefundBadge from "../../components/RefundBadge";
 
 const BUTTON_STYLE = {
   color: "#fff",
@@ -273,11 +274,7 @@ function BookingDetailBody({ booking: b }) {
                           : "—"}
                       </td>
                       <td>
-                        {r.nonRefundable ? (
-                          <Badge bg="danger">Non-Refundable</Badge>
-                        ) : (
-                          <Badge bg="success">Flexible</Badge>
-                        )}
+                        <RefundBadge rate={r} />
                       </td>
                     </tr>
                   </tbody>
@@ -420,15 +417,25 @@ export default function LastMinuteBookingDetailView() {
       confirmButtonText: "Yes, cancel it",
       cancelButtonText: "Keep booking",
       input: "textarea",
-      inputLabel: "Reason (optional)",
+      // Cancel reason mandatory (2026-12-03) — was: inputLabel: "Reason (optional)",
+      inputLabel: "Cancellation Reason *",
       inputPlaceholder: "Why are you cancelling?",
+      // Blocks "Yes, cancel it" until a non-blank reason is typed.
+      inputValidator: (v) =>
+        v && v.trim() ? undefined : "Cancellation reason is required.",
     });
     if (!result.isConfirmed) return;
+    const reason = (result.value || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
 
     try {
       const res = await axiosInstance.patch(
         `/api/last-minute-booking/${bookingId}/cancel`,
-        { reason: result.value || null }
+        // Cancel reason mandatory (2026-12-03) — was: { reason: result.value || null }
+        { reason }
       );
       if (res.data?.success) {
         toast.success("Booking cancelled");

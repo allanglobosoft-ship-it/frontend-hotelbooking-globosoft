@@ -29,9 +29,11 @@ import { toast } from "react-hot-toast";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
+import { logAgentSearch } from "../../utils/agentSearchLog";
 import HoneymoonCard from "./HoneymoonCard";
 import AdvertisementCarousel from "../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../components/AgentCreditBalance";
+import { isSupplierLogin } from "../../utils/supplierBookingAccess";
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -81,13 +83,17 @@ const HoneymoonSearch = () => {
   // agent-required validation is skipped. currentActiveRole isn't set for
   // single-role logins, so fall back to userRole; admin/super-admin/staff
   // keep the picker exactly as before.
-  const activeRole = (localStorage.getItem("currentActiveRole") || "")
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
 
   const [form, setForm] = useState({
     startingFrom: null,
@@ -141,6 +147,7 @@ const HoneymoonSearch = () => {
   }, [hasSearched, loading, results.length]);
 
   useEffect(() => {
+    if (isSupplier) return undefined;
     let cancelled = false;
     (async () => {
       setAgentsLoading(true);
@@ -248,7 +255,7 @@ const HoneymoonSearch = () => {
     else if (form.startingDate < today()) e.startingDate = "Date cannot be in the past";
     if (!form.rooms || Number(form.rooms) < 1) e.rooms = "At least 1 room";
     if (!form.adults || Number(form.adults) < 1) e.adults = "At least 1 adult";
-    if (!isAgentRole && !form.agentId) e.agentId = "Agent is required";
+    if (!isAgentRole && !isSupplier && !form.agentId) e.agentId = "Agent is required";
     return e;
   };
 
@@ -284,6 +291,25 @@ const HoneymoonSearch = () => {
           agentId: Number(form.agentId) || null,
           markupPercent: Number(form.markupPercent) || 0,
         };
+        // Agent search log (Unbooked Opportunities → Searches tab) —
+        // honeymoon flow has origin+destination and no nationality.
+        logAgentSearch({
+          agentId: Number(form.agentId) || null,
+          agentName: form.agentName,
+          destinationId: form.destination?.id,
+          destinationLabel:
+            form.destination?.stateName || form.destination?.label,
+          checkIn: form.startingDate,
+          checkOut: form.startingDate,
+          rooms: [
+            {
+              adults: Number(form.adults) || 0,
+              children: Number(form.children) || 0,
+            },
+          ],
+          source: "honeymoon",
+        });
+
         const res = await axiosInstance.post("/api/honeymoon/search", payload);
         const data = Array.isArray(res.data) ? res.data : res.data?.content || [];
 
@@ -631,7 +657,7 @@ const HoneymoonSearch = () => {
                       </Col>
                     )}
 
-                    {!isAgentRole && (
+                    {!isAgentRole && !isSupplier && (
                     <Col lg={8} md={6}>
                       <Form.Label className="fw-semibold">
                         <FaUserTie className="me-1 text-info" /> Agent *

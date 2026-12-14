@@ -18,8 +18,19 @@ import {
   Spinner,
 } from "react-bootstrap";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
+import QuotationPdfCard from "../../components/quotation/QuotationPdfCard";
 import toast from "react-hot-toast";
 import { toLocalDateTime, formatDateTime } from "../../utils/dateUtils";
+import { resolveInhouseDeadline, chargesFromLine } from "../../utils/rateDeadline";
+import RefundBadge from "../../components/RefundBadge";
+import { uaeToday, labelOfRate, chargeNowText, REFUND_PARTIAL } from "../../utils/refundLabel";
+import { sanitizeRichHtml } from "../../utils/safeHtml";
+import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
 
 // Dummy online-payment gateways shown when an agent's credit is short.
 // Each routes to /payment/<id> — a placeholder card-entry page.
@@ -110,7 +121,7 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
   const navigate = useNavigate();
   const location = useLocation();
 
-  let activeUserRole = localStorage.getItem("currentActiveRole");
+  let activeUserRole = sessionStorage.getItem("currentActiveRole");
   console.log("currentActiveRole::", activeUserRole);
 
   // "Booking Done For" is an internal/admin-facing field — shown to ADMIN
@@ -342,7 +353,9 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
     }
     let cancelled = false;
     axiosInstance
-      .get(`/api/hotels/${hotelId}/max-cancellation-nights`)
+      .get(`/api/hotels/${hotelId}/max-cancellation-nights`, {
+        params: { checkIn: bookingData?.payload?.checkInDate },
+      })
       .then((res) => {
         if (!cancelled) {
           const n = Number(res?.data);
@@ -385,24 +398,26 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
   // they always behave like "voucher now" → RECONFIRMED.
   // ────────────────────────────────────────────────────────────────
 
-  // Cancellation deadline, computed EXACTLY like the backend stores it
-  // (see InhouseHotelBookingService create flow) and the Booking List
-  // shows it:  deadline = checkInDate − maxCancellationNights, at midnight.
+  // Cancellation deadline:
+  //   checkInDate − maxCancellationNights − INHOUSE_DEADLINE_BUFFER_DAYS,
+  // at midnight — the same rule the backend applies when it stores
+  // deadline_date (see InhouseHotelBookingService create flow) and the same
+  // one the room list shows.
+  //
+  // This calls the shared helper rather than repeating the arithmetic, which
+  // it used to do inline. Two copies of a date rule that must agree is one
+  // copy too many: the buffer would have had to be added in both places, and
+  // a future change to either would silently make the room list promise a
+  // different date from the booking page.
+  //
   // maxCancellationNights is fetched above from
   // /api/hotels/{hotelId}/max-cancellation-nights. Null until that resolves
   // or when no check-in date is available, so the deadline-dependent flags
   // below fall back to their safe "deadline doesn't apply" behaviour.
-  const cancellationDeadline = (() => {
-    if (maxCancellationNights == null) return null;
-    const cinRaw = bookingData?.payload?.checkInDate;
-    if (!cinRaw) return null;
-    const cin = new Date(cinRaw);
-    if (isNaN(cin.getTime())) return null;
-    const deadline = new Date(cin);
-    deadline.setDate(deadline.getDate() - maxCancellationNights);
-    deadline.setHours(0, 0, 0, 0);
-    return deadline;
-  })();
+  const cancellationDeadline = resolveInhouseDeadline(
+    bookingData?.payload?.checkInDate,
+    maxCancellationNights,
+  );
 
   // True only for refundable rates whose deadline has already passed.
   // Non-refundable rates and rates without a policy row are treated as
@@ -410,9 +425,7 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
   // resolve directly to RECONFIRMED).
   const isOutsideDeadline = (() => {
     if (!cancellationDeadline) return false;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return today > cancellationDeadline;
+    return uaeToday() > cancellationDeadline;
   })();
 
   const isOnRequestRate =
@@ -420,6 +433,13 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
   const isNonRefundableRate =
     bookingData?.selectedRate?.nonRefundable === true ||
     bookingData?.selectedRate?.nonRefundable === "true";
+
+  // Policy popup: "From 9th Jun 2027, cancellation charges will be applied" —
+  // the day after cancellationDeadline, the deadline this page shows. Null for
+  // a non-refundable rate (charged from booking) or with no deadline.
+  const policyChargesFromLine = isNonRefundableRate
+    ? null
+    : chargesFromLine(cancellationDeadline);
 
   // True when the booking has BOTH refundable and non-refundable rooms
   // in roomBreakdown. Drives the notice at the top of the Guest Details
@@ -503,11 +523,14 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
   //     Voucher Later would auto-cancel immediately.
   // Only shown for Available + refundable rates that actually have a
   // deadline. On-request and non-refundable flows never show the choice.
+  // A rate that only costs part of the booking keeps the choice after its
+  // deadline. A full charge comes through as a non-refundable rate instead.
+  const isPartialRate = labelOfRate(bookingData?.selectedRate) === REFUND_PARTIAL;
   const showVoucherChoice =
     !isOnRequestRate &&
     !isNonRefundableRate &&
     !!cancellationDeadline &&
-    !isOutsideDeadline;
+    (!isOutsideDeadline || isPartialRate);
 
   // Resolved status that will travel to the backend on
   // payload.bookingFlowStatus. Computed once here so the UI banner and
@@ -516,7 +539,7 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
     if (isOnRequestRate) return "REQUESTED";
     if (isNonRefundableRate) return "RECONFIRMED";
     // Deadline already passed → force "Book Now & Voucher Now" → RECONFIRMED.
-    if (isOutsideDeadline) return "RECONFIRMED";
+    if (isOutsideDeadline && !isPartialRate) return "RECONFIRMED";
     // Within deadline → respect the radio choice.
     return bookingConfirmation === "Book Now & Voucher later"
       ? "CONFIRMED"
@@ -555,11 +578,11 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
   // not appear on the report. The backend save endpoint enforces the same
   // rule from the JWT roles.
   const isAgentSession = () => {
-    const stored = (localStorage.getItem("userRole") || "")
+    const stored = (sessionStorage.getItem("userRole") || "")
       .split(",")
       .map((r) => r.trim().toLowerCase());
     const role =
-      localStorage.getItem("currentActiveRole")?.toLowerCase() ||
+      sessionStorage.getItem("currentActiveRole")?.toLowerCase() ||
       stored[0] ||
       "";
     return role === "agent";
@@ -791,7 +814,7 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
         setIsFinalizingPayment(true);
         setIsSubmitting(true);
         const response = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         const bookingResponse = response.data;
         if (
@@ -846,28 +869,20 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
 
     // CC Avenue path — verify server-side, then let the backend finalize.
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        sessionStorage.removeItem("hbpPendingCreatePayload");
-        return;
-      }
-      try {
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
-        );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+      // Confirm the payment with the backend first. A "verifying" return
+      // (bank said paid, CC Avenue's status API not yet) is waited for
+      // instead of being shown as "Payment was not completed".
+      // Buttons stay disabled while the payment is being verified.
+      setIsSubmitting(true);
+      const outcome = await confirmCCAvenuePayment(
+        ccavenueOrderId,
+        ccavenueStatus,
+      );
+      if (outcome !== CCAVENUE_OUTCOME.PAID) {
+        setIsSubmitting(false);
+        if (outcome === CCAVENUE_OUTCOME.NOT_PAID) {
           sessionStorage.removeItem("hbpPendingCreatePayload");
-          return;
         }
-      } catch (err) {
-        console.error("Could not verify CC Avenue payment status:", err);
-        toast.error(
-          "Could not verify payment status. Please contact support if you were charged.",
-        );
         return;
       }
       // Payment is confirmed — ask the backend to create the booking from
@@ -973,7 +988,7 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
       case "FLEXIBLE":
         return <Badge bg="success">Flexible</Badge>;
       case "NON REFUNDABLE":
-        return <Badge bg="danger">Non-Refundable</Badge>;
+        return <Badge bg="danger">Non Refundable</Badge>;
       default:
         return <Badge bg="secondary">{refundStatus}</Badge>;
     }
@@ -1152,6 +1167,14 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
         // dropdown (optional). It flows here via bookingData.payload and
         // gets persisted on the new HotelBooking row.
         employeeId: bookingData?.payload?.employeeId || null,
+        // Agent-side staff attribution — picked in HotelSearch's
+        // "Booking Done On Behalf Of Agent Staff" dropdown (optional).
+        // Both fields ride here on bookingData.payload and land on
+        // hotel_booking.agent_staff_id / agent_staff_name via the
+        // create-booking endpoint. Null when the operator skipped the
+        // dropdown, so existing bookings are unaffected.
+        agentStaffId: bookingData?.payload?.agentStaffId || null,
+        agentStaffName: bookingData?.payload?.agentStaffName || null,
         roomStatus: bookingData.selectedRate.roomStatus,
         cancellationPolicy:
           bookingData.selectedRate.cancellationPolicy?.map(
@@ -1322,6 +1345,8 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
   // ✅ Confirm and post API only on OK
   const confirmBooking = async () => {
     if (!pendingPayload) return;
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     // Keep the Order Summary modal OPEN while the API runs so the
     // in-button "Processing..." spinner stays visible to the user.
     // We only dismiss it once the create call succeeds, just before
@@ -1513,6 +1538,160 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
     tourismDirhamsAmount;
   console.log("bookingData:::", bookingData);
 
+  // ── Quotation PDF ─────────────────────────────────────────────────────
+  // Quotes what this page shows: hotel, stay and guests from the Booking
+  // Summary, the Selling Price / New Total from Price Details (converted to
+  // the display currency exactly like formatPrice) and the refund status /
+  // deadline. Serves the Hotel, 24 Hour and Religious flows.
+  const buildHotelQuotationPayload = () => {
+    if (!selectedRate || !hotelStaticData || !payload) return null;
+    const toDisplay = (aed) =>
+      Math.round((Number(aed) || 0) * displayCurrency.factor * 100) / 100;
+    const checkInAt = new Date(toLocalDateTime(payload.checkInDate));
+    const checkOutAt = new Date(toLocalDateTime(payload.checkOutDate));
+    const nights =
+      isNaN(checkInAt.getTime()) || isNaN(checkOutAt.getTime())
+        ? null
+        : Math.max(
+            1,
+            Math.round((checkOutAt - checkInAt) / (1000 * 60 * 60 * 24)),
+          );
+    const nightsText = nights ? `${nights} Night${nights === 1 ? "" : "s"}` : "";
+    const searchRooms = Array.isArray(payload.rooms) ? payload.rooms : [];
+    const roomCount = searchRooms.length || 1;
+    const describeGuests = (room) => {
+      if (!room) return "";
+      const adults = Number(room.adults) || 0;
+      const children = Number(room.children) || 0;
+      return `${adults} Adult${adults === 1 ? "" : "s"}${
+        children ? `, ${children} Child${children === 1 ? "" : "ren"}` : ""
+      }`;
+    };
+
+    const lead = rooms?.[leadIndex.roomIdx]?.guests?.[leadIndex.guestIdx];
+    const leadNames = [lead?.firstName, lead?.middleName, lead?.lastName]
+      .map((p) => (p ? String(p).trim() : ""))
+      .filter(Boolean);
+    const leadName = leadNames.length
+      ? [lead?.salutation ? String(lead.salutation).trim() : "", ...leadNames]
+          .filter(Boolean)
+          .join(" ")
+      : "";
+
+    // Multi-room: one line per selected slot at its per-room rate (these sum
+    // to the Selling Price). Single rate: one line at roomRateBasedOnRoomCount
+    // (per-room rate x rooms searched), exactly the Selling Price row.
+    const breakdown = Array.isArray(bookingData?.roomBreakdown)
+      ? bookingData.roomBreakdown
+      : [];
+    const priceItems = breakdown.length
+      ? breakdown.map((slot, i) => ({
+          description: `Room ${slot.roomNo ?? i + 1} - ${
+            slot.roomCategory || selectedRate.roomCategory || "Room"
+          }`,
+          details: [
+            slot.mealPlan || selectedRate.mealPlan,
+            describeGuests(searchRooms[i]),
+            nightsText,
+          ]
+            .filter(Boolean)
+            .join(", "),
+          amount: toDisplay(slot.rate),
+        }))
+      : [
+          {
+            description: selectedRate.roomCategory || "Accommodation",
+            details: [
+              selectedRate.mealPlan,
+              `${roomCount} Room${roomCount === 1 ? "" : "s"}`,
+              nightsText,
+            ]
+              .filter(Boolean)
+              .join(", "),
+            amount: toDisplay(
+              selectedRate.roomRateBasedOnRoomCount || selectedRate.rate,
+            ),
+          },
+        ];
+    if (tourismDirhamsAmount > 0) {
+      priceItems.push({
+        description: "Tourism Dirhams",
+        details: "",
+        amount: toDisplay(tourismDirhamsAmount),
+      });
+    }
+    const linesTotal =
+      Math.round(
+        priceItems.reduce((sum, item) => sum + (Number(item.amount) || 0), 0) *
+          100,
+      ) / 100;
+
+    const cancellationPolicy = [];
+    if (hasMixedRefundability) {
+      cancellationPolicy.push(
+        "This booking has both refundable and non-refundable rooms.",
+      );
+    } else if (isNonRefundableRate) {
+      cancellationPolicy.push("Non-refundable rate.");
+    } else if (cancellationDeadline) {
+      cancellationPolicy.push(
+        `Cancellation deadline: ${cancellationDeadline.toLocaleDateString(
+          "en-GB",
+          { day: "2-digit", month: "short", year: "numeric" },
+        )}, 02:00 PM (UAE).`,
+      );
+    }
+
+    return {
+      bookingType:
+        religiousMode || bookingData?.isReligiousBooking
+          ? "RELIGIOUS"
+          : force24Hour || payload.is24HourCheckin
+            ? "HOTEL_24_HOUR"
+            : "HOTEL",
+      agentId: Number(payload.agentId) || null,
+      currency: displayCurrency.code,
+      serviceName: hotelStaticData.hotelName || selectedRate.hotelName || "",
+      serviceSubtitle: hotelStaticData.address || "",
+      customerName: leadName || null,
+      details: [
+        { label: "Check-in", value: formatDateTime(payload.checkInDate) },
+        { label: "Check-out", value: formatDateTime(payload.checkOutDate) },
+        { label: "Nights", value: nights ? String(nights) : "" },
+        { label: "Rooms", value: String(roomCount) },
+        {
+          label: "Guests",
+          value: searchRooms
+            .map((room, i) => `Room ${i + 1}: ${describeGuests(room)}`)
+            .join("\n"),
+        },
+        { label: "Meal Plan", value: selectedRate.mealPlan || "" },
+        {
+          label: "Star Rating",
+          value: hotelStaticData.starRating
+            ? `${hotelStaticData.starRating} Star`
+            : "",
+        },
+        { label: "Room Status", value: selectedRate.roomStatus || "" },
+        {
+          label: "Refund Status",
+          value:
+            selectedRate.nonRefundable !== undefined
+              ? isNonRefundableRate
+                ? "Non-Refundable"
+                : "Flexible"
+              : "",
+        },
+      ],
+      priceItems,
+      // The New Total shown in Price Details; the line sum only covers a
+      // rate that arrived without roomRateBasedOnRoomCount.
+      totalAmount:
+        sellingPriceWithTd > 0 ? toDisplay(sellingPriceWithTd) : linesTotal,
+      cancellationPolicy,
+    };
+  };
+
   return (
     <div className="min-vh-100 bg-light d-flex flex-column  hotel-booking-container">
       <TopBar />
@@ -1546,6 +1725,22 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
                   Available Balance: {Number(agentAvailableBalance).toFixed(2)}
                 </span>
               </div>
+            )}
+            {isOutsideDeadline && !isNonRefundableRate && (
+              <Alert variant="danger" className="mb-3 py-2">
+                <strong>Free-cancellation window has passed</strong>
+                {cancellationDeadline
+                  ? ` (${cancellationDeadline.toLocaleDateString("en-GB", {
+                      day: "2-digit",
+                      month: "short",
+                      year: "numeric",
+                    })})`
+                  : ""}
+                {" "}—{" "}
+                {isPartialRate
+                  ? `${chargeNowText(bookingData?.selectedRate) || "Cancellation charges apply"}.`
+                  : "the Voucher Later option has been hidden and the booking will be issued immediately (Book Now & Voucher Now). Cancellation charges will apply if the booking is cancelled after confirmation."}
+              </Alert>
             )}
             {/* Guest Details Section */}
             <Form
@@ -1640,7 +1835,7 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
                                     month: "short",
                                     year: "numeric",
                                   },
-                                )}, 02:00 PM (UAE)`
+                                )}, 11:59 PM (UAE)`
                               : null;
                           return (
                             <Accordion.Item
@@ -2106,13 +2301,9 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
                             <span className="badge bg-warning text-dark">
                               ⭐ {hotelStaticData.starRating} Star
                             </span>
-                            {selectedRate?.nonRefundable !== undefined &&
-                              getRefundStatusBadge(
-                                selectedRate.nonRefundable === true ||
-                                  selectedRate.nonRefundable === "true"
-                                  ? "NON REFUNDABLE"
-                                  : "FLEXIBLE",
-                              )}
+                            {selectedRate?.nonRefundable !== undefined && (
+                              <RefundBadge rate={selectedRate} />
+                            )}
                            
                           </div>
                         </div>
@@ -2217,6 +2408,10 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
                         )}
                       </Card.Body>
                     </Card>
+
+                    {/* Quotation — under the Price Details it quotes, above
+                        the booking decision and Confirm Booking. */}
+                    <QuotationPdfCard buildPayload={buildHotelQuotationPayload} />
 
                     {/* Booking-confirmation voucher choice — shown above the
                         Confirm Booking button in the Booking Summary so the
@@ -2335,6 +2530,13 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
                         <h6 className="policy-section-title">
                           Cancellation Policy
                         </h6>
+                        {policyChargesFromLine && (
+                          <div className="policy-item">
+                            <div className="policy-text">
+                              {policyChargesFromLine}
+                            </div>
+                          </div>
+                        )}
                         {isNonRefundableRate ? (
                           <div className="policy-item">
                             <div
@@ -2376,11 +2578,11 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
                               </div>
                             ),
                           )
-                        ) : (
+                        ) : !policyChargesFromLine ? (
                           <div className="policy-empty">
                             No cancellation policy specified.
                           </div>
-                        )}
+                        ) : null}
                       </section>
 
                       {/* Amendment Policy */}
@@ -2445,7 +2647,7 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
                           <div
                             className="terms-content"
                             dangerouslySetInnerHTML={{
-                              __html: termsAndConditions,
+                              __html: sanitizeRichHtml(termsAndConditions),
                             }}
                           />
                         ) : (
@@ -2682,7 +2884,7 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
                                       year: "numeric",
                                     },
                                   )}
-                                  , 02:00 PM (UAE)
+                                  , 11:59 PM (UAE)
                                 </span>
                                 {isOutsideDeadline ? (
                                   <span
@@ -2756,34 +2958,45 @@ const HotelBookingPage = ({ force24Hour = false, religiousMode = false } = {}) =
                         </Col> */}
 
                         <Col xs={12}>
-                          {/* ✅ Show Selling Price only if ADMIN */}
-                          {activeUserRole === "ADMIN" && (
-                            <div className="p-2 rounded bg-white border mt-2">
-                              <div className="d-flex justify-content-between align-items-center">
-                                <h6 className="mb-0 text-muted">
-                                  Selling Price
-                                </h6>
-                                <h5 className="mb-0 text-success fw-bold">
-                                  {formatPrice(sellingPriceWithTd)}
-                                </h5>
-                              </div>
+                          {/* Selling price — the figure every login is
+                              allowed to see, so it is shown to all. Matches
+                              the Booking Summary sidebar, where "New Total"
+                              (also the selling price) is ungated. */}
+                          <div className="p-2 rounded bg-white border mt-2">
+                            <div className="d-flex justify-content-between align-items-center">
+                              <h6 className="mb-0 text-muted">Selling Price</h6>
+                              <h5 className="mb-0 text-success fw-bold">
+                                {formatPrice(sellingPriceWithTd)}{" "}
+                                <span className="text-muted small fw-normal">
+                                  for {pendingPayload.rooms.length}{" "}
+                                  {pendingPayload.rooms.length > 1
+                                    ? "rooms"
+                                    : "room"}
+                                </span>
+                              </h5>
+                            </div>
+                          </div>
+
+                          {/* Payable is the marked-up total — internal, so
+                              ADMIN only. It used to be shown to every login
+                              while the selling price above was admin-gated,
+                              which is the opposite of the sidebar and meant
+                              an agent's confirm dialog led with a number
+                              they should not be quoting. */}
+                          {isAdmin && (
+                            <div className="p-2 rounded bg-white border mt-2 d-flex justify-content-between align-items-center">
+                              <h6 className="mb-0 fw-bold">Payable</h6>
+                              <h5 className="mb-0 fw-bold">
+                                {formatPrice(totalPriceWithTd)}{" "}
+                                <span className="text-muted small fw-normal">
+                                  for {pendingPayload.rooms.length}{" "}
+                                  {pendingPayload.rooms.length > 1
+                                    ? "rooms"
+                                    : "room"}
+                                </span>
+                              </h5>
                             </div>
                           )}
-
-                          {/* Payable row — plain border, no green
-                              highlight. Single-line layout. */}
-                          <div className="p-2 rounded bg-white border mt-2 d-flex justify-content-between align-items-center">
-                            <h6 className="mb-0 fw-bold">Payable</h6>
-                            <h5 className="mb-0 fw-bold">
-                              {formatPrice(totalPriceWithTd)}{" "}
-                              <span className="text-muted small fw-normal">
-                                for {pendingPayload.rooms.length}{" "}
-                                {pendingPayload.rooms.length > 1
-                                  ? "rooms"
-                                  : "room"}
-                              </span>
-                            </h5>
-                          </div>
                         </Col>
                       </Row>
 

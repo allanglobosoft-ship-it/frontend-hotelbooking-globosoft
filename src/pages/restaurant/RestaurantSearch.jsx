@@ -28,9 +28,11 @@ import { toast } from "react-hot-toast";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
+import { logAgentSearch } from "../../utils/agentSearchLog";
 import RestaurantCard from "./RestaurantCard";
 import AdvertisementCarousel from "../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../components/AgentCreditBalance";
+import { isSupplierLogin } from "../../utils/supplierBookingAccess";
 
 const MEAL_TYPES = ["Any", "Breakfast", "Lunch", "Dinner", "High Tea"];
 const today = () => new Date().toISOString().slice(0, 10);
@@ -76,13 +78,17 @@ const RestaurantSearch = () => {
   // agent-required validation is skipped. currentActiveRole isn't set for
   // single-role logins, so fall back to userRole; admin/super-admin/staff
   // keep the picker exactly as before.
-  const activeRole = (localStorage.getItem("currentActiveRole") || "")
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
 
   // Re-hydrate the form from sessionStorage when present — happens when
   // the user pressed "Back" on the booking page. Falls back to sensible
@@ -103,8 +109,8 @@ const RestaurantSearch = () => {
     destination: restoredCriteria?.destination || null,
     countryId: restoredCriteria?.countryId || "",
     countryName: restoredCriteria?.countryName || "",
-    agentId: restoredCriteria?.agentId || "",
-    agentName: restoredCriteria?.agentName || "",
+    agentId: (!isSupplier && restoredCriteria?.agentId) || "",
+    agentName: (!isSupplier && restoredCriteria?.agentName) || "",
     memberCount: restoredCriteria?.memberCount || 2,
     mealType: restoredCriteria?.mealType || "Any",
   });
@@ -169,6 +175,7 @@ const RestaurantSearch = () => {
 
   /** Load agents from /api/agent — same source HotelSearch uses. */
   useEffect(() => {
+    if (isSupplier) return undefined;
     let cancelled = false;
     (async () => {
       setAgentsLoading(true);
@@ -230,15 +237,12 @@ const RestaurantSearch = () => {
   };
 
   /** Load the City/Place options for ONE country. The picker is
-   *  country-scoped — it never loads the full master list. Two sources,
-   *  kept as separate groups:
-   *    - Places  (POST /api/destination/getCitiesByCountryId/{id}) — each
-   *      place carries its parent state in `state`, rendered as
-   *      "Place / State" (e.g. "Kochi / Kerala").
-   *    - States  (GET /api/province?countryId={id}) — rendered as the bare
-   *      state name (e.g. "Kerala").
-   *  Each option keeps its (destinationId, placeSource = DESTINATION|PROVINCE)
-   *  so the search payload contract is unchanged. */
+   *  country-scoped — it never loads the full master list. Sourced from
+   *  GET /api/province/getByCountryId/{id}, the same list the "City"
+   *  dropdown on Hotel Registration (HotelReg.jsx → loadProvinces) shows,
+   *  rendered by `stateName`. Each option keeps its
+   *  (destinationId, placeSource = PROVINCE) so the search payload
+   *  contract is unchanged. */
   const loadPlacesByCountry = async (countryId) => {
     if (!countryId) {
       setDestinationOptions([]);
@@ -246,40 +250,14 @@ const RestaurantSearch = () => {
     }
     setDestinationLoading(true);
     try {
-      const [placeRes, stateRes] = await Promise.all([
-        axiosInstance
-          .post(`/api/destination/getCitiesByCountryId/${countryId}`)
-          .catch(() => ({ data: [] })),
-        axiosInstance
-          .get(`/api/province?countryId=${countryId}&page=0&limit=50&search=`)
-          .catch(() => ({ data: [] })),
-      ]);
-      const placeRows = Array.isArray(placeRes.data)
-        ? placeRes.data
-        : placeRes.data?.content || [];
-      const stateRows = Array.isArray(stateRes.data)
-        ? stateRes.data
-        : stateRes.data?.content || [];
-      const placeOpts = placeRows
-        .filter((p) => !p.isDeleted)
-        .map((p) => {
-          const placeName = p.name || `Place #${p.id}`;
-          const stateName = p.state || p.stateName || "";
-          // "Place / State" — fall back to just the place when no parent
-          // state is resolved.
-          const label = stateName ? `${placeName} / ${stateName}` : placeName;
-          return {
-            value: `DESTINATION:${p.id}`,
-            id: p.id,
-            source: "DESTINATION",
-            label,
-            stateName: placeName,
-          };
-        });
-      const stateOpts = stateRows
+      const res = await axiosInstance.get(
+        `/api/province/getByCountryId/${countryId}`
+      );
+      const cityRows = Array.isArray(res.data) ? res.data : [];
+      const cityOpts = cityRows
         .filter((s) => !s.isDeleted)
         .map((s) => {
-          const name = s.stateName || s.name || `State #${s.id}`;
+          const name = s.stateName || s.name || `City #${s.id}`;
           return {
             value: `PROVINCE:${s.id}`,
             id: s.id,
@@ -288,10 +266,7 @@ const RestaurantSearch = () => {
             stateName: name,
           };
         });
-      setDestinationOptions([
-        { label: "Cities", options: stateOpts },
-        { label: "Places", options: placeOpts },
-      ]);
+      setDestinationOptions(cityOpts);
     } catch {
       setDestinationOptions([]);
     } finally {
@@ -371,7 +346,7 @@ const RestaurantSearch = () => {
     // City/Place is required and is loaded only for the chosen country.
     if (!form.destination)
       err.destination = "City / Place is required";
-    if (!isAgentRole && !form.agentId) err.agentId = "Agent is required";
+    if (!isAgentRole && !isSupplier && !form.agentId) err.agentId = "Agent is required";
     if (!form.memberCount || Number(form.memberCount) < 1)
       err.memberCount = "At least 1 member";
     return err;
@@ -434,6 +409,21 @@ const RestaurantSearch = () => {
     }
 
     try {
+      // Agent search log (Unbooked Opportunities → Searches tab) — one
+      // event per admin-visible search action. Cuisine-toggle re-fires
+      // are OK: the backend upserts on a hash of the context, so a
+      // repeat inside the dedupe window only bumps lastSeenAt.
+      logAgentSearch({
+        agentId: Number(form.agentId) || null,
+        agentName: form.agentName,
+        destinationId: form.destination?.id,
+        destinationLabel:
+          form.destination?.stateName || form.destination?.label,
+        checkIn: form.bookingDate,
+        checkOut: form.bookingDate,
+        source: "restaurant",
+      });
+
       const res = await axiosInstance.post(
         "/api/restaurant/search",
         buildPayload(cuisines)
@@ -637,7 +627,7 @@ const RestaurantSearch = () => {
                   <Row className="g-3">
                     {/* Agent — placed first per layout request. Hidden for
                         agent logins (they book under themselves). */}
-                    {!isAgentRole && (
+                    {!isAgentRole && !isSupplier && (
                     <Col lg={4} md={6}>
                       <Form.Label className="fw-semibold text-dark">
                         <FaUserTie className="me-1 text-info" /> Agent *
@@ -748,8 +738,8 @@ const RestaurantSearch = () => {
                       )}
                     </Col>
 
-                    {/* City / Place — country-scoped list (destinations +
-                        provinces for the picked country only). Disabled until
+                    {/* City / Place — country-scoped City list (same source as
+                        the Hotel Registration "City" dropdown). Disabled until
                         a country is chosen. Picked option stores
                         destinationId + placeSource on the form so the backend
                         resolves the right master table — payload unchanged. */}
@@ -762,8 +752,8 @@ const RestaurantSearch = () => {
                           !form.countryId
                             ? "Select a country first"
                             : destinationLoading
-                            ? "Loading places..."
-                            : "Search place or city..."
+                            ? "Loading cities..."
+                            : "Search city..."
                         }
                         isClearable
                         isSearchable

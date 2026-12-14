@@ -30,6 +30,7 @@ import {
   Pagination,
   Badge,
   Modal,
+  Button,
 } from "react-bootstrap";
 import {
   FaEye,
@@ -38,15 +39,24 @@ import {
   FaUsers,
   FaExclamationCircle,
   FaInbox,
+  FaArrowLeft,
 } from "react-icons/fa";
 import { useNavigate } from "react-router-dom";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
 import toast from "react-hot-toast";
+import RoomCountSummary from "../../components/RoomCountSummary";
+import { getPaginationItems } from "../../utils/paginationItems";
 import "../../styles/HotelBookingListModern.css";
+import DashboardRedirections from "../../components/DashboardRedirections";
+import { getCurrentActiveRole } from "../../utils/authSession";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
+// Page size asked of the API while a filter is on, so the filter runs over
+// every booking instead of one server page — same value HotelBookingList
+// uses for its search mode.
+const SEARCH_ALL_PAGE_SIZE = 10000;
 
 // Shared status badge palette (same as LongStay/GovEmployee). Extra entries
 // cover the student Notification statuses that don't appear there.
@@ -60,32 +70,30 @@ const STATUS_META = {
   CANCELLED: { label: "Cancelled", bg: "#fdecec", color: "#b42318", dot: "#ef4444" },
 };
 
+// Status / Notification text — plain coloured words with no pill background,
+// matching the Notification column on /booking-details/24hr-booking-list.
+// Each "/"-separated segment is coloured on its own so a compound label like
+// "Confirmed / Cancelled" reads green then red. Labels outside the shared
+// palette keep their STATUS_META colour.
+const statusSegColor = (part, fallback) => {
+  const p = (part || "").replace(/\s+/g, "").toLowerCase();
+  if (p.startsWith("reconfirmed") || p.startsWith("confirmed")) return "#06a301";
+  if (p.includes("cancelled") || p.includes("canceled") || p.startsWith("rejected")) return "#dc3545";
+  if (p === "onrequest" || p === "requested" || p === "notconfirmed" || p.startsWith("pending")) return "#e67e22";
+  return fallback;
+};
+
 const StatusPill = ({ meta, raw }) => {
   if (!meta) return <span className="text-muted">{raw || "-"}</span>;
+  const parts = String(meta.label ?? "-").split("/");
   return (
-    <span
-      className="d-inline-flex align-items-center gap-1 px-2 py-1 rounded-pill"
-      style={{
-        backgroundColor: meta.bg,
-        color: meta.color,
-        fontSize: "0.7rem",
-        fontWeight: 600,
-        lineHeight: 1,
-        whiteSpace: "nowrap",
-      }}
-    >
-      {meta.dot && (
-        <span
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: "50%",
-            backgroundColor: meta.dot,
-            display: "inline-block",
-          }}
-        />
-      )}
-      {meta.label}
+    <span style={{ fontSize: "0.82rem", fontWeight: 600, whiteSpace: "nowrap" }}>
+      {parts.map((part, i) => (
+        <React.Fragment key={i}>
+          {i > 0 && <span style={{ color: "#6c757d" }}>/</span>}
+          <span style={{ color: statusSegColor(part, meta.color) }}>{part}</span>
+        </React.Fragment>
+      ))}
     </span>
   );
 };
@@ -104,6 +112,7 @@ const COLUMN_WIDTHS = {
   referenceCode: "160px",
   bookDate: "90px",
   bookingDetails: "230px",
+  noOfRooms: "120px",
   deadlineDate: "105px",
   paymentMode: "110px",
   paymentStatus: "110px",
@@ -170,12 +179,10 @@ const getPaymentModeLabel = (booking) => {
 // never was.
 //
 // This takes the composite label built by `compositeStatus` — the same value the
-// Notification cell renders — so the two columns can never disagree. That label
-// is all that is needed: the student list row carries no `reconfirmation` /
-// `cancelledFromStatus` field, but compositeStatus already folds both the On
-// Request chain and the pre-cancellation state into the label itself
-// ("On Request/Confirmed / Cancelled", "ReConfirmed / Cancelled"), which is
-// exactly what the segment split below reads.
+// Notification cell renders — so the two columns can never disagree. For a
+// cancelled booking it is handed the pre-cancel history ("ReConfirmed /
+// Cancelled", "Confirmed / Cancelled") rather than the bare "Cancelled"
+// label, which is what the segment split below reads.
 const getPaymentStatusLabel = (displayStatus) => {
   const segments = String(displayStatus || "")
     .split("/")
@@ -249,9 +256,10 @@ export default function StudentBookingList() {
   const [bookingType, setBookingType] = useState("all");
   const [selectedMonth, setSelectedMonth] = useState("");
   const [selectedYear, setSelectedYear] = useState("");
+  const [checkInDateFilter, setCheckInDateFilter] = useState("");
 
   const [role, setRole] = useState(
-    (localStorage.getItem("currentActiveRole") || "").toLowerCase()
+    (sessionStorage.getItem("currentActiveRole") || "").toLowerCase()
   );
 
   const [showCustomersModal, setShowCustomersModal] = useState(false);
@@ -262,18 +270,34 @@ export default function StudentBookingList() {
   };
 
   useEffect(() => {
-    const r = (localStorage.getItem("currentActiveRole") || "").toLowerCase();
+    const r = (sessionStorage.getItem("currentActiveRole") || "").toLowerCase();
     setRole(r);
     if (r === "agent") {
-      const uid = localStorage.getItem("userId");
+      const uid = sessionStorage.getItem("userId");
       if (uid && uid !== "null") setAgentId(uid);
     }
   }, []);
 
+  // Booking Type, Check-in Date, Month / Year and search are applied in the
+  // browser. While
+  // any of them is on, ask the API for every booking (one big page) and page
+  // the filtered rows here; otherwise the filter would only see the 10 rows
+  // of the current server page while the page buttons still counted every
+  // booking (e.g. "Jul" → 4 rows but 2 pages, and July bookings on server
+  // page 2 missing). With no filter the API pages as before.
+  const clientFilterActive =
+    bookingType !== "all" ||
+    !!checkInDateFilter ||
+    !!selectedMonth ||
+    !!selectedYear ||
+    !!search.trim();
+  const serverPage = clientFilterActive ? 0 : page;
+  const serverSize = clientFilterActive ? SEARCH_ALL_PAGE_SIZE : size;
+
   const fetchPage = async () => {
     setLoading(true);
     try {
-      const params = new URLSearchParams({ page, size });
+      const params = new URLSearchParams({ page: serverPage, size: serverSize });
       if (agentId) params.append("agentId", agentId);
       const { data } = await axiosInstance.get(
         `/api/student-booking/list?${params.toString()}`
@@ -289,41 +313,59 @@ export default function StudentBookingList() {
   };
   useEffect(() => {
     fetchPage(); /* eslint-disable-next-line */
-  }, [page, size, agentId]);
+  }, [serverPage, serverSize, agentId]);
 
-  // Composite status — a booking that was Confirmed and is later Cancelled
-  // shows "Confirmed / Cancelled".
+  // Displayed status — same configurations as
+  // /booking-details/hotel-booking-list:
+  //   Confirmed                          → Confirmed
+  //   On Request, step-1 Confirm pending → On Request
+  //   ReConfirmed                        → ReConfirmed
+  //   cancelled (any prior state)        → Cancelled
+  //   Not Confirmed / Rejected           → as is
+  // A cancellation here only sets the row's `cancelled` flag and leaves
+  // confirmationStatus at its prior value, so the flag is folded in to land
+  // on the hotel list's "Cancelled". `history` keeps the prior state
+  // ("ReConfirmed / Cancelled") for the Payment Status column, which decides
+  // Paid vs Un-Paid from what the booking had reached before the cancel.
   //
-  // On-Request handling mirrors GovEmployeeBookingList / SeniorCitizen: On
-  // Request student bookings are created with confirmationStatus "Confirmed"
-  // but roomStatus "On Request". Until the operator applies the step-1
-  // Confirm (onRequestConfirmed=true), the finalised list status is
-  // "On Request". Once step-1 Confirm lands, the row falls through to the
-  // plain "Confirmed" pill — matching how the gov-employee list rolls the
-  // "On Request/Confirmed" chain forward to "Confirmed".
+  // A "Confirmed / ReConfirmed" history label collapses to its latest state.
+  //
+  // On-Request handling: On Request student bookings are created with
+  // confirmationStatus "Confirmed" but roomStatus "On Request". Until the
+  // operator applies the step-1 Confirm (onRequestConfirmed=true) the list
+  // shows "On Request"; once it lands, the row reads plain "Confirmed".
   const compositeStatus = (b) => {
-    const raw = String(b?.confirmationStatus || "").trim();
+    const rawFull = String(b?.confirmationStatus || "").trim();
+    const rawSegments = rawFull.split("/").map((seg) => seg.trim());
+    const isConfirmHistoryCompound =
+      rawSegments.length > 1 &&
+      rawSegments.every((seg) =>
+        ["confirmed", "reconfirmed"].includes(seg.replace(/\s+/g, "").toLowerCase()),
+      );
+    const raw = isConfirmHistoryCompound
+      ? rawSegments[rawSegments.length - 1]
+      : rawFull;
     const normalized = raw.replace(/\s+/g, "").toLowerCase();
     const isOnRequestRoom = /^on\s*request$/i.test(
       String(b?.roomStatus || "").trim(),
     );
-    const isPreConfirmOnRequest =
-      isOnRequestRoom && !b?.onRequestConfirmed && normalized !== "reconfirmed";
-    if (b?.cancelled) {
-      if (isPreConfirmOnRequest) {
-        return { label: "On Request / Cancelled", kind: "cancelled" };
+    if (b?.cancelled || normalized === "cancelled" || normalized === "canceled") {
+      return {
+        label: "Cancelled",
+        kind: "cancelled",
+        history: b?.cancelled && raw ? raw + " / Cancelled" : raw || "Cancelled",
+      };
       }
-      if (normalized === "confirmed" || normalized === "reconfirmed") {
-        return { label: `${raw} / Cancelled`, kind: "cancelled" };
-      }
-      return { label: "Cancelled", kind: "cancelled" };
-    }
-    if (isPreConfirmOnRequest) {
+    if (normalized === "rejected") return { label: "Rejected", kind: "cancelled" };
+    if (isOnRequestRoom && !b?.onRequestConfirmed && normalized === "confirmed") {
       return { label: "On Request", kind: "onrequest" };
     }
     if (normalized === "confirmed") return { label: "Confirmed", kind: "confirmed" };
     if (normalized === "reconfirmed") return { label: "ReConfirmed", kind: "confirmed" };
     if (normalized === "notconfirmed") return { label: "Not Confirmed", kind: "notconfirmed" };
+    // A confirmationStatus that itself carries a cancellation (e.g.
+    // "Cancelled", "Confirmed / Cancelled") renders per-segment coloured.
+    if (/cancel/i.test(raw)) return { label: raw, kind: "cancelled" };
     return { label: raw || "-", kind: "other" };
   };
 
@@ -377,6 +419,16 @@ export default function StudentBookingList() {
       });
     }
 
+    // Check-in Date picker — exact-day match on the booking's checkInDate
+    // (the picker gives YYYY-MM-DD). Mirrors HotelBookingList / DayStay:
+    // rows without a check-in date are hidden while a date is picked. Works
+    // together with the Time Period (book date) and Booking Type filters.
+    if (checkInDateFilter) {
+      list = list.filter(
+        (b) => String(b.checkInDate || "").slice(0, 10) === checkInDateFilter,
+      );
+    }
+
     if (selectedMonth || selectedYear) {
       list = list.filter((b) => {
         if (!b.bookingDate) return false;
@@ -416,19 +468,25 @@ export default function StudentBookingList() {
     }
 
     return list;
-  }, [rows, bookingType, selectedMonth, selectedYear, search]);
+  }, [rows, bookingType, checkInDateFilter, selectedMonth, selectedYear, search]);
 
-  const clientFilterActive =
-    bookingType !== "all" || !!selectedMonth || !!selectedYear || !!search.trim();
-  const currentPage = page + 1; // 1-based for display
-  const safeTotalPages = Math.max(1, totalPages || 1);
+  // Filter on: every booking was loaded, so the page count, the rows shown and
+  // the "Showing X to Y of Z" line all come from the filtered set. Filter off:
+  // the API already returned just this page, and its totals are used.
+  const safeTotalPages = clientFilterActive
+    ? Math.max(1, Math.ceil(filtered.length / size))
+    : Math.max(1, totalPages || 1);
+  // Typing in the search box doesn't reset the page, so keep it in range.
+  const pageIndex = Math.min(page, safeTotalPages - 1);
+  const currentPage = pageIndex + 1; // 1-based for display
+  const pageRows = clientFilterActive
+    ? filtered.slice(pageIndex * size, pageIndex * size + size)
+    : filtered;
   const totalEntries = clientFilterActive
     ? filtered.length
     : backendTotal || filtered.length;
-  const displayStart = filtered.length === 0 ? 0 : page * size + 1;
-  const displayEnd = clientFilterActive
-    ? filtered.length
-    : page * size + filtered.length;
+  const displayStart = pageRows.length === 0 ? 0 : pageIndex * size + 1;
+  const displayEnd = pageIndex * size + pageRows.length;
 
   const handlePageChange = (oneBased) => setPage(Math.max(0, oneBased - 1));
   const handlePageSizeChange = (n) => {
@@ -437,7 +495,8 @@ export default function StudentBookingList() {
   };
 
   // +1 for the Payment Status column.
-  const colSpan = role === "admin" ? 12 : 11;
+  // Includes the No. of Rooms column.
+  const colSpan = role === "admin" ? 14 : 13;
 
   // Notification cell renderer — maps the composite student status onto the
   // shared StatusPill badges so it matches the Hotel/LongStay skin. The page
@@ -506,6 +565,18 @@ export default function StudentBookingList() {
         <Sidebar />
         <main className="flex-grow-1 p-3" style={{ width: "100%", overflow: "hidden" }}>
           <Container fluid className="px-0">
+            {/* Back to the signed-in user's dashboard — top-left, above the header row */}
+            <div className="mb-3">
+              <Button
+                variant="outline-secondary"
+                onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+                className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+              >
+                <FaArrowLeft />
+                Back
+              </Button>
+            </div>
+
             {/* Header: Title + Search (left) | Time Period (right) */}
             <div className="d-flex justify-content-between align-items-end mb-3 hbl-header">
               <div className="hbl-header-left">
@@ -594,14 +665,18 @@ export default function StudentBookingList() {
               <Col xs={12}>
                 <Card className="shadow-sm border-0 w-100" style={{ borderRadius: "8px" }}>
                   <Card.Body className="p-3">
-                    <h6
-                      className="mb-2 fw-bold text-dark"
-                      style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
-                    >
-                      Booking Type
-                    </h6>
-                    <Row className="g-2">
+                    {/* Each filter carries its own label inside its column
+                        and the row bottom-aligns, so the Booking Type
+                        select, the Check-in Date picker and Clear sit on
+                        one line (same layout as DayStay / HotelBookingList). */}
+                    <Row className="g-2 align-items-end">
                       <Col xs={12} md={6} lg={4} xl={3}>
+                        <h6
+                          className="mb-2 fw-bold text-dark"
+                          style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
+                        >
+                          Booking Type
+                        </h6>
                         <Form.Select
                           value={bookingType}
                           onChange={(e) => {
@@ -618,6 +693,44 @@ export default function StudentBookingList() {
                             </option>
                           ))}
                         </Form.Select>
+                      </Col>
+                      <Col xs={12} md={6} lg={4} xl={3}>
+                        <h6
+                          className="mb-2 fw-bold text-dark"
+                          style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
+                        >
+                          Check-in Date
+                        </h6>
+                        <div className="d-flex gap-2">
+                          <Form.Control
+                            type="date"
+                            value={checkInDateFilter}
+                            onChange={(e) => {
+                              setCheckInDateFilter(e.target.value);
+                              setPage(0);
+                            }}
+                            size="sm"
+                            aria-label="Check-in date filter"
+                            style={{ fontSize: "0.85rem", height: "46px" }}
+                          />
+                          <Button
+                            variant="outline-secondary"
+                            size="sm"
+                            onClick={() => {
+                              setCheckInDateFilter("");
+                              setSearch("");
+                              setBookingType("all");
+                              setSelectedMonth("");
+                              setSelectedYear("");
+                              setPage(0);
+                            }}
+                            disabled={!checkInDateFilter && !search && bookingType === "all" && !selectedMonth && !selectedYear}
+                            aria-label="Clear check-in date filter"
+                            style={{ fontSize: "0.85rem", height: "46px", whiteSpace: "nowrap" }}
+                          >
+                            Clear
+                          </Button>
+                        </div>
                       </Col>
                     </Row>
                   </Card.Body>
@@ -671,6 +784,7 @@ export default function StudentBookingList() {
                           <th style={thStyle(COLUMN_WIDTHS.referenceCode)}>Reference Code</th>
                           <th style={thStyle(COLUMN_WIDTHS.bookDate, true)}>Book Date</th>
                           <th style={thStyle(COLUMN_WIDTHS.bookingDetails)}>Booking Details</th>
+                          <th style={thStyle(COLUMN_WIDTHS.noOfRooms, true)}>No. of Rooms</th>
                           <th style={thStyle(COLUMN_WIDTHS.deadlineDate, true)}>Deadline Date</th>
                           <th style={thStyle(COLUMN_WIDTHS.paymentMode, true)}>Payment Mode</th>
                           {/* Payment Status — same mapping as
@@ -682,7 +796,7 @@ export default function StudentBookingList() {
                         </tr>
                       </thead>
                       <tbody>
-                        {filtered.length === 0 ? (
+                        {pageRows.length === 0 ? (
                           <tr>
                             <td
                               colSpan={colSpan}
@@ -696,15 +810,18 @@ export default function StudentBookingList() {
                             </td>
                           </tr>
                         ) : (
-                          filtered.map((b, i) => {
+                          pageRows.map((b, i) => {
                             const names = getGuestNames(b);
                             const first = names[0] || "-";
                             const extra = Math.max(0, names.length - 1);
                             const payLabel = getPaymentModeLabel(b);
-                            // Fed the same composite label the Notification cell
-                            // renders, so the two columns stay in lockstep.
+                            // Fed the same composite status the Notification
+                            // cell renders, so the two columns stay in lockstep.
+                            // A cancelled row passes its pre-cancel history so
+                            // the label can tell Paid from Un-Paid.
+                            const rowStatus = compositeStatus(b);
                             const payStatusLabel = getPaymentStatusLabel(
-                              compositeStatus(b).label,
+                              rowStatus.history || rowStatus.label,
                             );
                             return (
                               <tr
@@ -722,7 +839,7 @@ export default function StudentBookingList() {
                                     width: COLUMN_WIDTHS.sn,
                                   }}
                                 >
-                                  {page * size + i + 1}
+                                  {pageIndex * size + i + 1}
                                 </td>
                                 {role === "admin" && (
                                   <td style={{ ...baseCellStyle, width: COLUMN_WIDTHS.agentName }}>
@@ -827,6 +944,9 @@ export default function StudentBookingList() {
                                       </span>
                                     )}
                                   </div>
+                                </td>
+                                <td style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.noOfRooms }}>
+                                  <RoomCountSummary total={b.totalRooms} lines={b.roomSummary} />
                                 </td>
                                 <td
                                   style={{
@@ -933,7 +1053,7 @@ export default function StudentBookingList() {
             </Card>
 
             {/* Pagination */}
-            {!loading && filtered.length > 0 && (
+            {!loading && pageRows.length > 0 && (
               <Card className="shadow-sm border-0 mt-3" style={{ borderRadius: "8px" }}>
                 <Card.Body className="py-3">
                   <div className="d-flex justify-content-between align-items-center flex-wrap gap-3 hbl-pagination-bar">
@@ -959,7 +1079,7 @@ export default function StudentBookingList() {
                         ))}
                       </Form.Select>
                     </div>
-                    {totalPages > 1 && (
+                    {safeTotalPages > 1 && (
                       <Pagination className="mb-0">
                         <Pagination.Prev
                           disabled={currentPage === 1}
@@ -969,16 +1089,21 @@ export default function StudentBookingList() {
                             opacity: currentPage === 1 ? 0.5 : 1,
                           }}
                         />
-                        {Array.from({ length: safeTotalPages }, (_, i) => i + 1).map((pageNumber) => (
-                          <Pagination.Item
-                            key={pageNumber}
-                            active={currentPage === pageNumber}
-                            onClick={() => handlePageChange(pageNumber)}
-                            style={{ cursor: "pointer", minWidth: "38px", textAlign: "center" }}
-                          >
-                            {pageNumber}
-                          </Pagination.Item>
-                        ))}
+                        {/* First 3 … current ±1 … last 3 — shared helper. */}
+                        {getPaginationItems(safeTotalPages, currentPage).map((item) =>
+                          typeof item === "number" ? (
+                            <Pagination.Item
+                              key={item}
+                              active={currentPage === item}
+                              onClick={() => handlePageChange(item)}
+                              style={{ cursor: "pointer", minWidth: "38px", textAlign: "center" }}
+                            >
+                              {item}
+                            </Pagination.Item>
+                          ) : (
+                            <Pagination.Ellipsis key={item} disabled />
+                          ),
+                        )}
                         <Pagination.Next
                           disabled={currentPage === safeTotalPages}
                           onClick={() =>

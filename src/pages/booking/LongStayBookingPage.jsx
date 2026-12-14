@@ -21,16 +21,32 @@ import {
   FaCheckCircle,
 } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking, isSupplierLogin } from "../../utils/supplierBookingAccess";
 import { createAmendmentLink } from "../../utils/amendmentLink";
 import Sidebar from "../../components/Sidebar";
 import Topbar from "../../components/TopBar";
 import AgentBalanceDisplay from "../../components/AgentBalanceDisplay";
+import QuotationPdfCard from "../../components/quotation/QuotationPdfCard";
 import { toast } from "react-hot-toast";
 import { toLocalDateTime, formatDateTime } from "../../utils/dateUtils";
+import RefundBadge from "../../components/RefundBadge";
+import {
+  REFUND_FLEXIBLE,
+  REFUND_NON_REFUNDABLE,
+  REFUND_PARTIAL,
+  refundLabelText,
+  uaeToday,
+} from "../../utils/refundLabel";
 // Reuse the hotel-booking-page styles so the long-stay page renders
 // with the same shell, summary cards, and Policies & Terms modal as
 // /booking/hotel.
 import "../../styles/HotelBookingPage.css";
+import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
+import { chargesFromLine } from "../../utils/rateDeadline";
 
 // Online-payment gateways — mirrors HotelBookingPage so the operator gets
 // the same payment picker when the agent's credit is short. CC Avenue is
@@ -102,6 +118,16 @@ async function reverseGeocode(lat, lon) {
   }
   return null;
 }
+
+// Same rule as LongStayRoomList: policies are free text, so a refundable room
+// whose contract has any charge row above 0 shows Flexible - Partial at all times.
+const longStayLabel = (refundable, contract) => {
+  if (!refundable) return REFUND_NON_REFUNDABLE;
+  const charged = (contract?.cancellationPolicy || []).some(
+    (row) => Number(row?.value) > 0,
+  );
+  return charged ? REFUND_PARTIAL : REFUND_FLEXIBLE;
+};
 
 // Pretty-print the structured cancellation policy chargeType + value
 // rendered on the booking page. Mirrors the dropdown labels used in
@@ -175,7 +201,7 @@ export default function LongStayBookingPage() {
   // render it as "Contact: <value>/<agentName>". The input is ADMIN-only.
   const [bookingDoneFor, setBookingDoneFor] = useState("");
   const isAdmin =
-    String(localStorage.getItem("currentActiveRole") || "").toUpperCase() ===
+    String(sessionStorage.getItem("currentActiveRole") || "").toUpperCase() ===
     "ADMIN";
 
   const handleSpecialRequestToggle = (request) => {
@@ -308,7 +334,7 @@ export default function LongStayBookingPage() {
     );
     setRooms(initialRooms);
 
-    axiosInstance
+    if (!isSupplierLogin()) axiosInstance
       .get("/api/agent?activeOnly=true")
       .then((res) => setAgents(res.data || []))
       .catch(() => {});
@@ -462,24 +488,19 @@ export default function LongStayBookingPage() {
     navigate(location.pathname, { replace: true, state: {} });
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
       try {
         setSubmitting(true);
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
+        // Waits out a "verifying" return (bank said paid, CC Avenue's
+        // status API not yet) instead of showing "Payment was not completed".
+        const outcome = await confirmCCAvenuePayment(
+          ccavenueOrderId,
+          ccavenueStatus,
         );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+        if (outcome !== CCAVENUE_OUTCOME.PAID) {
           return;
         }
         const res = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize-longstay/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize-longstay/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         toast.success(`Booking confirmed: ${res.data?.bookingCode || ""}`);
         sessionStorage.removeItem("longStayBookingDraft");
@@ -563,10 +584,12 @@ export default function LongStayBookingPage() {
   })();
   const isOutsideDeadline = (() => {
     if (!cancellationDeadline) return false;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return today > cancellationDeadline;
+    return uaeToday() > cancellationDeadline;
   })();
+  // Policy popup: "From 9th Jun 2027, cancellation charges will be applied" —
+  // the day after cancellationDeadline, the deadline this page shows. Null for
+  // a non-refundable room, which has no deadline.
+  const policyChargesFromLine = chargesFromLine(cancellationDeadline);
   // Only shown for Refundable rates whose deadline hasn't passed.
   // Non-refundable / past-deadline / On-Request skip the choice.
   const showVoucherChoice =
@@ -679,6 +702,8 @@ export default function LongStayBookingPage() {
   };
 
   const confirmBooking = async () => {
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     try {
       setSubmitting(true);
       // Lead Passenger card is hidden — derive primary-guest fields
@@ -928,6 +953,119 @@ export default function LongStayBookingPage() {
   const mealPlanLabel =
     draft.room.roomTypeName ||
     (draft.room.meal ? "Meal included" : "Room only");
+
+  // ── Quotation PDF ─────────────────────────────────────────────────────
+  // Quotes what this page shows: the Booking Summary and the customer-
+  // facing Selling Price / New Total from Price Details (never the agent's
+  // pre-markup rate or markup), in the display currency like formatPrice.
+  // Policy lines use the same formatter as the Policies modal.
+  const buildLongStayQuotationPayload = () => {
+    if (!quote || quoteError) return null;
+    const toDisplay = (aed) =>
+      Math.round((Number(aed) || 0) * curFactor * 100) / 100;
+    const stayNights = quote.totalNights;
+    const describeGuests = (r) => {
+      const adults = Number(r?.adults) || 0;
+      const children = Number(r?.children) || 0;
+      return `${adults} Adult${adults === 1 ? "" : "s"}${
+        children ? `, ${children} Child${children === 1 ? "" : "ren"}` : ""
+      }`;
+    };
+    const categoryName =
+      draft.room.roomCategoryName ||
+      (draft.room.hotelRoomCategoryId
+        ? `Category #${draft.room.hotelRoomCategoryId}`
+        : "Room");
+    const billing =
+      draft.contract.additionalCostType === "WEEKLY"
+        ? "Weekly billing"
+        : "Day-wise billing";
+
+    const lead = rooms?.[leadIndex.roomIdx]?.guests?.[leadIndex.guestIdx];
+    const leadNames = [lead?.firstName, lead?.middleName, lead?.lastName]
+      .map((p) => (p ? String(p).trim() : ""))
+      .filter(Boolean);
+    const leadName = leadNames.length
+      ? [lead?.salutation ? String(lead.salutation).trim() : "", ...leadNames]
+          .filter(Boolean)
+          .join(" ")
+      : "";
+
+    const priceItems = [
+      {
+        description: `Long Stay - ${categoryName}`,
+        details: [
+          mealPlanLabel,
+          `${rooms.length} Room${rooms.length === 1 ? "" : "s"}`,
+          stayNights != null
+            ? `${stayNights} Night${Number(stayNights) === 1 ? "" : "s"}`
+            : "",
+          billing,
+        ]
+          .filter(Boolean)
+          .join(", "),
+        amount: toDisplay(sellingPrice),
+      },
+    ];
+    if (tdAmount > 0) {
+      priceItems.push({
+        description: "Tourism Dirham",
+        details: "",
+        amount: toDisplay(tdAmount),
+      });
+    }
+
+    return {
+      bookingType: "LONG_STAY",
+      agentId: Number(agentId) || null,
+      currency: curCode,
+      serviceName: draft.hotelName || "",
+      serviceSubtitle: draft.address || "",
+      customerName: leadName || null,
+      details: [
+        { label: "Check-in", value: formatDateTime(draft.checkIn) },
+        { label: "Check-out", value: formatDateTime(draft.checkOut) },
+        { label: "Nights", value: stayNights != null ? String(stayNights) : "" },
+        { label: "Rooms", value: String(rooms.length) },
+        {
+          label: "Guests",
+          value: rooms
+            .map((r, i) => `Room ${i + 1}: ${describeGuests(r)}`)
+            .join("\n"),
+        },
+        {
+          label: "Room",
+          value: rooms
+            .map((r, i) => `Room ${i + 1}: ${r.roomCategoryName || categoryName}`)
+            .join("\n"),
+        },
+        { label: "Meal Plan", value: mealPlanLabel },
+        { label: "Billing", value: billing },
+        { label: "Room Status", value: draft.room.roomStatus || "Available" },
+        {
+          label: "Refund Status",
+          value: draft.room.refundable ? "Flexible" : "Non-Refundable",
+        },
+      ],
+      priceItems,
+      totalAmount: toDisplay(newTotal),
+      cancellationPolicy: [
+        ...(Array.isArray(draft.contract.cancellationPolicy)
+          ? draft.contract.cancellationPolicy
+              .map((p) => formatCancellationPolicyLine(p))
+              .filter(Boolean)
+          : []),
+        ...(draft.contract.cancellationPolicyNotes
+          ? [String(draft.contract.cancellationPolicyNotes)]
+          : []),
+      ],
+      notes: Array.isArray(draft.contract.termsAndConditions)
+        ? draft.contract.termsAndConditions.filter(
+            (t) => typeof t === "string" && t.trim(),
+          )
+        : [],
+    };
+  };
 
   return (
     <div className="min-vh-100 bg-light d-flex flex-column hotel-booking-container">
@@ -1272,11 +1410,9 @@ export default function LongStayBookingPage() {
                                 ? "Weekly billing"
                                 : "Day-wise billing"}
                             </span>
-                            {draft.room.refundable ? (
-                              <Badge bg="success">Flexible</Badge>
-                            ) : (
-                              <Badge bg="danger">Non-Refundable</Badge>
-                            )}
+                            <RefundBadge
+                              label={longStayLabel(draft.room.refundable, draft.contract)}
+                            />
                           </div>
                         </div>
 
@@ -1471,6 +1607,14 @@ export default function LongStayBookingPage() {
                       </Card.Body>
                     </Card>
 
+                    {/* Quotation — under the Price Details it quotes, above
+                        the booking decision and Confirm Booking; available
+                        once the long-stay quote has been computed. */}
+                    <QuotationPdfCard
+                      buildPayload={buildLongStayQuotationPayload}
+                      disabled={!quote || !!quoteError}
+                    />
+
                     {/* Voucher-choice card — mirrors HotelBookingPage.
                         Shown for every Flexible/Refundable room whose
                         check-in date hasn't passed. Non-refundable /
@@ -1587,6 +1731,11 @@ export default function LongStayBookingPage() {
                   {/* Cancellation Policy */}
                   <section className="policy-section">
                     <h6 className="policy-section-title">Cancellation Policy</h6>
+                    {policyChargesFromLine && (
+                      <div className="policy-item">
+                        <div className="policy-text">{policyChargesFromLine}</div>
+                      </div>
+                    )}
                     {(draft?.contract?.cancellationPolicy || []).length > 0 ? (
                       draft.contract.cancellationPolicy.map((p, i) => (
                         <div key={i} className="policy-item">
@@ -1595,7 +1744,7 @@ export default function LongStayBookingPage() {
                           </div>
                         </div>
                       ))
-                    ) : !draft?.contract?.cancellationPolicyNotes ? (
+                    ) : !draft?.contract?.cancellationPolicyNotes && !policyChargesFromLine ? (
                       <div className="policy-empty">
                         No cancellation policy configured.
                       </div>
@@ -1794,7 +1943,7 @@ export default function LongStayBookingPage() {
                                 className="badge bg-danger"
                                 style={{ fontSize: "0.7rem" }}
                               >
-                                Non-refundable
+                                {refundLabelText(REFUND_NON_REFUNDABLE)}
                               </span>
                             </p>
                             <p
@@ -1821,7 +1970,7 @@ export default function LongStayBookingPage() {
                                       year: "numeric",
                                     },
                                   )}
-                                  , 02:00 PM (UAE)
+                                  , 11:59 PM (UAE)
                                 </span>
                                 {isOutsideDeadline ? (
                                   <span
@@ -1830,6 +1979,8 @@ export default function LongStayBookingPage() {
                                   >
                                     Passed
                                   </span>
+                                ) : longStayLabel(draft.room.refundable, draft.contract) === REFUND_PARTIAL ? (
+                                  <RefundBadge label={REFUND_PARTIAL} className="ms-2" />
                                 ) : (
                                   <span
                                     className="badge bg-success ms-2"

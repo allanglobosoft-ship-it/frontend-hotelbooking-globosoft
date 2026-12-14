@@ -51,14 +51,53 @@ import {
 } from "react-icons/fa";
 import { toast } from "react-hot-toast";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
+import {
+  canSeeSupplierNames,
+  savedPackageRate,
+  savedSupplierHotelRate,
+  supplierLabel,
+  supplierStatusLabel,
+} from "../booking/packagebooking/supplierHotels";
+import { useFeatureFlag } from "../../config/FeatureFlagsContext";
+import { isAgentLogin } from "../../utils/supplierDisplay";
+import { isCancelChargeRefusal } from "../../utils/packageCancelCharge";
+import {
+  FulfilmentStatusBadge,
+  SupplierFulfilmentCell,
+  SupplierFulfilmentModal,
+  fetchFulfilment,
+  isTracked,
+} from "./PackageSupplierFulfilment";
+import { ServiceFulfilmentSections } from "./PackageServiceFulfilment";
 // HotelBookingPage's stylesheet is the source of truth for the .pg-option /
 // .pg-option-selected / .pg-option-radio / .pg-option-logo classes used by
 // the "Select Payment Gateway" modal below. Importing here keeps the modal
 // visually identical to the Hotel / Package-Create / LastMinute / LongStay
 // flows without a copy.
 import "../../styles/HotelBookingPage.css";
+import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
+
+// Line under a supplier hotel's name. Admins see the supplier and whether it
+// still has to be booked by hand; everyone else only sees it's a live-rate hotel.
+const SupplierHotelNote = ({ hotel }) => {
+  if (!canSeeSupplierNames()) {
+    return <div className="small text-muted">Live rate hotel</div>;
+  }
+  return (
+    <div className="small text-muted">
+      {supplierLabel(hotel.supplier)} · {supplierStatusLabel(hotel.supplierBookingStatus)}
+      {hotel.supplierReference && ` · Ref: ${hotel.supplierReference}`}
+      {hotel.hotelBookingCode && ` · Hotel booking: ${hotel.hotelBookingCode}`}
+    </div>
+  );
+};
 
 // CC Avenue is the only real gateway wired today (see
 // project_ccavenue_payment_integration memory). Kept as a list so adding
@@ -254,8 +293,8 @@ const formatDate = (dateString) => {
   }
 };
 
-// Deadline Date carries the package's Policy Details validityTo (the latest
-// validity window). Every package-booking detail view shows BOTH the date AND
+// Deadline Date is the end of the last free-cancellation day, worked out by the
+// backend from the travel date. Every package-booking detail view shows BOTH the date AND
 // the time. Values may be a full datetime ("yyyy-MM-ddTHH:mm:ss") or a legacy
 // date-only ("yyyy-MM-dd"); a date-only value is normalised to local midnight
 // so it renders as "12:00 AM" rather than a timezone-shifted time — new Date()
@@ -278,6 +317,23 @@ const formatDateTime = (dateString) => {
     hour12: true,
   });
   return `${datePart}, ${timePart}`;
+};
+
+// Package cancelled footer like Hotel (2026-12-03): the "Booking Date :" line
+// under a cancelled booking's buttons, in the Hotel detail view's format
+// ("01 Dec 2026 12:12:05" — BookingDetailedView.jsx formatDateTime).
+const formatBookingDateLikeHotel = (value) => {
+  if (!value) return "-";
+  const str = String(value).trim();
+  const normalised = str.includes("T")
+    ? str
+    : str.length > 10
+      ? str.replace(" ", "T")
+      : `${str}T00:00:00`;
+  const d = new Date(normalised);
+  if (isNaN(d.getTime())) return "-";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getDate())} ${d.toLocaleString("default", { month: "short" })} ${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 };
 
 export default function PackageBookingDetailView() {
@@ -349,6 +405,10 @@ export default function PackageBookingDetailView() {
   // Mandatory reason, matching the hotel detail view's Cancel modal. Sent as
   // `reason` on the cancel request and persisted on the booking.
   const [cancellationReason, setCancellationReason] = useState("");
+  // Set when the backend refuses the cancel because the hotel's supplier would
+  // charge for it now: the modal shows it, and cancelling needs the tick.
+  const [cancelCharge, setCancelCharge] = useState(null);
+  const [acceptCancelCharge, setAcceptCancelCharge] = useState(false);
   const [showReconfirmModal, setShowReconfirmModal] = useState(false);
   const [isReconfirming, setIsReconfirming] = useState(false);
   // Client location captured when the user opens the Reconfirm / Cancel
@@ -378,6 +438,25 @@ export default function PackageBookingDetailView() {
     useState(0);
   const [isFinalizingReconfirmPayment, setIsFinalizingReconfirmPayment] =
     useState(false);
+  // Backend switch package.payment.card-via-gateway: a "Card" booking is
+  // reconfirmed through the payment gateway, never the credit limit. Off by
+  // default (Reconfirm then behaves as before).
+  const cardViaGateway = !!useFeatureFlag("packageCardViaGateway");
+  // Backend switch package.admin-confirmation.enabled: a paid booking waits
+  // for an admin, who books the hotel with a supplier from Selected Services.
+  // Off by default (nothing below is fetched or rendered then).
+  const adminConfirmation = !!useFeatureFlag("packageAdminConfirmation");
+  // Backend switch package.service-fulfilment.enabled (on top of the one
+  // above): separate Book Hotel / Book Transfer / Book Activities cards below
+  // Selected Services, each service confirmed on its own
+  // (PackageServiceFulfilment.jsx). Off by default: none of it renders.
+  const serviceFulfilmentFlag = !!useFeatureFlag("packageServiceFulfilment");
+  const serviceFulfilment = adminConfirmation && serviceFulfilmentFlag;
+  // The Selected Preferred Hotels heading's slot for the booking's status and
+  // Reject booking (filled by ServiceFulfilmentSections' three-column layout).
+  const [servicesHeaderEl, setServicesHeaderEl] = useState(null);
+  const [fulfilment, setFulfilment] = useState(null);
+  const [showFulfilmentModal, setShowFulfilmentModal] = useState(false);
 
   // ── Add New Item (amendment) picker — same flow as hotel detail view.
   // Opens a modal listing every sub-booking type; the chosen type's create
@@ -429,6 +508,35 @@ export default function PackageBookingDetailView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookingId]);
 
+  // Admin confirmation status — refreshed whenever the booking's payment /
+  // cancellation state changes (reconfirm, cancel). Off: never fetched.
+  const loadFulfilment = async () => {
+    if (!adminConfirmation || !bookingId) return;
+    try {
+      setFulfilment(await fetchFulfilment(bookingId));
+    } catch (error) {
+      console.warn("Could not load the booking's confirmation status:", error);
+      setFulfilment(null);
+    }
+  };
+  useEffect(() => {
+    loadFulfilment();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    adminConfirmation,
+    bookingId,
+    bookingDetails?.bookingStatus,
+    bookingDetails?.isCancelled,
+  ]);
+  // With per-service confirmation on, hotels are booked from the separate
+  // "Book Hotel" card instead, so the old single-hotel Supplier column is not
+  // shown (flag off: exactly as before).
+  const showSupplierColumn =
+    adminConfirmation && !serviceFulfilment && canSeeSupplierNames() && isTracked(fulfilment);
+  // A package shows agents its total only, never the price of its parts (hotel,
+  // meal plan, transfer, activity). Admin and staff still see the parts.
+  const hidePriceParts = isAgentLogin();
+
   // CC Avenue post-payment resume — mirrors BookingDetailedView.jsx (hotel
   // reconfirm) and PackageCheckout.jsx (package create). CC Avenue's
   // redirect is a real cross-domain browser navigation, so React Router
@@ -449,24 +557,19 @@ export default function PackageBookingDetailView() {
     navigate(location.pathname, { replace: true, state: {} });
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
       try {
         setIsFinalizingReconfirmPayment(true);
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
+        // Waits out a "verifying" return (bank said paid, CC Avenue's
+        // status API not yet) instead of showing "Payment was not completed".
+        const outcome = await confirmCCAvenuePayment(
+          ccavenueOrderId,
+          ccavenueStatus,
         );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+        if (outcome !== CCAVENUE_OUTCOME.PAID) {
           return;
         }
         const res = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize-package-reconfirm/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize-package-reconfirm/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         const body = res?.data || {};
         if (body.status === "success") {
@@ -597,10 +700,32 @@ export default function PackageBookingDetailView() {
     );
   };
 
+  // Back to the previous page, but only when that page is one of ours. When
+  // this page was opened by CC Avenue's redirect after a payment, the entry
+  // behind it is CC Avenue's payment page (reached by a form POST), and going
+  // back there shows Chrome's "Confirm Form Resubmission". React Router
+  // numbers history entries from 0 on each page load (history.state.idx, kept
+  // by the replace that strips ?ccavenueOrderId=), so 0 means no page of ours
+  // is behind this one: open the package booking list instead.
+  const goBackSafely = () => {
+    const idx = window.history.state?.idx;
+    if (typeof idx === "number" && idx > 0) {
+      navigate(-1);
+    } else {
+      navigate("/booking-details/package-booking-list", { replace: true });
+    }
+  };
+
   // ── Cancel handlers ─────────────────────────────────────────────────
   // Sends the resolved client location alongside the cancel request so the
   // backend can stamp cancelled_booking_location / cancelled_ip_address —
   // the IP is resolved server-side from the HTTP request itself.
+  const resetCancelForm = () => {
+    setCancellationReason("");
+    setCancelCharge(null);
+    setAcceptCancelCharge(false);
+  };
+
   const confirmCancelBooking = async () => {
     if (!bookingId) return;
     // Cancellation reason is mandatory — the modal marks the field with an
@@ -616,20 +741,31 @@ export default function PackageBookingDetailView() {
       setIsCancelling(true);
       const response = await axiosInstance.put(
         `/api/v1/package-booking/cancel/${bookingId}`,
-        { bookingLocation: cancelLocation, reason },
+        {
+          bookingLocation: cancelLocation,
+          reason,
+          ...(cancelCharge && acceptCancelCharge
+            ? { acceptCancellationCharges: "true" }
+            : {}),
+        },
       );
       if (response.data && response.data.status === "success") {
         toast.success(
           response.data.message || "Booking cancelled successfully"
         );
         setShowCancelModal(false);
-        setCancellationReason("");
-        navigate(-1);
+        resetCancelForm();
+        goBackSafely();
       } else {
         toast.error(response.data?.message || "Failed to cancel booking");
       }
     } catch (error) {
       console.error("Error cancelling booking:", error);
+      if (isCancelChargeRefusal(error)) {
+        setCancelCharge(error.response.data.message);
+        setAcceptCancelCharge(false);
+        return;
+      }
       toast.error(
         error.response?.data?.message ||
           "Error cancelling booking. Please try again."
@@ -698,7 +834,29 @@ export default function PackageBookingDetailView() {
   // we re-fetch so the buttons switch to the final Voucher / Invoice, and so
   // the History modal picks up the freshly-captured reconfirm location + IP.
   const confirmReconfirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!bookingId) return;
+    // "Card" booking with the card-via-gateway switch on: pay through the
+    // gateway (same picker as the insufficient-credit path) instead of the
+    // credit limit. Switch off: skipped, Reconfirm behaves as before.
+    const isCardBooking = ["CARD", "CARD_PAYMENT"].includes(
+      String(bookingDetails?.modeOfPayment || "").trim().toUpperCase(),
+    );
+    if (cardViaGateway && isCardBooking && bookingDetails?.agentId) {
+      const agentResp = await axiosInstance
+        .get(`/api/agent/${bookingDetails.agentId}`)
+        .catch(() => ({ data: { cardPaymentEnabled: false } }));
+      setReconfirmInsufficientAmount(Number(bookingDetails?.totalPrice) || 0);
+      setShowReconfirmModal(false);
+      if (!agentResp?.data?.cardPaymentEnabled) {
+        toast.error("Card payment is not enabled for this agent.");
+        return;
+      }
+      setReconfirmSelectedGateway("");
+      setShowReconfirmGatewayModal(true);
+      return;
+    }
     try {
       setIsReconfirming(true);
       const response = await axiosInstance.put(
@@ -1139,7 +1297,7 @@ export default function PackageBookingDetailView() {
     try {
       setSavingNote(true);
       const createdBy =
-        localStorage.getItem("UserName") ||
+        sessionStorage.getItem("UserName") ||
         localStorage.getItem("username") ||
         sessionStorage.getItem("UserName") ||
         "unknown";
@@ -1169,6 +1327,24 @@ export default function PackageBookingDetailView() {
   // cancelled.
   const isCancellable =
     listStatus !== "cancelled" && bookingDetails?.isCancelled !== true;
+
+  // Package cancelled footer like Hotel (2026-12-03): same agent-role gate as
+  // the Hotel detail view (BookingDetailedView.jsx isAgentRole) — a cancelled
+  // booking hides Confirmation No. / Booking Remark / Notes from Agent logins.
+  // currentActiveRole isn't set for single-role logins, so fall back to
+  // userRole. Visibility only; no API or permission change.
+  const footerActiveRole = String(
+    sessionStorage.getItem("currentActiveRole") || "",
+  )
+    .trim()
+    .toUpperCase();
+  const footerStoredRoles = String(
+    sessionStorage.getItem("userRole") || "",
+  ).toUpperCase();
+  const isAgentRole = footerActiveRole
+    ? footerActiveRole === "AGENT"
+    : footerStoredRoles.includes("AGENT") &&
+      !footerStoredRoles.includes("ADMIN");
 
   // Booking lifecycle events for the History modal — built from the detail
   // already loaded (no extra API call). Mirrors the Hotel booking detail
@@ -1265,6 +1441,20 @@ export default function PackageBookingDetailView() {
   const termsAndConditions = Array.isArray(packageView?.termsAndConditions)
     ? packageView.termsAndConditions
     : [];
+  // A saved inclusion / exclusion / term can hold several lines (a custom
+  // entry typed as a list in Package Registration). Each line is shown as its
+  // own bullet, in full, instead of the lines running together in one bullet.
+  const toBulletLines = (list, prefix) =>
+    list.flatMap((item, i) =>
+      String(item?.description ?? "")
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^\s*[•·*-]\s*/, "").trim())
+        .filter(Boolean)
+        .map((text, k) => ({ key: `${prefix}-${item?.otherId ?? "custom"}-${i}-${k}`, text })),
+    );
+  const inclusionLines = toBulletLines(inclusions, "inc");
+  const exclusionLines = toBulletLines(exclusions, "exc");
+  const termsLines = toBulletLines(termsAndConditions, "tnc");
   const nights = packageView?.noOfNights ?? "";
   const nightsInt = parseInt(nights, 10);
   const daysInt = Number.isFinite(nightsInt) ? nightsInt + 1 : null;
@@ -1412,6 +1602,31 @@ export default function PackageBookingDetailView() {
         : derivedStatus;
   const statusColor = derivedStatus === "Cancelled" ? "#dc2626" : "#16a34a";
 
+  // "Supplier Name" row (admin / super-admin only) — who the package's hotel
+  // is booked with, the package counterpart of the hotel detail view's
+  // `apiId || "Inhouse"`: the live supplier hotel(s) picked at booking; else,
+  // with admin confirmation on, the supplier(s) the admin booked it with; else
+  // the package's own hotel, shown as "Inhouse".
+  const supplierNameLabel = (() => {
+    const hotelSuppliers = [
+      ...new Set(
+        (bookingDetails?.selections?.hotels || [])
+          .map((hotel) => hotel?.supplier)
+          .filter(Boolean)
+          .map((code) => supplierLabel(code)),
+      ),
+    ];
+    if (hotelSuppliers.length > 0) return hotelSuppliers.join(", ");
+    if (
+      isTracked(fulfilment) &&
+      fulfilment.supplier &&
+      fulfilment.status !== "REJECTED"
+    ) {
+      return fulfilment.supplierLabel || fulfilment.supplier;
+    }
+    return "Inhouse";
+  })();
+
   // Voucher / Invoice variant. The raw bookingStatus survives cancellation
   // (only isCancelled flips), so a cancelled-from-Confirmed booking still
   // reports "CONFIRMED" here — same rule the hotel detail view uses via
@@ -1433,7 +1648,7 @@ export default function PackageBookingDetailView() {
             <div className="mb-3 d-flex align-items-center flex-wrap gap-2">
               <button
                 style={{ ...BUTTON_STYLE, backgroundColor: "#555" }}
-                onClick={() => navigate(-1)}
+                onClick={goBackSafely}
               >
                 ← Back
               </button>
@@ -1521,6 +1736,24 @@ export default function PackageBookingDetailView() {
                         />
                       </Col>
                       <Col md={6}>
+                        {/* Agent + Supplier Name — the same two rows as the
+                            hotel Booking Details page (BookingDetailedView.jsx),
+                            first in this column. Agent is the booking agent's
+                            company name, or the sub-agent / sub-user who made
+                            the booking (backend agentName); shown to every
+                            login, like there. Supplier Name is admin /
+                            super-admin only so agents never learn the supplier
+                            (see supplierNameLabel above). */}
+                        <InfoRow
+                          label="Agent"
+                          value={bookingDetails.agentName}
+                        />
+                        {canSeeSupplierNames() && (
+                          <InfoRow
+                            label="Supplier Name"
+                            value={String(supplierNameLabel).toUpperCase()}
+                          />
+                        )}
                         <InfoRow
                           label="Arrive Country"
                           value={packageView?.arriveCountryName}
@@ -1584,6 +1817,114 @@ export default function PackageBookingDetailView() {
                               : "No"
                           }
                         />
+                        {/* Payable to Supplier / Invoice Amount / Markup
+                            Adjusted — the same three rows as the hotel
+                            Booking Details page (BookingDetailedView.jsx), so
+                            the back-office team can check the supplier
+                            payable, the invoice amount and the markup against
+                            each other. Admin / super-admin only, like there;
+                            the backend also leaves markupBreakdown out for
+                            agent logins. Figures come from
+                            bookingDetails.markupBreakdown (backend
+                            PackageMarkupBreakdownBuilder), in AED and without
+                            Tourism Dirham:
+                              • Payable to Supplier — supplierPayableAmount,
+                                the package's price before the agent's markup
+                                (package / hotel rate + meal plan), saved when
+                                the booking was made. Hidden when it is not
+                                known (older bookings, live supplier hotels) so
+                                a "-" never reads as zero cost.
+                              • Invoice Amount — markupAdjustedAmount, the
+                                payable with the markup below applied the way
+                                package pricing applies it; else the stored
+                                selling total. Tourism Dirham, a tax passed on
+                                as it is, is added on top and named, so the
+                                figure matches what the invoice bills. A
+                                cancelled booking may be invoiced less, so it
+                                says "before cancellation".
+                              • Markup Adjusted — the booking agent's markup
+                                setting: "5%" for a percentage, the amount for
+                                a fixed one, "0%" when the agent has none, "-"
+                                when the backend did not send it. */}
+                        {canSeeSupplierNames() &&
+                          (() => {
+                            const mb = bookingDetails.markupBreakdown || null;
+                            const aed = (n) =>
+                              `AED ${Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                            const tourismDirham =
+                              Number(bookingDetails.tourismDirham) > 0
+                                ? Number(bookingDetails.tourismDirham)
+                                : 0;
+                            const payableAmt = Number(mb?.supplierPayableAmount);
+                            const hasPayable =
+                              mb?.supplierPayableAmount != null &&
+                              Number.isFinite(payableAmt) &&
+                              payableAmt > 0;
+                            const adjustedAmt = Number(mb?.markupAdjustedAmount);
+                            const breakdownInvoice =
+                              mb?.markupAdjustedAmount != null &&
+                              Number.isFinite(adjustedAmt) &&
+                              adjustedAmt > 0
+                                ? adjustedAmt
+                                : mb?.invoiceAmount != null
+                                  ? Number(mb.invoiceAmount)
+                                  : null;
+                            // The breakdown's figures leave Tourism Dirham out;
+                            // totalPrice (the fallback) already includes it.
+                            const tdAdded =
+                              breakdownInvoice != null &&
+                              Number.isFinite(breakdownInvoice) &&
+                              tourismDirham > 0;
+                            const invoiceAmt =
+                              breakdownInvoice != null &&
+                              Number.isFinite(breakdownInvoice)
+                                ? breakdownInvoice + tourismDirham
+                                : Number(bookingDetails.totalPrice);
+                            const hasInvoice =
+                              Number.isFinite(invoiceAmt) && invoiceAmt > 0;
+                            const markupValue = Number(mb?.markupValue);
+                            let markupLabel = "-";
+                            if (mb && !mb.markupConfigured) {
+                              markupLabel = "0%";
+                            } else if (
+                              mb &&
+                              mb.markupValue != null &&
+                              Number.isFinite(markupValue)
+                            ) {
+                              markupLabel =
+                                String(mb.markupType).toUpperCase() === "AMOUNT"
+                                  ? aed(markupValue)
+                                  : `${Number(markupValue.toFixed(2))}%`;
+                            }
+                            return (
+                              <>
+                                {hasPayable && (
+                                  <InfoRow
+                                    label="Payable to Supplier"
+                                    value={aed(payableAmt)}
+                                  />
+                                )}
+                                {hasInvoice && (
+                                  <InfoRow
+                                    label="Invoice Amount"
+                                    value={`${aed(invoiceAmt)}${
+                                      tdAdded
+                                        ? ` (incl. Tourism Dirham ${aed(tourismDirham)})`
+                                        : ""
+                                    }${
+                                      derivedStatus === "Cancelled"
+                                        ? " (before cancellation)"
+                                        : ""
+                                    }`}
+                                  />
+                                )}
+                                <InfoRow
+                                  label="Markup Adjusted"
+                                  value={markupLabel}
+                                />
+                              </>
+                            );
+                          })()}
                         <InfoRow
                           label="Agent Reference"
                           value={
@@ -1689,7 +2030,21 @@ export default function PackageBookingDetailView() {
 
                 {/* ── Selected Services ──────────────────────────── */}
                 <div style={CARD_STYLE}>
-                  <div style={SECTION_HEADER}>Selected Services</div>
+                  <div style={SECTION_HEADER}>
+                    {/* Renamed only with per-service confirmation on (off: as before). */}
+                    {serviceFulfilment ? "Selected Preferred Hotels" : "Selected Services"}
+                    {/* With per-service confirmation on, the booking's status is on the Book Hotel card instead. */}
+                    {adminConfirmation && !serviceFulfilment && (
+                      <FulfilmentStatusBadge fulfilment={fulfilment} />
+                    )}
+                    {serviceFulfilment && (
+                      <span
+                        ref={setServicesHeaderEl}
+                        className="ms-auto d-flex align-items-center gap-2"
+                        style={{ fontWeight: 400 }}
+                      />
+                    )}
+                  </div>
                   <div style={{ padding: "10px 16px 12px" }}>
                     {bookingDetails.selections?.hotels &&
                     bookingDetails.selections.hotels.length > 0 ? (
@@ -1701,29 +2056,68 @@ export default function PackageBookingDetailView() {
                         <thead style={{ backgroundColor: "#f8f8f8" }}>
                           <tr>
                             <th>Hotel</th>
+                            <th>Room Type</th>
                             <th style={{ width: 110 }}>Hotel ID</th>
-                            <th
-                              className="text-end"
-                              style={{ width: 160 }}
-                            >
-                              Per Pax Rate
-                            </th>
+                            {!hidePriceParts && (
+                              <th
+                                className="text-end"
+                                style={{ width: 160 }}
+                              >
+                                Per Pax Rate
+                              </th>
+                            )}
+                            {showSupplierColumn && (
+                              <th style={{ width: 280, paddingLeft: 28 }}>Supplier</th>
+                            )}
                           </tr>
                         </thead>
                         <tbody>
                           {bookingDetails.selections.hotels.map(
                             (hotel, hIdx) => (
                               <tr key={hotel.hotelId || hIdx}>
-                                <td>{hotel.hotelName}</td>
-                                <td>{hotel.hotelId}</td>
-                                <td className="text-end">
-                                  {hotel.currency || "AED"}{" "}
-                                  {parseFloat(
-                                    hotel.selectedRate || 0,
-                                  ).toLocaleString("en-US", {
-                                    minimumFractionDigits: 2,
-                                  })}
+                                <td>
+                                  {hotel.hotelName}
+                                  {hotel.supplier && (
+                                    <SupplierHotelNote hotel={hotel} />
+                                  )}
                                 </td>
+                                {/* Room type saved with the booking; "—" on
+                                    bookings made before it was saved. */}
+                                <td>{hotel.roomTypeName || "—"}</td>
+                                <td>
+                                  {hotel.supplier
+                                    ? canSeeSupplierNames()
+                                      ? hotel.supplierHotelCode
+                                      : "—"
+                                    : hotel.hotelId}
+                                </td>
+                                {!hidePriceParts && (
+                                  <td className="text-end">
+                                    {hotel.currency || "AED"}{" "}
+                                    {parseFloat(
+                                      hotel.selectedRate || 0,
+                                    ).toLocaleString("en-US", {
+                                      minimumFractionDigits: 2,
+                                    })}
+                                    {hotel.supplier && (
+                                      <div className="small text-muted">
+                                        Whole stay
+                                      </div>
+                                    )}
+                                  </td>
+                                )}
+                                {showSupplierColumn && (
+                                  <td style={{ paddingLeft: 28 }}>
+                                    {hIdx === 0 ? (
+                                      <SupplierFulfilmentCell
+                                        fulfilment={fulfilment}
+                                        onOpen={() => setShowFulfilmentModal(true)}
+                                      />
+                                    ) : (
+                                      <span className="text-muted">—</span>
+                                    )}
+                                  </td>
+                                )}
                               </tr>
                             ),
                           )}
@@ -1744,22 +2138,86 @@ export default function PackageBookingDetailView() {
                     {bookingDetails.selections?.cab && (
                       <InfoRow
                         label="Transfer"
-                        value={`${bookingDetails.selections.cab.cabName} — AED ${parseFloat(bookingDetails.selections.cab.selectedRate || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })}`}
+                        value={
+                          hidePriceParts
+                            ? bookingDetails.selections.cab.cabName
+                            : `${bookingDetails.selections.cab.cabName} — AED ${parseFloat(bookingDetails.selections.cab.selectedRate || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })}`
+                        }
                       />
                     )}
                     {bookingDetails.selections?.activity && (
                       <InfoRow
                         label="Activity"
-                        value={`${bookingDetails.selections.activity.activityName} — AED ${parseFloat(bookingDetails.selections.activity.selectedRate || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })}`}
+                        value={
+                          hidePriceParts
+                            ? bookingDetails.selections.activity.activityName
+                            : `${bookingDetails.selections.activity.activityName} — AED ${parseFloat(bookingDetails.selections.activity.selectedRate || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })}`
+                        }
+                      />
+                    )}
+
+                    {/* ── Book Hotel / Book Transfer / Book Activities ── */}
+                    {/* Per-service confirmation only (flag off: not rendered): three
+                        columns inside this card, each opened below them. */}
+                    {serviceFulfilment && (
+                      <ServiceFulfilmentSections
+                        layout="columns"
+                        headerTarget={servicesHeaderEl}
+                        bookingId={bookingId}
+                        cardStyle={CARD_STYLE}
+                        headerStyle={SECTION_HEADER}
+                        canSeeSuppliers={canSeeSupplierNames()}
+                        refreshKey={`${bookingDetails?.bookingStatus}|${bookingDetails?.isCancelled}`}
+                        onChanged={async () => {
+                          await fetchDetails();
+                          await loadFulfilment();
+                        }}
                       />
                     )}
                   </div>
                 </div>
 
+                {showSupplierColumn && (
+                  <SupplierFulfilmentModal
+                    show={showFulfilmentModal}
+                    onHide={() => setShowFulfilmentModal(false)}
+                    bookingId={bookingId}
+                    fulfilment={fulfilment}
+                    onDone={async () => {
+                      await fetchDetails();
+                      await loadFulfilment();
+                    }}
+                  />
+                )}
+
                 {/* ── Pricing ────────────────────────────────────── */}
                 <div style={CARD_STYLE}>
                   <div style={SECTION_HEADER}>Pricing</div>
                   <div style={{ padding: "12px 16px" }}>
+                    {!hidePriceParts && savedPackageRate(bookingDetails) > 0 && (
+                      <>
+                        <InfoRow
+                          label="Package Rate"
+                          value={`AED ${savedPackageRate(bookingDetails).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                        />
+                        <InfoRow
+                          label="Hotel"
+                          value={`AED ${savedSupplierHotelRate(bookingDetails).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                        />
+                      </>
+                    )}
+                    {/* Meal plan picked on the Hotels tab — only recorded for
+                        bookings made since the backend stores it. */}
+                    {bookingDetails.selections?.mealPlan?.mealPlanCode && (
+                      <InfoRow
+                        label="Meal Plan"
+                        value={`${bookingDetails.selections.mealPlan.mealPlanName || bookingDetails.selections.mealPlan.mealPlanCode}${
+                          !hidePriceParts && bookingDetails.selections.mealPlan.selectedRate != null
+                            ? ` — AED ${parseFloat(bookingDetails.selections.mealPlan.selectedRate || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                            : ""
+                        }`}
+                      />
+                    )}
                     {bookingDetails.tourismDirham != null &&
                       bookingDetails.tourismDirham !== 0 && (
                         <InfoRow
@@ -1823,10 +2281,10 @@ export default function PackageBookingDetailView() {
                       color: "#222",
                     }}
                   >
-                    {inclusions.length > 0 ? (
+                    {inclusionLines.length > 0 ? (
                       <ul style={{ marginBottom: 0, paddingLeft: "18px" }}>
-                        {inclusions.map((i) => (
-                          <li key={`inc-${i.otherId}`}>{i.description}</li>
+                        {inclusionLines.map((l) => (
+                          <li key={l.key}>{l.text}</li>
                         ))}
                       </ul>
                     ) : (
@@ -1847,10 +2305,10 @@ export default function PackageBookingDetailView() {
                       color: "#222",
                     }}
                   >
-                    {exclusions.length > 0 ? (
+                    {exclusionLines.length > 0 ? (
                       <ul style={{ marginBottom: 0, paddingLeft: "18px" }}>
-                        {exclusions.map((i) => (
-                          <li key={`exc-${i.otherId}`}>{i.description}</li>
+                        {exclusionLines.map((l) => (
+                          <li key={l.key}>{l.text}</li>
                         ))}
                       </ul>
                     ) : (
@@ -1883,7 +2341,7 @@ export default function PackageBookingDetailView() {
                 </div>
 
                 {/* ── Terms & Conditions ─────────────────────── */}
-                {termsAndConditions.length > 0 && (
+                {termsLines.length > 0 && (
                   <div style={CARD_STYLE}>
                     <div style={SECTION_HEADER}>Terms & Conditions</div>
                     <div
@@ -1894,8 +2352,8 @@ export default function PackageBookingDetailView() {
                       }}
                     >
                       <ul style={{ marginBottom: 0, paddingLeft: "18px" }}>
-                        {termsAndConditions.map((t) => (
-                          <li key={`tnc-${t.otherId}`}>{t.description}</li>
+                        {termsLines.map((l) => (
+                          <li key={l.key}>{l.text}</li>
                         ))}
                       </ul>
                     </div>
@@ -2120,6 +2578,93 @@ export default function PackageBookingDetailView() {
                     Proforma vs Final labels come from showsFinalDocs so a
                     booking cancelled while still "Confirmed" keeps the
                     Proforma labels the operator saw pre-cancel. */}
+                {/* Package cancelled footer like Hotel (2026-12-03): a
+                    cancelled booking now gets its own row, copied from the
+                    Hotel detail view's cancelled row (BookingDetailedView.jsx)
+                    as the client's screenshot shows it — INVOICE, ADD AGENT
+                    REFERENCE, CONFIRMATION NO., RESEND MAIL TO AGENT,
+                    BOOKING REMARK, NOTES, HISTORY, then the right-aligned
+                    "Booking Date :" line. Confirmation No. / Booking Remark /
+                    Notes are hidden from Agent logins, as on Hotel. The
+                    buttons open the same modals as before. The row below is
+                    now shown only for a live booking; its cancelled-booking
+                    branches (PROFORMA VOUCHER / PROFORMA INVOICE after a
+                    cancel) are left in place but no longer reached. */}
+                {!isCancellable && (
+                  <>
+                    <div
+                      style={{
+                        marginTop: "16px",
+                        marginBottom: "10px",
+                        display: "flex",
+                        gap: "8px",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <button
+                        style={BTN_INFO}
+                        onClick={openInvoice}
+                        title="Invoice"
+                      >
+                        INVOICE
+                      </button>
+                      <button style={BTN_SKY} onClick={openAgentRefModal}>
+                        ADD AGENT REFERENCE
+                      </button>
+                      {!isAgentRole && (
+                        <button
+                          style={BTN_INDIGO}
+                          onClick={openConfirmationNoModal}
+                        >
+                          CONFIRMATION NO.
+                        </button>
+                      )}
+                      <button
+                        style={BTN_ORANGE}
+                        onClick={openResendMailModal}
+                        disabled={resendingMail || resendMailPreparing}
+                      >
+                        {resendingMail
+                          ? "SENDING..."
+                          : resendMailPreparing
+                            ? "LOADING..."
+                            : "RESEND MAIL TO AGENT"}
+                      </button>
+                      {!isAgentRole && (
+                        <button style={BTN_ACCENT} onClick={openRemarkModal}>
+                          BOOKING REMARK
+                        </button>
+                      )}
+                      {!isAgentRole && (
+                        <button style={BTN_NEUTRAL} onClick={openNotesModal}>
+                          NOTES
+                        </button>
+                      )}
+                      <button
+                        style={BTN_HISTORY}
+                        onClick={() => setShowHistoryModal(true)}
+                        title="Booking history"
+                      >
+                        HISTORY
+                      </button>
+                    </div>
+                    <div
+                      style={{
+                        textAlign: "right",
+                        fontSize: "0.8rem",
+                        color: "#555",
+                        paddingBottom: "8px",
+                      }}
+                    >
+                      Booking Date :{" "}
+                      {formatBookingDateLikeHotel(bookingDetails?.bookingDate)}
+                    </div>
+                  </>
+                )}
+                {/* Package cancelled footer like Hotel (2026-12-03): this
+                    row used to render for cancelled bookings too; it now
+                    shows only for a live booking (isCancellable). */}
+                {isCancellable && (
                 <div
                   className="d-flex gap-2 justify-content-start flex-wrap"
                   style={{ marginTop: "16px", marginBottom: "20px" }}
@@ -2205,6 +2750,7 @@ export default function PackageBookingDetailView() {
                     HISTORY
                   </button>
                 </div>
+                )}
               </>
             )}
           </Container>
@@ -2585,7 +3131,7 @@ export default function PackageBookingDetailView() {
         onHide={() => {
           if (!isCancelling) {
             setShowCancelModal(false);
-            setCancellationReason("");
+            resetCancelForm();
           }
         }}
         centered
@@ -2670,6 +3216,24 @@ export default function PackageBookingDetailView() {
                 Cancellation reason is required.
               </Form.Control.Feedback>
             </Form.Group>
+            {cancelCharge && (
+              <div
+                className="alert alert-danger text-start mt-3 mb-0"
+                style={{ fontSize: "0.9rem" }}
+              >
+                <FaExclamationCircle className="me-2" />
+                {cancelCharge}
+                <Form.Check
+                  type="checkbox"
+                  id="packageAcceptCancelCharge"
+                  className="mt-2 fw-semibold"
+                  label="I accept this charge and want to cancel the booking."
+                  checked={acceptCancelCharge}
+                  onChange={(e) => setAcceptCancelCharge(e.target.checked)}
+                  disabled={isCancelling}
+                />
+              </div>
+            )}
           </div>
         </Modal.Body>
         <Modal.Footer
@@ -2682,7 +3246,7 @@ export default function PackageBookingDetailView() {
             variant="secondary"
             onClick={() => {
               setShowCancelModal(false);
-              setCancellationReason("");
+              resetCancelForm();
             }}
             disabled={isCancelling}
           >
@@ -2691,7 +3255,11 @@ export default function PackageBookingDetailView() {
           <Button
             variant="danger"
             onClick={confirmCancelBooking}
-            disabled={isCancelling || !cancellationReason.trim()}
+            disabled={
+              isCancelling ||
+              !cancellationReason.trim() ||
+              (!!cancelCharge && !acceptCancelCharge)
+            }
           >
             {isCancelling ? (
               <>

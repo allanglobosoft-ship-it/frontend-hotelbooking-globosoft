@@ -31,12 +31,18 @@ import TopBar from "../../../components/TopBar";
 import Select from "react-select";
 import AgentSelect from "../../../components/AgentSelect";
 import axiosInstance from "../../../components/AxiosInstance";
+import { logAgentSearch } from "../../../utils/agentSearchLog";
+import { apiIdOfResult } from "../../../utils/hotelSearchResults";
 import AdvertisementCarousel from "../../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import DateInput from "../../../components/DateInput";
-import { FaSearch, FaStar } from "react-icons/fa";
+import { FaSearch, FaStar, FaArrowLeft } from "react-icons/fa";
 import { useNavigate } from "react-router-dom";
 import "../../../styles/HotelSearch.css";
+import DashboardRedirections from "../../../components/DashboardRedirections";
+import { isAgentLogin } from "../../../utils/supplierDisplay";
+import { getCurrentActiveRole } from "../../../utils/authSession";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 
 function Counter({ value, min, max, onChange }) {
   return (
@@ -214,19 +220,22 @@ export default function SeniorCitizenSearch() {
   // as-is. So for an agent login we resolve their own Agent id (via
   // /api/personalProfile/{UserName}) and seed it into `agent` below, so the
   // search payload + results call still carry a valid agentId.
-  const activeRole = (localStorage.getItem("currentActiveRole") || "")
+  const activeRole = (sessionStorage.getItem("currentActiveRole") || "")
     .trim()
     .toUpperCase();
-  const storedRoles = (localStorage.getItem("userRole") || "").toUpperCase();
+  const storedRoles = (sessionStorage.getItem("userRole") || "").toUpperCase();
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
 
   // Logged-in agent's name — for agent logins the booking is done by the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
   // this name is shown instead. Empty for admin/staff.
   const loggedInAgentName =
-    localStorage.getItem("UserName") ||
     sessionStorage.getItem("UserName") ||
     "";
 
@@ -299,8 +308,8 @@ export default function SeniorCitizenSearch() {
   ];
   const channelTypeOptions = [{ value: "inhouse", label: "Inhouse" }];
 
-  // ── Display currency (rates are AED; converts for display). Defaults to
-  // the agent's configured currency; the chosen {code, factor} rides the
+  // ── Display currency (rates are AED; converts for display). Admins default
+  // to AED, agent logins to their configured currency; the chosen {code, factor} rides the
   // navigate state to the room list / booking page / create payload. ───────
   const [currencyOptions, setCurrencyOptions] = useState([]);
   const [selectedCurrency, setSelectedCurrency] = useState(null);
@@ -437,7 +446,7 @@ export default function SeniorCitizenSearch() {
 
   useEffect(() => {
     countryList();
-    (async () => {
+    if (!isSupplier) (async () => {
       try {
         const { data } = await axiosInstance.get("/api/agent?activeOnly=true");
         setAgents(Array.isArray(data) ? data : data?.content || []);
@@ -477,13 +486,13 @@ export default function SeniorCitizenSearch() {
   // (returns the Agent entity id for an AGENT account).
   useEffect(() => {
     if (!isAgentRole) return;
-    const cached = localStorage.getItem("userId");
+    const cached = sessionStorage.getItem("userId");
     if (cached) {
       setAgent(cached);
       return;
     }
     const userName =
-      localStorage.getItem("UserName") || sessionStorage.getItem("UserName");
+      sessionStorage.getItem("UserName");
     if (!userName) return;
     let cancelled = false;
     axiosInstance
@@ -492,7 +501,7 @@ export default function SeniorCitizenSearch() {
         if (cancelled) return;
         if (res?.data?.id != null) {
           const id = String(res.data.id);
-          localStorage.setItem("userId", id);
+          sessionStorage.setItem("userId", id);
           setAgent(id);
         }
       })
@@ -535,6 +544,11 @@ export default function SeniorCitizenSearch() {
   // `agent` already holds the selected agent (admins) or the resolved own id
   // (agent logins, set above). Stops once the operator picks a currency.
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!agent || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -550,21 +564,25 @@ export default function SeniorCitizenSearch() {
     return () => {
       cancelled = true;
     };
-  }, [agent, currencyOptions]);
+  }, [agent, currencyOptions, isAgentRole]);
 
   const aedBaseRate = useMemo(() => {
     const aed = currencyOptions.find((o) => o.code === "AED");
     return aed && Number.isFinite(aed.rate) && aed.rate > 0 ? aed.rate : 1;
   }, [currencyOptions]);
 
+  // factor = AED → target multiplier. master_currency.value is "AED per 1 unit"
+  // of the target, so the multiplier is aedBaseRate / value (= 1/value when AED
+  // itself has value 1), NOT value / aedBaseRate.
   const displayCurrency = useMemo(
     () => ({
       code: selectedCurrency?.code || "AED",
       factor:
         selectedCurrency &&
         Number.isFinite(selectedCurrency.rate) &&
+        selectedCurrency.rate > 0 &&
         aedBaseRate
-          ? selectedCurrency.rate / aedBaseRate
+          ? aedBaseRate / selectedCurrency.rate
           : 1,
     }),
     [selectedCurrency, aedBaseRate],
@@ -631,7 +649,7 @@ export default function SeniorCitizenSearch() {
       e.checkOut = "Check-out must be after check-in";
     // Agent logins book under themselves (picker hidden, id seeded above) —
     // skip this check for them or the search can never pass validation.
-    if (!isAgentRole && !agent) e.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Agent is required";
 
     // Senior-citizen rule — the booking only qualifies if at least one
     // adult across all rooms is aged 60+. Without this guard the flow
@@ -687,9 +705,23 @@ export default function SeniorCitizenSearch() {
         noOfRooms,
         destinationCityId: selectedDestination.value,
         destinationCountryId: selectedDestination.countryId,
-        agentId: Number(agent),
+        agentId: isSupplier ? null : Number(agent),
         roomConfigurations,
       };
+
+      // Agent search log (Unbooked Opportunities → Searches tab) —
+      // fire-and-forget, agent-only, non-blocking. See utils/agentSearchLog.js.
+      logAgentSearch({
+        agentId: Number(agent) || null,
+        agentName: loggedInAgentName,
+        destinationId: selectedDestination?.value,
+        destinationLabel: selectedDestination?.label,
+        nationalityLabel: selectedNationality?.label,
+        checkIn,
+        checkOut,
+        rooms,
+        source: "senior-citizen",
+      });
 
       const { data } = await axiosInstance.post(
         "/api/senior-citizen-hotel-search/search",
@@ -783,19 +815,6 @@ export default function SeniorCitizenSearch() {
     return res;
   }, [allResults, starRating, hotelSearchTerm, hotelType, channelType, sortBy]);
 
-  const apiIdFromType = (apiType) => {
-    const m = {
-      inhouse: 1,
-      jumeirah: 10,
-      iwtx: 12,
-      x3: 15,
-      ratehawk: 14,
-      darina: 16,
-      atharva: 3,
-    };
-    return m[(apiType || "").toLowerCase()] || 1;
-  };
-
   const handleViewRooms = (h) => {
     // Open /senior-citizen-room-list in a NEW browser tab. React Router's
     // navigate-state can't cross a tab boundary, so the handoff context is
@@ -811,7 +830,7 @@ export default function SeniorCitizenSearch() {
       address: h.hotelAddress,
       starRating: h.starRating,
       apiType: h.apiType,
-      apiId: apiIdFromType(h.apiType),
+      apiId: apiIdOfResult(h),
       nationalityCode: (selectedNationality?.code || "IN")
         .toUpperCase()
         .slice(0, 2),
@@ -848,7 +867,9 @@ export default function SeniorCitizenSearch() {
     } catch (e) {
       /* ignore quota / serialization issues — new tab can still open */
     }
-    window.open("/senior-citizen-room-list", "_blank", "noopener");
+    // No "noopener": the login lives in per-tab sessionStorage
+    // (utils/authSession.js), which a new tab only inherits from its opener.
+    window.open("/senior-citizen-room-list", "_blank");
   };
 
   const hasResultsView = hasSearchResult || allResults.length > 0;
@@ -860,6 +881,18 @@ export default function SeniorCitizenSearch() {
       <div className="d-flex flex-grow-1">
         <Sidebar />
         <main className="flex-grow-1 p-4 hs-page">
+          {/* Back to the signed-in user's dashboard — top-left, above the page content */}
+          <div className="mb-3">
+            <Button
+              variant="outline-secondary"
+              onClick={() => DashboardRedirections((getCurrentActiveRole() || "").trim().toUpperCase(), navigate)}
+              className="d-inline-flex align-items-center gap-2 rounded-pill px-3 py-2"
+            >
+              <FaArrowLeft />
+              Back
+            </Button>
+          </div>
+
           {/* ── Results-page heading ──
               Shown once actual results have arrived (not just on search
               click), above the search summary / form. Matches the heading
@@ -944,7 +977,7 @@ export default function SeniorCitizenSearch() {
                 <Row className="g-4">
                   {/* 1. Agent — hidden for agent logins (they book under
                        themselves; the id is resolved automatically). */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                     <Col lg={4} md={6}>
                       <Form.Group>
                         <Form.Label className="fw-semibold text-dark">
@@ -1446,7 +1479,7 @@ export default function SeniorCitizenSearch() {
                             Hidden for AGENT logins (agents book only through
                             their contracted channel and the backend already
                             scopes results). */}
-                        {!isAgentRole && (
+                        {!isAgentLogin() && (
                           <>
                             <hr />
                             <Form.Group>
@@ -1588,7 +1621,7 @@ export default function SeniorCitizenSearch() {
                                       !isAgentRole guard on the Channel Form
                                       Group), so surfacing it on each result
                                       card is out of scope for the agent. */}
-                                  {!isAgentRole && (
+                                  {!isAgentLogin() && (
                                     <div className="small text-muted mt-1">
                                       Channel:{" "}
                                       {(hotel.apiType || "INHOUSE").toUpperCase()}

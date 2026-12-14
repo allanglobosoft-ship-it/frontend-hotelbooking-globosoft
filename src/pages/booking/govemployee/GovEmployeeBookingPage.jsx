@@ -51,9 +51,28 @@ import {
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../../utils/supplierBookingAccess";
 import { createAmendmentLink } from "../../../utils/amendmentLink";
+import RefundBadge from "../../../components/RefundBadge";
+import {
+  REFUND_FLEXIBLE,
+  REFUND_NON_REFUNDABLE,
+  labelOfRate,
+  refundLabelText,
+  worstLabel,
+  REFUND_PARTIAL,
+  uaeToday,
+} from "../../../utils/refundLabel";
+import { parseSupplierDate, chargesFromLine } from "../../../utils/rateDeadline";
 import toast from "react-hot-toast";
+import QuotationPdfCard from "../../../components/quotation/QuotationPdfCard";
 import "../../../styles/HotelBookingPage.css";
+import { sanitizeRichHtml } from "../../../utils/safeHtml";
+import { orderIdPathSegment } from "../../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../../utils/ccavenuePayment";
 
 const SPECIAL_REQUEST_OPTIONS = [
   "Early Check-In",
@@ -134,7 +153,7 @@ const formatDateTime = (dateStr) => {
 const GovEmployeeBookingPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const activeUserRole = localStorage.getItem("currentActiveRole");
+  const activeUserRole = sessionStorage.getItem("currentActiveRole");
 
   // ── State pulled from sessionStorage (set by GovEmployeeRoomList) ─
   const [bookingData, setBookingData] = useState(null);
@@ -481,7 +500,7 @@ const GovEmployeeBookingPage = () => {
         setIsFinalizingPayment(true);
         setIsSubmitting(true);
         const { data } = await axiosInstance.post(
-          `/api/payment/ccavenue/finalize-govemployee/${ccavenueOrderId}`,
+          `/api/payment/ccavenue/finalize-govemployee/${orderIdPathSegment(ccavenueOrderId)}`,
         );
         if (data?.success) {
           toast.success(
@@ -521,26 +540,17 @@ const GovEmployeeBookingPage = () => {
 
     // CC Avenue path — verify server-side, then let the backend finalize.
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
-      try {
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${ccavenueOrderId}`,
-        );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
-          return;
-        }
-      } catch (err) {
-        console.error("Could not verify CC Avenue payment status:", err);
-        toast.error(
-          "Could not verify payment status. Please contact support if you were charged.",
-        );
+      // Confirm the payment with the backend first. A "verifying" return
+      // (bank said paid, CC Avenue's status API not yet) is waited for
+      // instead of being shown as "Payment was not completed".
+      // Buttons stay disabled while the payment is being verified.
+      setIsSubmitting(true);
+      const outcome = await confirmCCAvenuePayment(
+        ccavenueOrderId,
+        ccavenueStatus,
+      );
+      if (outcome !== CCAVENUE_OUTCOME.PAID) {
+        setIsSubmitting(false);
         return;
       }
       finalizeAfterCCAvenue();
@@ -669,7 +679,15 @@ const GovEmployeeBookingPage = () => {
   const isNonRefundableRate =
     bookingData?.selectedRate?.nonRefundable === true ||
     bookingData?.selectedRate?.nonRefundable === "true";
+  // The refund words shown on this page. A multi-room booking is as refundable
+  // as its worst room. The booking flow still follows isNonRefundableRate.
+  const bookingRefundLabel = bookingData?.roomBreakdown?.length
+    ? worstLabel(bookingData.roomBreakdown.map((slot) => labelOfRate(slot)))
+    : labelOfRate(bookingData?.selectedRate);
   const cancellationDeadline = (() => {
+    // The date the room list showed, when the rate carries it.
+    const cutoff = parseSupplierDate(bookingData?.selectedRate?.refundTerms?.cutoff);
+    if (cutoff) return cutoff;
     const cinRaw = bookingData?.payload?.checkInDate;
     if (!cinRaw) return null;
     const cin = new Date(cinRaw);
@@ -680,18 +698,22 @@ const GovEmployeeBookingPage = () => {
   })();
   const isOutsideDeadline = (() => {
     if (!cancellationDeadline) return false;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return today > cancellationDeadline;
+    return uaeToday() > cancellationDeadline;
   })();
-  // Only Available + refundable rates whose deadline is still upcoming
-  // get the choice. Every other case skips the card and resolves to
+  // Policy popup: "From 9th Jun 2027, cancellation charges will be applied" —
+  // the day after cancellationDeadline, shown only where the confirm modal
+  // shows that deadline (not for a non-refundable rate).
+  const policyChargesFromLine = isNonRefundableRate
+    ? null
+    : chargesFromLine(cancellationDeadline);
+  // Only Available + refundable rates whose deadline is still upcoming, or
+  // that only cost part of the booking after it, get the choice. Every other case skips the card and resolves to
   // ReConfirmed automatically.
   const showVoucherChoice =
     !isOnRequestRate &&
     !isNonRefundableRate &&
     !!cancellationDeadline &&
-    !isOutsideDeadline;
+    (!isOutsideDeadline || bookingRefundLabel === REFUND_PARTIAL);
   // Resolved confirmationStatus that travels to the backend.
   //   • Non-refundable        → ReConfirmed
   //   • Deadline already past → ReConfirmed (force Voucher Now)
@@ -705,7 +727,7 @@ const GovEmployeeBookingPage = () => {
     // must never resolve to ReConfirmed at create.
     if (isOnRequestRate) return "Confirmed";
     if (isNonRefundableRate) return "ReConfirmed";
-    if (isOutsideDeadline) return "ReConfirmed";
+    if (isOutsideDeadline && bookingRefundLabel !== REFUND_PARTIAL) return "ReConfirmed";
     return bookingConfirmation === "Book Now & Voucher later"
       ? "Confirmed"
       : "ReConfirmed";
@@ -937,8 +959,8 @@ const GovEmployeeBookingPage = () => {
       starRating: hotelStaticData.starRating,
       checkInDate: payload.checkInDate,
       checkOutDate: payload.checkOutDate,
-      // Cancellation deadline = end of the check-in day (mirrors senior flow);
-      // shown on the confirm modal + the booking detail view.
+      // The service saves the date from the hotel's policy instead, whenever the
+      // policy has a charging row. This is only the fallback.
       deadlineDate: payload.checkInDate
         ? `${String(payload.checkInDate).slice(0, 10)}T23:59:59`
         : null,
@@ -1008,6 +1030,8 @@ const GovEmployeeBookingPage = () => {
   // ── Step 3: Confirm modal → POST + spinner ─────────────────────
   const confirmBooking = async () => {
     if (!pendingPayload) return;
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     setIsSubmitting(true);
     try {
       // ── Payment-gate pre-check (mirrors HotelBookingPage.confirmBooking) ──
@@ -1139,6 +1163,167 @@ const GovEmployeeBookingPage = () => {
     ? bookingData.roomBreakdown.reduce((s, r) => s + Number(r.rate || 0), 0)
     : Number(selectedRate.rate || 0) * (rooms.length || 1);
 
+  // ── Quotation PDF ─────────────────────────────────────────────────────
+  // Quotes what this page shows: the Booking Summary and Price Details in
+  // the display currency (like formatPrice). When the Gov discount applies,
+  // rooms are listed at the Standard Total with a discount line, so the
+  // lines add up to the New Total the page shows.
+  const buildGovEmployeeQuotationPayload = () => {
+    if (!selectedRate || !hotelStaticData || !payload) return null;
+    const cur = bookingData?.searchCtx?.currency || { code: "AED", factor: 1 };
+    const factor = Number(cur.factor) > 0 ? Number(cur.factor) : 1;
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const toDisplay = (aed) => round2((Number(aed) || 0) * factor);
+    const ci = new Date(payload.checkInDate);
+    const co = new Date(payload.checkOutDate);
+    const nights =
+      isNaN(ci.getTime()) || isNaN(co.getTime())
+        ? null
+        : Math.max(1, Math.round((co - ci) / 86400000));
+    const nightsText = nights ? `${nights} Night${nights === 1 ? "" : "s"}` : "";
+    const searchRooms = Array.isArray(payload.rooms) ? payload.rooms : [];
+    const roomCount = rooms.length || 1;
+    const describeGuests = (room) => {
+      if (!room) return "";
+      const adults = Number(room.adults) || 0;
+      const children = Number(room.children) || 0;
+      return `${adults} Adult${adults === 1 ? "" : "s"}${
+        children ? `, ${children} Child${children === 1 ? "" : "ren"}` : ""
+      }`;
+    };
+    const slotFor = (i) => bookingData.roomBreakdown?.[i] || selectedRate;
+    const discountApplies = !!activePromotion && totalBefore > totalAfter;
+    const promoText = activePromotion
+      ? `Gov Discount${
+          activePromotion.discountPercent ? ` ${activePromotion.discountPercent}%` : ""
+        }${activePromotion.discountAmount ? ` + ${activePromotion.discountAmount}` : ""}`
+      : "";
+
+    const breakdown = Array.isArray(bookingData.roomBreakdown)
+      ? bookingData.roomBreakdown
+      : [];
+    const priceItems = breakdown.length
+      ? breakdown.map((slot, i) => ({
+          description: `Room ${slot.roomNo ?? i + 1} - ${
+            slot.roomCategory || selectedRate.roomCategory || "Room"
+          }`,
+          details: [
+            slot.mealPlan || selectedRate.mealPlan,
+            describeGuests(searchRooms[i]),
+            nightsText,
+          ]
+            .filter(Boolean)
+            .join(", "),
+          amount: toDisplay(
+            discountApplies
+              ? Number(slot.rateBeforeDiscount || slot.rate || 0)
+              : Number(slot.rate || 0),
+          ),
+        }))
+      : [
+          {
+            description: selectedRate.roomCategory || "Accommodation",
+            details: [
+              selectedRate.mealPlan,
+              `${roomCount} Room${roomCount === 1 ? "" : "s"}`,
+              nightsText,
+            ]
+              .filter(Boolean)
+              .join(", "),
+            amount: toDisplay(discountApplies ? totalBefore : totalAfter),
+          },
+        ];
+    const totalAmount = toDisplay(totalAfter);
+    if (discountApplies) {
+      const linesSum = priceItems.reduce((s, item) => s + item.amount, 0);
+      priceItems.push({
+        description: "Gov Discount",
+        details: promoText,
+        amount: round2(totalAmount - linesSum),
+      });
+    }
+
+    const lead = rooms?.[leadIndex.roomIdx]?.guests?.[leadIndex.guestIdx];
+    const leadNames = [lead?.firstName, lead?.middleName, lead?.lastName]
+      .map((p) => (p ? String(p).trim() : ""))
+      .filter(Boolean);
+    const leadName = leadNames.length
+      ? [lead?.salutation ? String(lead.salutation).trim() : "", ...leadNames]
+          .filter(Boolean)
+          .join(" ")
+      : "";
+
+    const cancellationPolicy = [];
+    if (isNonRefundableRate) {
+      cancellationPolicy.push("Non-refundable rate.");
+    } else if (cancellationDeadline) {
+      cancellationPolicy.push(
+        `Cancellation deadline: ${cancellationDeadline.toLocaleDateString(
+          "en-GB",
+          { day: "2-digit", month: "short", year: "numeric" },
+        )}.`,
+      );
+    }
+
+    return {
+      bookingType: "GOV_EMPLOYEE",
+      agentId: Number(payload.agentId || bookingData?.searchCtx?.agentId) || null,
+      currency: cur.code || "AED",
+      serviceName: hotelStaticData.hotelName || selectedRate.hotelName || "",
+      serviceSubtitle: hotelStaticData.address || "",
+      customerName: leadName || null,
+      details: [
+        { label: "Check-in", value: formatDateTime(payload.checkInDate) },
+        { label: "Check-out", value: formatDateTime(payload.checkOutDate) },
+        { label: "Nights", value: nights ? String(nights) : "" },
+        { label: "Rooms", value: String(roomCount) },
+        {
+          label: "Guests",
+          value: searchRooms
+            .map((room, i) => `Room ${i + 1}: ${describeGuests(room)}`)
+            .join("\n"),
+        },
+        {
+          label: "Room",
+          value: searchRooms
+            .map(
+              (room, i) =>
+                `${searchRooms.length > 1 ? `Room ${i + 1}: ` : ""}${
+                  slotFor(i).roomCategory || "-"
+                }`,
+            )
+            .join("\n"),
+        },
+        {
+          label: "Meal Plan",
+          value: searchRooms
+            .map((room, i) => slotFor(i).mealPlan || "-")
+            .join("\n"),
+        },
+        {
+          label: "Star Rating",
+          value: hotelStaticData.starRating
+            ? `${hotelStaticData.starRating} Star`
+            : "",
+        },
+        { label: "Room Status", value: selectedRate.roomStatus || "Available" },
+        {
+          label: "Refund Status",
+          value:
+            selectedRate.nonRefundable !== undefined
+              ? isNonRefundableRate
+                ? "Non-Refundable"
+                : "Flexible"
+              : "",
+        },
+        { label: "Offer", value: promoText },
+      ],
+      priceItems,
+      totalAmount,
+      cancellationPolicy,
+    };
+  };
+
   return (
     <div className="min-vh-100 bg-light d-flex flex-column hotel-booking-container">
       <TopBar />
@@ -1219,8 +1404,17 @@ const GovEmployeeBookingPage = () => {
                             <Form.Label className="fw-semibold">
                               Government Employee Code *
                             </Form.Label>
+                            {/* Gov employee code free text (2026-12-04): the
+                                field stays the Government Employee Code and
+                                is required, but any code is taken as typed
+                                (the server no longer checks it against the
+                                registry). 60 characters is what the booking's
+                                gov_employee_code column holds. The hint is
+                                the code only again (user, 2026-12-04); the
+                                interim hint was "e.g. GOV-1001 or employee name". */}
                             <Form.Control
                               placeholder="e.g. GOV-1001"
+                              maxLength={60}
                               isInvalid={!!validationErrors.govEmployeeCode}
                               value={govEmployeeCode}
                               onChange={(e) => {
@@ -1371,7 +1565,7 @@ const GovEmployeeBookingPage = () => {
                                           month: "short",
                                           year: "numeric",
                                         },
-                                      )}, 02:00 PM (UAE)`
+                                      )}, 11:59 PM (UAE)`
                                     : null;
                                   return (
                                     <>
@@ -1637,19 +1831,7 @@ const GovEmployeeBookingPage = () => {
                               ⭐ {hotelStaticData.starRating} Star
                             </span>
                             {selectedRate?.nonRefundable !== undefined && (
-                              <Badge
-                                bg={
-                                  selectedRate.nonRefundable === true ||
-                                  selectedRate.nonRefundable === "true"
-                                    ? "danger"
-                                    : "success"
-                                }
-                              >
-                                {selectedRate.nonRefundable === true ||
-                                selectedRate.nonRefundable === "true"
-                                  ? "Non-Refundable"
-                                  : "Flexible"}
-                              </Badge>
+                              <RefundBadge label={bookingRefundLabel} />
                             )}
                             {activePromotion && (
                               <Badge
@@ -1791,6 +1973,10 @@ const GovEmployeeBookingPage = () => {
                       </Card.Body>
                     </Card>
 
+                    {/* Quotation — under the Price Details it quotes, above
+                        the booking decision and Confirm Booking. */}
+                    <QuotationPdfCard buildPayload={buildGovEmployeeQuotationPayload} />
+
                     {/* Voucher-choice card — mirrors HotelBookingPage.
                         Shown only when the rate is Available + refundable
                         AND the deadline hasn't passed. Non-refundable /
@@ -1905,6 +2091,13 @@ const GovEmployeeBookingPage = () => {
                         <h6 className="policy-section-title">
                           Cancellation Policy
                         </h6>
+                        {policyChargesFromLine && (
+                          <div className="policy-item">
+                            <div className="policy-text">
+                              {policyChargesFromLine}
+                            </div>
+                          </div>
+                        )}
                         {policyData?.policies?.cancellationPolicy?.length ? (
                           policyData.policies.cancellationPolicy.map(
                             (p, idx) => (
@@ -1915,11 +2108,11 @@ const GovEmployeeBookingPage = () => {
                               </div>
                             ),
                           )
-                        ) : (
+                        ) : !policyChargesFromLine ? (
                           <div className="policy-empty">
                             No cancellation policy specified.
                           </div>
-                        )}
+                        ) : null}
                       </section>
 
                       <section className="policy-section">
@@ -1969,7 +2162,7 @@ const GovEmployeeBookingPage = () => {
                           <div
                             className="terms-content"
                             dangerouslySetInnerHTML={{
-                              __html: termsAndConditions,
+                              __html: sanitizeRichHtml(termsAndConditions),
                             }}
                           />
                         ) : (
@@ -2145,7 +2338,7 @@ const GovEmployeeBookingPage = () => {
                                 className="badge bg-danger"
                                 style={{ fontSize: "0.7rem" }}
                               >
-                                Non-refundable
+                                {refundLabelText(REFUND_NON_REFUNDABLE)}
                               </span>
                             </p>
                             <p
@@ -2172,7 +2365,7 @@ const GovEmployeeBookingPage = () => {
                                       year: "numeric",
                                     },
                                   )}
-                                  , 02:00 PM (UAE)
+                                  , 11:59 PM (UAE)
                                 </span>
                                 {isOutsideDeadline ? (
                                   <span
@@ -2181,6 +2374,8 @@ const GovEmployeeBookingPage = () => {
                                   >
                                     Passed
                                   </span>
+                                ) : bookingRefundLabel !== REFUND_FLEXIBLE ? (
+                                  <RefundBadge label={bookingRefundLabel} className="ms-2" />
                                 ) : (
                                   <span
                                     className="badge bg-success ms-2"
