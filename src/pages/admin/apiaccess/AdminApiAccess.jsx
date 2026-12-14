@@ -130,6 +130,38 @@ const CREDENTIAL_SCHEMAS = {
     { key: "platform", label: "Platform ID (guide §11.6 — 7 for API)", type: "text" },
   ],
 
+  // Amadeus Web Services (SOAP) — the only FLIGHT supplier in the catalog.
+  //
+  // UNLIKE every other entry in this map, these keys are RECORD-KEEPING ONLY
+  // (decision of 14 Dec 2026). ATHARVA / IWTX / IWAY / GRN / GOGLOBAL are read
+  // back by their services through HotelApiCredentialsResolver; Amadeus is
+  // not — AmadeusProperties binds amadeus.api.* straight from
+  // application.properties and never consults the vault. Saving here does not
+  // change which Amadeus account the flight calls use. The modal says so on
+  // screen; keep that banner if you touch this.
+  // Labels mirror the wording on the Amadeus credential letter ("WSAP",
+  // "WBS User ID", "Clear Password", "List of offices", "Duty code") so ops
+  // can copy it across field by field without guessing which is which.
+  //
+  // The letter's "Base64 PWD" has no field on purpose: the security header
+  // uses PasswordDigest (SHA-1 over nonce + created + password), which needs
+  // the CLEAR password — see AmadeusSoapEnvelopeBuilder.passwordDigest. The
+  // Base64 form is only for the PasswordText scheme, which we never send, so
+  // a field for it would be one more secret stored and never read.
+  AMADEUS: [
+    { key: "endpointUrl", label: "Endpoint URL — node + WSAP (amadeus.api.endpoint-url)", type: "text" },
+    { key: "wsap", label: "WSAP — reference only; it is the last path segment of the URL above", type: "text" },
+    { key: "username", label: "WBS User ID (amadeus.api.username)", type: "text" },
+    { key: "password", label: "Clear Password (amadeus.api.password)", type: "password" },
+    { key: "officeId", label: "List of Offices / Office ID (amadeus.api.office-id)", type: "text" },
+    { key: "dutyCode", label: "Duty Code — blank = SU (AgentDutyCode)", type: "text" },
+    { key: "requestorType", label: "Requestor Type — blank = U (RequestorType)", type: "text" },
+    { key: "originator", label: "Originator — reference only; not sent in the SOAP header today", type: "text" },
+    { key: "marketIataCode", label: "Market IATA Code — optional, blank = office default", type: "text" },
+    { key: "defaultCurrency", label: "Default Currency (e.g. AED)", type: "text" },
+    { key: "defaultMarkupPercent", label: "Default Markup % (e.g. 2)", type: "text" },
+  ],
+
   // INHOUSE reads from the app's own DB — no external credentials to set.
   INHOUSE: [],
 };
@@ -576,6 +608,20 @@ function CredentialsModal({ row, initialEnv, onClose, onSaved }) {
         </Modal.Title>
       </Modal.Header>
       <Modal.Body>
+        {/* Amadeus stores here for reference only — the SOAP client still
+            authenticates from amadeus.api.* in application.properties. Say so
+            on screen rather than in a code comment: an admin who changes a
+            value here and sees "saved" would otherwise reasonably assume the
+            next flight search uses it. */}
+        {row.apiCode?.toUpperCase() === "AMADEUS" && (
+          <div className="alert alert-warning py-2 px-3 mb-3" role="alert">
+            <strong>Reference only.</strong> Flight calls authenticate from{" "}
+            <code>amadeus.api.*</code> in the backend configuration, not from
+            this form. Saving here records the credentials but does not change
+            which Amadeus account is used — update the server configuration as
+            well.
+          </div>
+        )}
         {loading ? (
           <div className="text-center py-4">
             <Spinner animation="border" size="sm" className="me-2" />

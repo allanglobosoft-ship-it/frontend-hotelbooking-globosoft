@@ -1,0 +1,72 @@
+/* Flight Search — page-scoped styles. Everything is under .fs-flight-card so
+   nothing here can leak into HotelSearch (which shares HotelSearch.css). */
+
+/* Uniform 42px control height, matching HotelSearch's selects/inputs. */
+.fs-flight-card .fs-control,
+.fs-flight-card .form-control {
+  height: 42px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+/* Journey type segmented toggle. */
+.fs-flight-card .fs-journey-toggle {
+  display: flex;
+  height: 42px;
+  border: 1px solid #dee2e6;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+}
+.fs-flight-card .fs-journey-btn {
+  flex: 1 1 0;
+  border: 0;
+  background: transparent;
+  color: #495057;
+  font-weight: 500;
+  font-size: 0.9rem;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+.fs-flight-card .fs-journey-btn + .fs-journey-btn {
+  border-left: 1px solid #dee2e6;
+}
+.fs-flight-card .fs-journey-btn:hover {
+  background: #fff0f3;
+}
+.fs-flight-card .fs-journey-btn.active {
+  background: var(--bs-primary);
+  color: #fff;
+}
+
+/* Swap button sits on the border between From and To. */
+.fs-flight-card .fs-route-from {
+  position: relative;
+}
+.fs-flight-card .fs-swap-btn {
+  position: absolute;
+  right: -28px;
+  bottom: 5px;
+  z-index: 2;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid #dee2e6;
+  background: #fff;
+  color: var(--bs-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.8rem;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+.fs-flight-card .fs-swap-btn:hover {
+  background: #fff0f3;
+}
+@media (max-width: 767.98px) {
+  .fs-flight-card .fs-swap-btn {
+    right: 8px;
+    bottom: -26px;
+    transform: rotate(90deg);
+  }
+}

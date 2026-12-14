@@ -97,7 +97,7 @@ const CountrySelect = ({
   return (
     <div style={{ position: "relative" }} ref={boxRef}>
       {label && (
-        <label style={{ display: "block", fontSize: 14, fontWeight: 500, marginBottom: 4 }}>
+        <label className="form-label fw-semibold text-dark">
           <FaGlobe style={{ marginRight: 4 }} /> {label}
         </label>
       )}

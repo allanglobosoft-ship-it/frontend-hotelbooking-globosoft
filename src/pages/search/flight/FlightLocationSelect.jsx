@@ -42,6 +42,7 @@ const FlightLocationSelect = ({
   icon,
   disabled = false,
   minChars = 2,
+  excludeCode,    // airport code to hide (the other end of the route)
 }) => {
   const currentDisplay = buildDisplay(value);
   const [input, setInput] = useState(currentDisplay);
@@ -95,7 +96,7 @@ const FlightLocationSelect = ({
         // Hard cap the rendered list at 50 rows so a runaway or misconfigured
         // response can never crash the tab. Real matches stay under this cap.
         const data = Array.isArray(res.data)
-          ? res.data.filter((s) => s.type !== "city").slice(0, 50)
+          ? res.data.filter((s) => s.type !== "city" && (!excludeCode || String(s.airportcode || "").toUpperCase() !== String(excludeCode).toUpperCase())).slice(0, 50)
           : [];
         setItems(data);
         setHighlight(0);
@@ -111,7 +112,7 @@ const FlightLocationSelect = ({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [input, open, minChars]);
+  }, [input, open, minChars, excludeCode]);
 
   const pick = (s) => {
     typingRef.current = false;
@@ -131,7 +132,7 @@ const FlightLocationSelect = ({
   return (
     <div style={{ position: "relative" }} ref={boxRef}>
       {label && (
-        <label style={{ display: "block", fontSize: 14, fontWeight: 500, marginBottom: 4 }}>
+        <label className="form-label fw-semibold text-dark">
           {icon || <FaPlaneDeparture style={{ marginRight: 4 }} />} {label}
         </label>
       )}

@@ -10,20 +10,21 @@ import {
 } from "react-bootstrap";
 import {
   FaPlaneDeparture,
-  FaPlaneArrival,
   FaSearch,
-  FaUsers,
   FaExchangeAlt,
+  FaTrash,
 } from "react-icons/fa";
 import { toast } from "react-hot-toast";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import AgentSelect from "../../../components/AgentSelect";
 import FlightLocationSelect from "./FlightLocationSelect";
 import CountrySelect from "./CountrySelect";
 import FlightResults from "./FlightResults";
 import "../../../styles/HotelSearch.css";
+import "./FlightSearch.css";
 
 // Fixed localStorage key used to hand the selected flight recommendation
 // from FlightSearch → FlightBestPriceCheck across the tab boundary. Kept
@@ -151,12 +152,29 @@ const FlightSearch = () => {
   const addLeg = () => setLegs((prev) => [...prev, emptyLeg()]);
   const removeLeg = (idx) => setLegs((prev) => prev.filter((_, i) => i !== idx));
 
+  // Round-trip: the user only fills the outbound route + a return date; the
+  // return leg is the outbound reversed.
+  const effectiveLegs =
+    journeyType === "2"
+      ? [
+          legs[0],
+          { fromLoc: legs[0]?.toLoc, toLoc: legs[0]?.fromLoc, departure: legs[1]?.departure || "" },
+        ]
+      : legs;
+
   const validate = () => {
     if (!legs.length) return "At least one route is required.";
-    for (let i = 0; i < legs.length; i++) {
-      const l = legs[i];
+    if (journeyType === "2") {
+      if (!legs[1]?.departure) return "Return date is required.";
+      if (legs[0]?.departure && legs[1].departure < legs[0].departure)
+        return "Return date cannot be before the departure date.";
+    }
+    for (let i = 0; i < effectiveLegs.length; i++) {
+      const l = effectiveLegs[i];
       if (!l.fromLoc?.airportcode) return `Please pick an origin (row ${i + 1}) from the suggestions.`;
       if (!l.toLoc?.airportcode) return `Please pick a destination (row ${i + 1}) from the suggestions.`;
+      if (l.fromLoc.airportcode.toUpperCase() === l.toLoc.airportcode.toUpperCase())
+        return `Origin and destination cannot be the same airport (row ${i + 1}).`;
       if (!l.departure) return `Departure date (row ${i + 1}) is required.`;
     }
     if (Number(adult) < 1) return "At least one adult is required.";
@@ -172,7 +190,7 @@ const FlightSearch = () => {
     }
 
     const payload = {
-      originDtls: legs.map((l) => ({
+      originDtls: effectiveLegs.map((l) => ({
         from: (l.fromLoc?.airportcode || "").toUpperCase(),
         to: (l.toLoc?.airportcode || "").toUpperCase(),
         departure: toDdMmYyyy(l.departure),
@@ -243,17 +261,15 @@ const FlightSearch = () => {
   })();
 
   return (
-    <div>
+    <div className="min-vh-100 bg-light d-flex flex-column">
       <TopBar />
-      <div style={{ display: "flex", minHeight: "calc(100vh - 60px)" }}>
+      {/* Page shell mirrors HotelSearch: flex-column page, sidebar + main,
+          `p-4 hs-page` gutters and the shared `bg-light` surface. The old
+          inline flex/padding/background gave this page a different gutter
+          and a grey that did not match the rest of New Booking. */}
+      <div className="d-flex flex-grow-1">
         <Sidebar />
-        <main style={{ flex: 1, padding: "24px", background: "#f7f8fa" }}>
-          <h4 style={{ marginBottom: 4 }}>
-            <FaPlaneDeparture style={{ marginRight: 8 }} /> Flight Search
-          </h4>
-          <p style={{ color: "#6b7280", marginBottom: 20 }}>
-            Search live flight availability powered by Amadeus.
-          </p>
+        <main className="flex-grow-1 p-4 hs-page">
 
           {/* ── Collapsed sticky search summary strip ──
               Shown once a search has completed. "Modify Search" re-expands
@@ -274,7 +290,7 @@ const FlightSearch = () => {
               </Button>
               <div className="hs-summary-chips">
                 <span className="hs-summary-chip hs-summary-chip-main">
-                  {legs
+                  {(journeyType === "2" ? legs.slice(0, 1) : legs)
                     .map((l) => `${legEndpointLabel(l.fromLoc)} → ${legEndpointLabel(l.toLoc)}`)
                     .join("  |  ")}
                 </span>
@@ -291,180 +307,262 @@ const FlightSearch = () => {
           )}
 
           {!collapseSearch && (
-          <Card className="mb-4">
-            <Card.Body>
+          <Card className="shadow-sm rounded-xl search-card-modern bg-white mb-4 fs-flight-card">
+            <Card.Body className="p-4">
+              <div className="mb-4 text-start d-flex justify-content-between align-items-start flex-wrap gap-2">
+                <div>
+                  <h2 className="fw-semibold text-primary mb-1 d-inline-flex align-items-center gap-2">
+                    <FaPlaneDeparture /> Flight Search
+                  </h2>
+                  <p className="text-muted mb-0">
+                    Search live flight availability powered by Amadeus.
+                  </p>
+                </div>
+                <AgentCreditBalance />
+              </div>
+
               <Form onSubmit={search}>
-                <Row className="g-3 align-items-end">
-                  <Col md={3}>
-                    <Form.Label>Journey Type</Form.Label>
-                    <Form.Select
-                      value={journeyType}
-                      onChange={(e) => onJourneyTypeChange(e.target.value)}
-                    >
-                      {JOURNEY_TYPES.map((o) => (
-                        <option key={o.value} value={o.value}>{o.label}</option>
-                      ))}
-                    </Form.Select>
+                {/* Row 1 — who & what: Agent / Nationality / Journey Type (4/4/4) */}
+                <Row className="g-4">
+                  <Col lg={4} md={6}>
+                    <Form.Group>
+                      <Form.Label className="fw-semibold text-dark">Agent</Form.Label>
+                      <AgentSelect
+                        agents={agents}
+                        value={agentId}
+                        onChange={(v) => setAgentId(v)}
+                        placeholder="Select agent"
+                      />
+                    </Form.Group>
                   </Col>
-                  <Col md={3}>
-                    <Form.Label>Class</Form.Label>
-                    <Form.Select
-                      value={classOfService}
-                      onChange={(e) => setClassOfService(e.target.value)}
-                    >
-                      {CABIN_OPTIONS.map((o) => (
-                        <option key={o.value} value={o.value}>{o.label}</option>
-                      ))}
-                    </Form.Select>
+                  <Col lg={4} md={6}>
+                    <Form.Group>
+                      <Form.Label className="fw-semibold text-dark">Nationality</Form.Label>
+                      <CountrySelect
+                        label={null}
+                        placeholder="Select nationality"
+                        value={nativeCountry}
+                        onChange={setNativeCountry}
+                      />
+                    </Form.Group>
                   </Col>
-                  <Col md={2}>
-                    <Form.Label><FaUsers style={{ marginRight: 4 }} /> Adults</Form.Label>
-                    <Form.Control
-                      type="number" min={1} max={9}
-                      value={adult}
-                      onChange={(e) => setAdult(e.target.value)}
-                    />
-                  </Col>
-                  <Col md={2}>
-                    <Form.Label>Children</Form.Label>
-                    <Form.Control
-                      type="number" min={0} max={9}
-                      value={children}
-                      onChange={(e) => setChildren(e.target.value)}
-                    />
-                  </Col>
-                  <Col md={2}>
-                    <Form.Label>Infants</Form.Label>
-                    <Form.Control
-                      type="number" min={0} max={9}
-                      value={infant}
-                      onChange={(e) => setInfant(e.target.value)}
-                    />
+                  <Col lg={4} md={6}>
+                    <Form.Group>
+                      <Form.Label className="fw-semibold text-dark">Journey Type</Form.Label>
+                      <div className="fs-journey-toggle" role="radiogroup">
+                        {JOURNEY_TYPES.map((o) => (
+                          <button
+                            key={o.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={journeyType === o.value}
+                            className={`fs-journey-btn${journeyType === o.value ? " active" : ""}`}
+                            onClick={() => onJourneyTypeChange(o.value)}
+                          >
+                            {o.label}
+                          </button>
+                        ))}
+                      </div>
+                    </Form.Group>
                   </Col>
                 </Row>
 
-                {legs.map((leg, idx) => (
-                  <Row className="g-3 align-items-end mt-2" key={idx}>
-                    <Col md={3}>
-                      <FlightLocationSelect
-                        label="Departure Airport"
-                        icon={<FaPlaneDeparture style={{ marginRight: 4 }} />}
-                        placeholder="City or airport (e.g. CDG, Paris)"
-                        value={leg.fromLoc}
-                        onChange={(s) => updateLeg(idx, "fromLoc", s)}
-                      />
+                {/* Row 2+ — routes. Round-trip shows one route + Return date. */}
+                {(journeyType === "2" ? legs.slice(0, 1) : legs).map((leg, idx) => (
+                  <Row className="g-4 mt-0 align-items-end" key={idx}>
+                    <Col lg={journeyType === "3" ? 4 : 3} md={6}>
+                      <Form.Group className="fs-route-from">
+                        <Form.Label className="fw-semibold text-dark">
+                          {journeyType === "3" ? `From (Flight ${idx + 1})` : "From"}
+                        </Form.Label>
+                        <FlightLocationSelect
+                          label={null}
+                          placeholder="City or airport (e.g. DXB, Dubai)"
+                          value={leg.fromLoc}
+                          excludeCode={leg.toLoc?.airportcode}
+                          onChange={(s) => updateLeg(idx, "fromLoc", s)}
+                        />
+                        <button
+                          type="button"
+                          className="fs-swap-btn"
+                          title="Swap origin and destination"
+                          onClick={() => swapLeg(idx)}
+                        >
+                          <FaExchangeAlt />
+                        </button>
+                      </Form.Group>
                     </Col>
-                    <Col md={1} className="text-center">
-                      <Button
-                        variant="light"
-                        title="Swap"
-                        style={{ marginBottom: 2 }}
-                        onClick={() => swapLeg(idx)}
-                        type="button"
-                      >
-                        <FaExchangeAlt />
-                      </Button>
+                    <Col lg={journeyType === "3" ? 4 : 3} md={6}>
+                      <Form.Group>
+                        <Form.Label className="fw-semibold text-dark">To</Form.Label>
+                        <FlightLocationSelect
+                          label={null}
+                          placeholder="City or airport (e.g. BOM, Mumbai)"
+                          value={leg.toLoc}
+                          excludeCode={leg.fromLoc?.airportcode}
+                          onChange={(s) => updateLeg(idx, "toLoc", s)}
+                        />
+                      </Form.Group>
                     </Col>
-                    <Col md={3}>
-                      <FlightLocationSelect
-                        label="Arrival Airport"
-                        icon={<FaPlaneArrival style={{ marginRight: 4 }} />}
-                        placeholder="City or airport (e.g. FRA, Frankfurt)"
-                        value={leg.toLoc}
-                        onChange={(s) => updateLeg(idx, "toLoc", s)}
-                      />
+                    <Col lg={3} md={6}>
+                      <Form.Group>
+                        <Form.Label className="fw-semibold text-dark">Departure Date</Form.Label>
+                        <Form.Control
+                          type="date"
+                          className="form-control-modern fs-control"
+                          value={leg.departure}
+                          min={
+                            (journeyType === "3" && idx > 0 && legs[idx - 1]?.departure) ||
+                            new Date().toISOString().slice(0, 10)
+                          }
+                          onChange={(e) => updateLeg(idx, "departure", e.target.value)}
+                        />
+                      </Form.Group>
                     </Col>
-                    <Col md={3}>
-                      <Form.Label>Departure</Form.Label>
-                      <Form.Control
-                        type="date"
-                        value={leg.departure}
-                        min={new Date().toISOString().slice(0, 10)}
-                        onChange={(e) => updateLeg(idx, "departure", e.target.value)}
-                      />
-                    </Col>
-                    <Col md={2} className="d-flex" style={{ gap: 8 }}>
-                      {canRemoveLeg && (
-                        <Button variant="outline-danger" size="sm" type="button"
-                          onClick={() => removeLeg(idx)}>
-                          Remove
-                        </Button>
-                      )}
-                    </Col>
+                    {journeyType === "3" ? (
+                      <Col lg={1} md={6} className="d-flex">
+                        {canRemoveLeg && (
+                          <Button
+                            variant="outline-danger"
+                            type="button"
+                            className="fs-control w-100"
+                            title="Remove this flight"
+                            onClick={() => removeLeg(idx)}
+                          >
+                            <FaTrash />
+                          </Button>
+                        )}
+                      </Col>
+                    ) : (
+                      <Col lg={3} md={6}>
+                        <Form.Group>
+                          <Form.Label className="fw-semibold text-dark">
+                            Return Date
+                            {journeyType === "1" && (
+                              <span className="text-muted small fw-normal"> (round-trip only)</span>
+                            )}
+                          </Form.Label>
+                          <Form.Control
+                            type="date"
+                            className="form-control-modern fs-control"
+                            value={journeyType === "2" ? legs[1]?.departure || "" : ""}
+                            min={leg.departure || new Date().toISOString().slice(0, 10)}
+                            onFocus={() => {
+                              if (journeyType === "1") onJourneyTypeChange("2");
+                            }}
+                            onChange={(e) => {
+                              if (journeyType !== "2") onJourneyTypeChange("2");
+                              setLegs((prev) => {
+                                const next = [...prev];
+                                next[1] = { ...(next[1] || emptyLeg()), departure: e.target.value };
+                                return next;
+                              });
+                            }}
+                          />
+                        </Form.Group>
+                      </Col>
+                    )}
                   </Row>
                 ))}
 
                 {showAddLeg && (
-                  <div className="mt-2">
-                    <Button variant="outline-primary" size="sm" type="button" onClick={addLeg}>
-                      + Add another leg
+                  <div className="mt-3">
+                    <Button
+                      variant="outline-primary"
+                      size="sm"
+                      type="button"
+                      onClick={addLeg}
+                      disabled={legs.length >= 6}
+                    >
+                      + Add another flight
                     </Button>
                   </div>
                 )}
 
-                <Row className="g-3 mt-3">
-                  <Col md={4}>
-                    <Form.Label>Search Agent</Form.Label>
-                    <AgentSelect
-                      agents={agents}
-                      value={agentId}
-                      onChange={(v) => setAgentId(v)}
-                      placeholder="SELECT"
-                    />
+                {/* Row 3 — cabin, passengers, stops (3/2/2/2/3) */}
+                <Row className="g-4 mt-0">
+                  <Col lg={3} md={6}>
+                    <Form.Group>
+                      <Form.Label className="fw-semibold text-dark">Class</Form.Label>
+                      <Form.Select
+                        className="form-control-modern fs-control"
+                        value={classOfService}
+                        onChange={(e) => setClassOfService(e.target.value)}
+                      >
+                        {CABIN_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>{o.label}</option>
+                        ))}
+                      </Form.Select>
+                    </Form.Group>
                   </Col>
-                  <Col md={4}>
-                    <CountrySelect
-                      label="Native Country of Guest"
-                      placeholder="SELECT"
-                      value={nativeCountry}
-                      onChange={setNativeCountry}
-                    />
+                  <Col lg={2} md={4} xs={4}>
+                    <Form.Group>
+                      <Form.Label className="fw-semibold text-dark">
+                        Adults <span className="text-muted small fw-normal">(12+)</span>
+                      </Form.Label>
+                      <Form.Control
+                        type="number" min={1} max={9}
+                        className="form-control-modern fs-control"
+                        value={adult}
+                        onChange={(e) => setAdult(e.target.value)}
+                      />
+                    </Form.Group>
                   </Col>
-                  <Col md={4}>
-                    <Form.Label>Flight Preferred</Form.Label>
-                    <div className="d-flex" style={{ gap: 16, paddingTop: 6 }}>
-                      {FLIGHT_PREFERRED.map((o) => (
-                        <Form.Check
-                          key={o.value}
-                          type="radio"
-                          id={`flight-pref-${o.value}`}
-                          name="flightPreferred"
-                          label={o.label}
-                          value={o.value}
-                          checked={flightType === o.value}
-                          onChange={(e) => setFlightType(e.target.value)}
-                        />
-                      ))}
-                    </div>
+                  <Col lg={2} md={4} xs={4}>
+                    <Form.Group>
+                      <Form.Label className="fw-semibold text-dark">
+                        Children <span className="text-muted small fw-normal">(2–11)</span>
+                      </Form.Label>
+                      <Form.Control
+                        type="number" min={0} max={9}
+                        className="form-control-modern fs-control"
+                        value={children}
+                        onChange={(e) => setChildren(e.target.value)}
+                      />
+                    </Form.Group>
+                  </Col>
+                  <Col lg={2} md={4} xs={4}>
+                    <Form.Group>
+                      <Form.Label className="fw-semibold text-dark">
+                        Infants <span className="text-muted small fw-normal">(&lt;2)</span>
+                      </Form.Label>
+                      <Form.Control
+                        type="number" min={0} max={Number(adult) || 1}
+                        className="form-control-modern fs-control"
+                        value={infant}
+                        onChange={(e) => setInfant(e.target.value)}
+                      />
+                    </Form.Group>
+                  </Col>
+                  <Col lg={3} md={12}>
+                    <Form.Group>
+                      <Form.Label className="fw-semibold text-dark">Stops</Form.Label>
+                      <Form.Select
+                        className="form-control-modern fs-control"
+                        value={flightType}
+                        onChange={(e) => setFlightType(e.target.value)}
+                      >
+                        <option value="">Any</option>
+                        {FLIGHT_PREFERRED.map((o) => (
+                          <option key={o.value} value={o.value}>{o.label}</option>
+                        ))}
+                      </Form.Select>
+                    </Form.Group>
                   </Col>
                 </Row>
 
-                <Row className="g-3 mt-3">
-                  <Col className="d-flex justify-content-center">
+                <Row className="mt-4">
+                  <Col className="d-flex justify-content-center gap-3">
                     <Button
                       type="submit"
-                      size="lg"
+                      className="btn-search-modern"
                       disabled={loading}
-                      style={{
-                        background: "linear-gradient(135deg, #EC0B43 0%, #C90939 100%)",
-                        border: "none",
-                        borderRadius: 50,
-                        padding: "14px 40px",
-                        fontSize: "1.05rem",
-                        fontWeight: 600,
-                        letterSpacing: "0.02em",
-                        color: "#fff",
-                        boxShadow: "0 4px 15px rgba(236, 11, 67, 0.3)",
-                      }}
+                      size="lg"
                     >
                       {loading ? (
                         <>
-                          <Spinner
-                            animation="border"
-                            size="sm"
-                            className="me-2"
-                          />
-                          Searching…
+                          <Spinner animation="border" size="sm" className="me-2" />
+                          Searching...
                         </>
                       ) : (
                         <>

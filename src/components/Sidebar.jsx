@@ -48,6 +48,17 @@ export default function Sidebar() {
    */
   const [hiddenCodes, setHiddenCodes] = useState(() => new Set());
   /**
+   * Upstream suppliers that are switched OFF for this user's company, as a
+   * Set of upper-case api_codes. Drives menu entries that only make sense
+   * when their supplier is enabled — see `requiresSupplier` below.
+   *
+   * Starts empty and stays empty on error, so the menu is fail-open exactly
+   * like hiddenCodes: a network hiccup can never hide a booking flow the
+   * agent is entitled to. The backend endpoints are gated independently, so
+   * a stale "visible" here only costs the agent a clear 403 message.
+   */
+  const [disabledSuppliers, setDisabledSuppliers] = useState(() => new Set());
+  /**
    * Combined count of PENDING hotel + agent self-registration requests.
    * Shown as a red pill next to the Approvals menu label so admins see
    * there's queue work without opening the menu. Only admins fetch it.
@@ -190,6 +201,41 @@ export default function Sidebar() {
         setHiddenCodes(new Set(codes));
       } catch (_) {
         if (!cancelled) setHiddenCodes(new Set());
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentRole]);
+
+  // Which upstream suppliers are switched off for this user's company.
+  // Only Amadeus is consulted today (the Flight flow); the state is a Set
+  // so another supplier-backed menu entry just adds a fetch here.
+  //
+  // Re-runs on role change because the gate resolves the company from the
+  // JWT subject, and switching roles on /select-userRole can change it.
+  // Fail-open: any error leaves the set empty, so the menu stays as-is.
+  useEffect(() => {
+    // Only the roles that can see New Booking need to ask — staff,
+    // extranet and restaurant_extranet never render a supplier-backed entry.
+    if (!currentRole || !["admin", "agent", "super_admin"].includes(currentRole)) {
+      setDisabledSuppliers(new Set());
+      return undefined;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await axiosInstance.get("/api/amadeus/access");
+        if (cancelled) return;
+        const code = (res?.data?.supplier || "AMADEUS").toUpperCase();
+        setDisabledSuppliers((prev) => {
+          const next = new Set(prev);
+          if (res?.data?.enabled === false) next.add(code);
+          else next.delete(code);
+          return next;
+        });
+      } catch (_) {
+        if (!cancelled) setDisabledSuppliers(new Set());
       }
     })();
     return () => {
@@ -537,10 +583,15 @@ export default function Sidebar() {
           to: "/new-booking/religious",
         },
 
-         // Flight flow
+         // Flight flow — Amadeus is the only supplier behind it, so the
+         // entry is hidden outright when super_admin has not enabled the
+         // AMADEUS supplier for this company on the API Access screen.
+         // Without this the agent would see Flight, run a search and only
+         // then meet a 403 from /api/amadeus/search.
         {
           label: "Flight",
           to: "/new-booking/flight",
+          requiresSupplier: "AMADEUS",
         },
       ],
     },
@@ -858,6 +909,13 @@ export default function Sidebar() {
     // eligible for hiding; sub-menu leaves without a code stay visible
     // as before (they're gated only by their parent's visibility today).
     if (entry.code && hiddenCodes.has(entry.code)) return false;
+    // Supplier-backed entries (today: New Booking → Flight, which only
+    // Amadeus serves) disappear when super_admin has switched that supplier
+    // off for the company, so the menu matches what the API would allow.
+    if (entry.requiresSupplier
+        && disabledSuppliers.has(entry.requiresSupplier.toUpperCase())) {
+      return false;
+    }
     if (!entry.roles) return true;
     if (Array.isArray(entry.excludeRoles) && entry.excludeRoles.includes(currentRole)) return false;
     if (entry.roles.includes(currentRole)) return true;
