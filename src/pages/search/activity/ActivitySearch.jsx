@@ -25,6 +25,7 @@ import AdvertisementCarousel from "../../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import { sanitizeRichHtml } from "../../../utils/safeHtml";
 import { isAgentLogin } from "../../../utils/supplierDisplay";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 
 function LazyImage({ src, alt, className }) {
   const containerRef = useRef(null);
@@ -158,6 +159,10 @@ const ActivitySearch = () => {
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one, never with an agent another login left in storage.
+  const isSupplier = isSupplierLogin();
 
   // Try to use state from previous page if available
   const searchCriteria = location.state || {};
@@ -305,7 +310,7 @@ const ActivitySearch = () => {
   };
 
   useEffect(() => {
-    loadAgents();
+    if (!isSupplier) loadAgents();
   }, []);
 
   // Fetch the selected agent's available credit balance for the
@@ -518,7 +523,7 @@ const ActivitySearch = () => {
     // surfaces its inline message at once (not one toast per field).
     const errs = {};
     if (!nationality) errs.nationality = "Nationality is required.";
-    if (!isAgentRole && !agent) errs.agent = "Agent is required.";
+    if (!isAgentRole && !isSupplier && !agent) errs.agent = "Agent is required.";
     if (!destinations || destinations.length === 0)
       errs.destinations = "Select at least one destination.";
     if (!tourDate) errs.tourDate = "Tour date is required.";
@@ -558,7 +563,9 @@ const ActivitySearch = () => {
     setTourResults([]);
 
     try {
-      const agentId = (agent && String(agent))
+      const agentId = isSupplier
+        ? ""
+        : (agent && String(agent))
                    || sessionStorage.getItem("makeYourOwnPackageAgentId")
                    || localStorage.getItem("makeYourOwnPackageAgentId")
                    || "1";
@@ -942,7 +949,7 @@ const ActivitySearch = () => {
     {/* 🔷 Row 1 — Nationality + Destinations (both required). */}
     <Row className="g-3 mb-3">
 
-       {!isAgentRole && (
+       {!isAgentRole && !isSupplier && (
       <Col md={4}>
         <Form.Label className="fw-semibold">
           Agent <span className="text-danger">*</span>
@@ -1536,7 +1543,7 @@ const ActivitySearch = () => {
                                       dangerouslySetInnerHTML={{
                                         __html: sanitizeRichHtml(
                                           activity.activityDetails.substring(0, 220) +
-                                          (activity.activityDetails.length > 220 ? "…" : ""),
+                                            (activity.activityDetails.length > 220 ? "…" : ""),
                                         ),
                                       }}
                                     />

@@ -47,7 +47,7 @@ export default function PartnerRouteGuard({ children, role }) {
       : <Navigate to={dashboard} replace />;
   }
 
-  if (isPathAllowedForPartner(location.pathname, access.approvedCodes)) {
+  if (isPathAllowedForPartner(location.pathname, access.approvedCodes, role)) {
     return children;
   }
   return (

@@ -154,3 +154,57 @@ test("an API refusal is shown instead of the list", async () => {
 
   expect(container.textContent).toContain("Only Globosoft staff can review refunds.");
 });
+
+test("the Cancellation Charges button, next to Resolved, swaps the list for the cancellation charges screen", async () => {
+  const chargeRow = {
+    bookingId: 480,
+    bookingCode: "GLBIN480",
+    hotelName: "Palm Hotel",
+    inhouse: true,
+    agentName: "Desert Travels",
+    cancelledAt: "2026-12-01T10:00:00",
+    refundStatus: "Non-Refundable",
+    bookingAmount: 55,
+    currentCharge: 10,
+    currentRefund: 45,
+    adjustmentCount: 2,
+  };
+  axiosInstance.get.mockImplementation((url) =>
+    Promise.resolve(
+      url === "/api/refund-review"
+        ? { data: { items: [cardItem], pendingCount: 1, overdueCount: 1 } }
+        : { data: { items: [chargeRow], totalElements: 1, totalPages: 1 } },
+    ),
+  );
+
+  await render();
+
+  const tabs = Array.from(container.querySelectorAll(".btn-group button")).map((b) =>
+    b.textContent.trim(),
+  );
+  expect(tabs).toEqual(["Pending", "Resolved", "Cancellation Charges", "All"]);
+
+  await act(async () => {
+    button("Cancellation Charges", container).click();
+  });
+  await flush();
+
+  expect(axiosInstance.get).toHaveBeenCalledWith("/api/finance/cancellation-charges", {
+    params: { page: 0, size: 20 },
+  });
+  // The refund review list is not fetched again while the screen is open.
+  expect(axiosInstance.get).toHaveBeenCalledTimes(2);
+  expect(container.textContent).toContain("GLBIN480");
+  expect(container.textContent).not.toContain("GLB123");
+
+  await act(async () => {
+    button("Pending", container).click();
+  });
+  await flush();
+
+  expect(axiosInstance.get).toHaveBeenLastCalledWith("/api/refund-review", {
+    params: { status: "PENDING" },
+  });
+  expect(container.textContent).toContain("GLB123");
+  expect(container.textContent).not.toContain("GLBIN480");
+});

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo, useCallback } from "react";
+import React, { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Container,
@@ -13,18 +13,27 @@ import {
   Spinner,
   Pagination,
 } from "react-bootstrap";
-import { FaSearch, FaEye, FaInbox, FaUser, FaExclamationCircle } from "react-icons/fa";
+import { FaSearch, FaEye, FaInbox, FaUser, FaExclamationCircle, FaFileExcel, FaUndo } from "react-icons/fa";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
 import toast from "react-hot-toast";
 import RoomCountSummary from "../../components/RoomCountSummary";
+import AllBookingsExportModal from "./AllBookingsExportModal";
+import Agent from "../../components/filters/Agent";
+import Supplier from "../../components/filters/Supplier";
+import DestinationCity from "../../components/filters/DestinationCity";
+import { downloadXlsx } from "../../utils/xlsxFile";
+import useHiddenMenuCodes, { resolveMenuRole } from "../../hooks/useHiddenMenuCodes";
 import "../../styles/HotelBookingListModern.css";
+import "../../styles/AllBookingsList.css";
 
 // Unified "All Bookings" list — reads GET /api/unified-bookings/list, a
 // new, standalone, read-only endpoint that combines Hotel, 24 Hour,
-// Last Minute, Long Stay, Day Stay, Government Employee, Student,
-// Senior Citizen and Offline bookings into one list. This page is intentionally
+// Last Minute, Religious, Long Stay, Day Stay, Government Employee, Student,
+// Senior Citizen, Package Booking, Build Your Own Package and Offline
+// bookings into one list (Religious / Package Booking / Build Your Own
+// Package added 2026-12-04 — All Bookings complete list). This page is intentionally
 // built to look and behave exactly like HotelBookingList.jsx (same
 // shell, header, filters card, table, pagination, status colouring,
 // styling) — the ONLY functional addition is the Booking Type dropdown
@@ -48,57 +57,75 @@ import "../../styles/HotelBookingListModern.css";
 //     be unusable.
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 const SEARCH_ALL_PAGE_SIZE = 10000;
+// The Excel download reads every booking of the chosen dates in one go, which
+// can take longer than the shared 30-second request timeout.
+const EXPORT_TIMEOUT_MS = 180000;
 
-// Column widths in px (table-layout: fixed). The columns are sized so
-// every value has breathing room — dates, codes and status labels stay
-// on one line — and the table's minWidth is their sum (see tableMinWidth).
-// When the viewport is narrower than that, the wrapper scrolls
-// horizontally (visible scrollbar, sticky Action column) instead of
-// squashing all 16 admin columns into the screen width.
+// Widths are proportional hints for the browser (table-layout: fixed +
+// width: 100% below). The layout fits inside the viewport without any
+// horizontal scroll:
+//   * Headers use whiteSpace: normal (see thStyle) so full multi-word
+//     labels wrap onto two lines instead of getting truncated to
+//     "AGENT N...".
+//   * Row cells use whiteSpace: nowrap so dates and short values stay
+//     on one line; anything longer than its column truncates with
+//     ellipsis AND carries a title tooltip so hovering reveals the
+//     full string. Hotel column explicitly re-enables wrapping so its
+//     name + type badge can stack.
+// Sum kept ~1250px so all 16 admin columns land inside the viewport
+// content area without a horizontal scrollbar. Multi-word cell values
+// still wrap (see baseCellStyle) so nothing gets truncated.
 const COLUMN_WIDTHS = {
-  sn: 44,
-  agentName: 110,     // admin-only
-  supplier: 110,      // admin-only (whitelabel invariant — agents never see this)
-  booker: 150,        // was Customer Name — header now reads "Pax Name"
-  pax: 50,            // total pax
-  rsvnRef: 110,       // was Booking Code
-  confirmationNumber: 100, // header now reads "Hotel Conf"
-  bookDate: 100,
-  hotel: 220,         // hotel name + booking-type badge
-  bookedBy: 120,      // "Booker" column — operator who created the booking (Hotel only)
-  checkIn: 100,
-  checkOut: 100,
-  noOfRooms: 105,    // total rooms + per-room-type breakdown
-  deadlineDate: 105,
-  paymentMode: 130,
-  paymentStatus: 125,
-  status: 125,        // was Notification — NotificationCell content unchanged
-  action: 64,
-};
-const ADMIN_ONLY_COLUMNS = ["agentName", "supplier"];
-
-// Action column stays pinned to the right edge while the table scrolls
-// horizontally, so the View icon is always reachable. background
-// "inherit" picks up the row's zebra / hover colour from the <tr>.
-const stickyActionStyle = {
-  position: "sticky",
-  right: 0,
-  zIndex: 1,
-  boxShadow: "-3px 0 5px -2px rgba(0,0,0,0.12)",
+  sn: "34px",
+  agentName: "82px",  // admin-only
+  supplier: "72px",   // admin-only (whitelabel invariant — agents never see this)
+  booker: "100px",    // was Customer Name — header now reads "Pax Name"
+  pax: "38px",        // total pax
+  rsvnRef: "90px",    // was Booking Code
+  confirmationNumber: "80px", // header now reads "Hotel Conf"
+  bookDate: "75px",
+  hotel: "130px",     // hotel name + booking-type badge
+  bookedBy: "90px",   // "Booker" column — operator who created the booking (Hotel only)
+  checkIn: "72px",
+  checkOut: "72px",
+  noOfRooms: "95px",  // total rooms + per-room-type breakdown
+  deadlineDate: "80px",
+  paymentMode: "95px",
+  paymentStatus: "90px",
+  status: "90px",     // was Notification — NotificationCell content unchanged
+  action: "50px",
 };
 
+// menuCode: the type's own entry under Booking List in the sidebar
+// (Sidebar.jsx "bl_*" codes). When super_admin unticks that entry for a role
+// in Masters → Assign Menu, the type is left out of this page too — its rows
+// and its option here (hidden booking types in All Bookings, 2026-12-04).
+// Keep in sync with MENU_CODE_BY_TYPE in UnifiedBookingListServiceImpl.
 const BOOKING_TYPE_OPTIONS = [
   { value: "all", label: "All" },
-  { value: "Hotel", label: "Hotel" },
-  { value: "24 Hours", label: "24 Hours" },
-  { value: "Last Minute", label: "Last Minute" },
-  { value: "Long Stay", label: "Long Stay" },
-  { value: "Day Stay", label: "Day Stay" },
-  { value: "Government Employee", label: "Government Employee" },
-  { value: "Student", label: "Student" },
-  { value: "Senior Citizen", label: "Senior Citizen" },
-  { value: "Offline", label: "Offline" },
+  { value: "Hotel", label: "Hotel", menuCode: "bl_hotel" },
+  { value: "24 Hours", label: "24 Hours", menuCode: "bl_24hr" },
+  { value: "Last Minute", label: "Last Minute", menuCode: "bl_last_minute" },
+  { value: "Long Stay", label: "Long Stay", menuCode: "bl_long_stay" },
+  { value: "Day Stay", label: "Day Stay", menuCode: "bl_day_stay" },
+  { value: "Government Employee", label: "Government Employee", menuCode: "bl_gov" },
+  { value: "Student", label: "Student", menuCode: "bl_student" },
+  { value: "Senior Citizen", label: "Senior Citizen", menuCode: "bl_senior_citizen" },
+  // All Bookings complete list (2026-12-04): the three booking types the
+  // list used to leave out. Values match bookingType from the API.
+  { value: "Religious", label: "Religious", menuCode: "bl_religious" },
+  { value: "Package Booking", label: "Package Booking", menuCode: "bl_package" },
+  { value: "Build Your Own Package", label: "Build Your Own Package", menuCode: "bl_byop" },
+  { value: "Offline", label: "Offline", menuCode: "bl_offline" },
 ];
+
+// Booking types whose sidebar entry is in the hidden-menu set.
+const hiddenBookingTypesFor = (hiddenMenuCodes) =>
+  new Set(
+    BOOKING_TYPE_OPTIONS
+      .filter((opt) => opt.menuCode && hiddenMenuCodes.has(opt.menuCode))
+      .map((opt) => opt.value),
+  );
 
 // Same badge palette idea as the reference page's "24H" badge — one
 // subtle color per type so a mixed "All" view stays scannable.
@@ -111,6 +138,11 @@ const TYPE_BADGE_CLASS = {
   "Government Employee": "bg-secondary-subtle text-secondary border border-secondary-subtle",
   "Student": "bg-dark-subtle text-dark border border-dark-subtle",
   "Senior Citizen": "bg-secondary-subtle text-secondary border border-secondary-subtle",
+  // All Bookings complete list (2026-12-04) — dark text on a tint, so none
+  // reads the same as the badges above.
+  "Religious": "bg-success-subtle text-dark border border-success-subtle",
+  "Package Booking": "bg-warning-subtle text-dark border border-warning-subtle",
+  "Build Your Own Package": "bg-primary-subtle text-dark border border-primary-subtle",
   "Offline": "bg-light text-dark border border-dark-subtle",
 };
 
@@ -202,9 +234,12 @@ const getPaymentStatusLabel = (booking) => {
     // payment-pending either way, so both states resolve the same here.
     return "Payment Pending";
   }
-  // Long Stay stamps On Request directly as its status (rather than
-  // Confirmed + roomStatus "On Request") — money not collected yet either.
-  if (effective === "onrequest") return "Payment Pending";
+  // Long Stay / Build Your Own Package report On Request as their status
+  // itself (not Confirmed + an On Request room) — the money is not collected
+  // yet, the same as the Long Stay list says (2026-12-04).
+  if (effective === "onrequest" || effective === "on_request") {
+    return "Payment Pending";
+  }
 
   return "-";
 };
@@ -229,6 +264,221 @@ const toIsoDay = (dateString) => {
   return String(dateString).split("T")[0].trim();
 };
 
+// ── "Booking Details" filters (2026-12-08) ──────────────────────────────
+// The filters of the reference search screen, in its order. Service Date
+// (the Check In column) and Booking Date (the Book Date column) took over
+// the page's old single-day Check-in Date picker and Month/Year Time Period.
+// All Services is not repeated: the Booking Type filter below covers it.
+// They are applied with the Search button and, like Booking Type, filter the
+// fetched rows here — except Agent and Booking Date, which the server
+// applies (?agentId=, ?fromDate=&toDate=). Each date / text is read from the
+// same field the table shows where there is one; a booking type that does
+// not record a value (e.g. no reconfirm date on Senior Citizen) is left out
+// while that filter is used.
+const STATUS_GROUPS = [
+  { key: "request", label: "Request", title: "On Request, Requested, Not Confirmed, Pending" },
+  { key: "confirmed", label: "Confirmed", title: "Confirmed, ReConfirmed, Completed, Invoiced" },
+  { key: "cancelled", label: "Cancelled", title: "Cancelled bookings" },
+  { key: "rejected", label: "Rejected", title: "Sold Out, Failed" },
+];
+const ALL_STATUS_KEYS = STATUS_GROUPS.map((group) => group.key);
+
+// field: the row's date the range is checked against. server: also sent to
+// the list endpoint, which narrows the bookings before paging.
+const DATE_RANGE_FILTERS = [
+  { from: "serviceDateFrom", to: "serviceDateTo", field: "checkInDate", label: "Service Date", hint: "Check-in date — the Check In column" },
+  { from: "bookingDateFrom", to: "bookingDateTo", field: "bookingDate", label: "Booking Date", hint: "Date the booking was made — the Book Date column", server: true },
+  { from: "deadlineDateFrom", to: "deadlineDateTo", field: "deadlineDate", label: "Cancellation Deadline Date" },
+  { from: "reconfirmDateFrom", to: "reconfirmDateTo", field: "reconfirmedDate", label: "Reconfirm Date" },
+  { from: "cancelDateFrom", to: "cancelDateTo", field: "cancelledDate", label: "Cancel Date" },
+];
+
+const INITIAL_DETAIL_FILTERS = {
+  serviceDateFrom: "",
+  serviceDateTo: "",
+  bookingDateFrom: "", // sent to the server as fromDate
+  bookingDateTo: "", // sent to the server as toDate
+  deadlineDateFrom: "",
+  deadlineDateTo: "",
+  reconfirmDateFrom: "",
+  reconfirmDateTo: "",
+  cancelDateFrom: "",
+  cancelDateTo: "",
+  bookingReference: "",
+  supplierReference: "", // admin only
+  city: "",
+  guestName: "",
+  serviceName: "",
+  branch: "",
+  agentId: "", // admin only — sent to the server
+  supplierId: "", // admin only — the Supplier dropdown's value
+  supplierCode: "", // its supplier code ("IWTX"), compared with supplierCodes
+  statuses: ALL_STATUS_KEYS,
+};
+
+const TEXT_FILTER_LABELS = [
+  ["bookingReference", "Booking Reference"],
+  ["supplierReference", "Supplier Reference No."],
+  ["city", "City"],
+  ["guestName", "Guest Name"],
+  ["serviceName", "Service Name"],
+  ["branch", "Branch"],
+];
+
+// The day of a date/time field ("2026-12-08T10:15:00" → "2026-12-08") within
+// From–To, both days included; an empty bound is open. A booking without the
+// date never matches a range that is in use.
+const inDayRange = (value, from, to) => {
+  if (!from && !to) return true;
+  const day = toIsoDay(value);
+  if (!day) return false;
+  if (from && day < from) return false;
+  if (to && day > to) return false;
+  return true;
+};
+
+const includesText = (values, needle) => {
+  const wanted = String(needle || "").trim().toLowerCase();
+  if (!wanted) return true;
+  return values.some((value) => String(value ?? "").toLowerCase().includes(wanted));
+};
+
+const isStatusFilterActive = (statuses) =>
+  Array.isArray(statuses) && ALL_STATUS_KEYS.some((key) => !statuses.includes(key));
+
+// Status group of a row, read from the Status column's own label
+// (resolveStatus), so the filter follows what the column shows; a row
+// flagged cancelled counts as Cancelled whatever its label, as in the report
+// Status filter. A label outside the four groups ("-", an unknown status)
+// matches only while every box is ticked.
+const statusGroupOf = (booking) => {
+  if (booking?.cancelled === true) return "cancelled";
+  const { kind, label } = resolveStatus(booking);
+  if (kind === "onRequestPending" || kind === "notConfirmed") return "request";
+  if (kind === "confirmed" || kind === "reconfirmed") return "confirmed";
+  const segments = String(label || "")
+    .split("/")
+    .map((seg) => seg.replace(/\s+/g, "").toLowerCase())
+    .filter(Boolean);
+  const latest = segments[segments.length - 1] || "";
+  if (latest === "cancelled" || latest === "canceled") return "cancelled";
+  if (["onrequest", "on_request", "requested", "request", "pending", "notconfirmed"].includes(latest)) return "request";
+  if (["confirmed", "reconfirmed", "completed", "invoiced"].includes(latest)) return "confirmed";
+  if (["soldout", "sold_out", "failed", "rejected", "declined"].includes(latest)) return "rejected";
+  return null;
+};
+
+// Filters applied on this page (all but Agent and Booking Date, which the
+// server applies).
+const hasClientDetailFilters = (details) =>
+  Boolean(details) &&
+  (DATE_RANGE_FILTERS.some(({ from, to, server }) => !server && (details[from] || details[to])) ||
+    TEXT_FILTER_LABELS.some(([key]) => String(details[key] || "").trim()) ||
+    Boolean(details.supplierCode) ||
+    isStatusFilterActive(details.statuses));
+
+const matchesDetailFilters = (booking, details) => {
+  if (!details) return true;
+  for (const { from, to, field } of DATE_RANGE_FILTERS) {
+    if (!inDayRange(booking[field], details[from], details[to])) return false;
+  }
+  if (!includesText([booking.bookingCode, booking.referenceNumber], details.bookingReference)) return false;
+  if (!includesText([booking.supplierReference], details.supplierReference)) return false;
+  // Long Stay / Day Stay / Package carry a city name; the other types are
+  // matched on the hotel address, as the report City filter does.
+  if (!includesText([booking.city, booking.address], details.city)) return false;
+  if (!includesText([booking.primaryGuestName], details.guestName)) return false;
+  if (!includesText([booking.hotelName], details.serviceName)) return false;
+  const branch = String(details.branch || "").trim().toLowerCase();
+  if (branch && String(booking.bookingLocation || "").trim().toLowerCase() !== branch) return false;
+  if (details.agentId && String(booking.agentId ?? "") !== String(details.agentId)) return false;
+  if (details.supplierCode) {
+    const wanted = details.supplierCode.toUpperCase();
+    const codes = Array.isArray(booking.supplierCodes) ? booking.supplierCodes : [];
+    if (!codes.some((code) => String(code).toUpperCase() === wanted)) return false;
+  }
+  if (isStatusFilterActive(details.statuses) && !details.statuses.includes(statusGroupOf(booking))) {
+    return false;
+  }
+  return true;
+};
+
+// Booking Type / search and the Booking Details filters, as applied to one
+// row. Used by the table and by the Excel download, so both keep the same
+// rows.
+// hiddenTypes: the server already leaves these out when it gets ?role=;
+// re-checked here so they stay hidden even against a server without that
+// filter.
+const matchesPageFilters = (booking, { bookingType, query, hiddenTypes, details }) => {
+  if (hiddenTypes && hiddenTypes.has(booking.bookingType)) {
+    return false;
+  }
+  if (!matchesDetailFilters(booking, details)) {
+    return false;
+  }
+  if (bookingType !== "all" && booking.bookingType !== bookingType) {
+    return false;
+  }
+  if (!query) return true;
+  return [
+    booking.bookingCode,
+    booking.agentName,
+    booking.primaryGuestName,
+    booking.referenceNumber,
+    booking.hotelName,
+    booking.bookingType,
+    formatDate(booking.bookingDate),
+    formatDate(booking.checkInDate),
+    formatDate(booking.checkOutDate),
+    booking.checkInDate,
+    booking.checkOutDate,
+    formatDeadlineDate(booking.deadlineDate),
+    booking.confirmationStatus,
+  ]
+    .map((val) => String(val ?? "").toLowerCase())
+    .some((val) => val.includes(query));
+};
+
+// Columns of the Excel download — the table's columns in the same order, with
+// the same labels and values (Action, a button, is left out). Keep in step
+// with the <thead> / <tbody> below. Two cells that stack several pieces on
+// screen hold them all here too: Hotel carries its booking type, No. of Rooms
+// its per-room-type lines.
+const EXPORT_COLUMNS = [
+  { header: "SN", width: 6, type: "number", value: (b, index) => index + 1 },
+  { header: "Agent Name", width: 26, adminOnly: true, value: (b) => b.agentName },
+  { header: "Supplier", width: 14, adminOnly: true, value: (b) => b.supplierName },
+  { header: "Pax Name", width: 26, value: (b) => b.primaryGuestName },
+  { header: "Pax", width: 6, type: "number", value: (b) => b.pax },
+  { header: "Rsvn Ref", width: 18, value: (b) => b.bookingCode },
+  { header: "Hotel Conf", width: 18, value: (b) => b.confirmationNumber },
+  { header: "Book Date", width: 12, type: "date", value: (b) => toIsoDay(b.bookingDate) },
+  {
+    header: "Hotel",
+    width: 38,
+    value: (b) => [b.hotelName, b.bookingType && `(${b.bookingType})`].filter(Boolean).join(" "),
+  },
+  { header: "Booker", width: 20, value: (b) => b.bookerName },
+  { header: "Check In", width: 12, type: "date", value: (b) => toIsoDay(b.checkInDate) },
+  { header: "Check Out", width: 12, type: "date", value: (b) => toIsoDay(b.checkOutDate) },
+  {
+    header: "No. of Rooms",
+    width: 28,
+    value: (b) => {
+      const count = Number(b.totalRooms) || 0;
+      if (count <= 0) return "";
+      return [
+        `${count} ${count === 1 ? "Room" : "Rooms"}`,
+        ...(b.roomSummary || []).map((line) => `${line.count} × ${line.roomType}`),
+      ].join("\n");
+    },
+  },
+  { header: "Deadline Date", width: 14, type: "isoDate", value: (b) => toIsoDay(b.deadlineDate) },
+  { header: "Payment Mode", width: 20, value: (b) => getPaymentModeLabel(b) },
+  { header: "Payment Status", width: 17, value: (b) => getPaymentStatusLabel(b) },
+  { header: "Status", width: 16, value: (b) => resolveStatus(b).label },
+];
+
 // Colour each "/"-separated segment of a confirmation status
 // independently — identical to HotelBookingList.jsx's statusSegColor /
 // renderColoredStatus.
@@ -236,7 +486,7 @@ const statusSegColor = (part) => {
   const p = (part || "").trim().replace(/\s+/g, "").toLowerCase();
   if (p.startsWith("reconfirmed")) return "#06a301";
   if (p.startsWith("confirmed")) return "#06a301";
-  if (p.startsWith("cancelled") || p === "rejected") return "#dc3545";
+  if (p.startsWith("cancelled")) return "#dc3545";
   if (p === "onrequest") return "#ff9800";
   return "#6c757d";
 };
@@ -250,27 +500,48 @@ const renderColoredStatus = (text) => {
   ));
 };
 
-const months = [
-  "January", "February", "March", "April", "May", "June",
-  "July", "August", "September", "October", "November", "December",
-];
-const currentYear = new Date().getFullYear();
-const years = Array.from({ length: currentYear - 2014 }, (_, i) => 2020 + i);
-
 const AllBookingsList = () => {
   const navigate = useNavigate();
   const [role] = useState(() => sessionStorage.getItem("currentActiveRole")?.toLowerCase() || null);
+  // Hidden booking types in All Bookings (2026-12-04): the role whose
+  // Assign Menu settings apply — the same one the Sidebar reads — sent to the
+  // server as ?role= so it leaves the unticked types out before paging, and
+  // the codes it hid, which drop those types from the Booking Type filter.
+  const [menuRole] = useState(() => resolveMenuRole());
+  const hiddenMenuCodes = useHiddenMenuCodes(menuRole);
+  const hiddenTypes = useMemo(() => hiddenBookingTypesFor(hiddenMenuCodes), [hiddenMenuCodes]);
+  const bookingTypeOptions = useMemo(
+    () => BOOKING_TYPE_OPTIONS.filter((opt) => !hiddenTypes.has(opt.value)),
+    [hiddenTypes],
+  );
 
   const [bookings, setBookings] = useState([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState("");
   const [bookingTypeFilter, setBookingTypeFilter] = useState("all");
-  const [checkInDateFilter, setCheckInDateFilter] = useState("");
-  const [selectedMonth, setSelectedMonth] = useState("");
-  const [selectedYear, setSelectedYear] = useState("");
   const [pageState, setPageState] = useState({ page: 1, perPage: 10 });
   const [totalPages, setTotalPages] = useState(0);
   const [totalElements, setTotalElements] = useState(0);
+  const [showExport, setShowExport] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  // Booking Details filters: what the inputs hold, and what the rows on
+  // screen are filtered with (set by Search / Reset).
+  const [tempDetailFilters, setTempDetailFilters] = useState(INITIAL_DETAIL_FILTERS);
+  const [detailFilters, setDetailFilters] = useState(INITIAL_DETAIL_FILTERS);
+  // Branch options — every booking location of the bookings in scope, sent
+  // by the server with the list.
+  const [branchOptions, setBranchOptions] = useState([]);
+  // Only the newest list request may fill the table; an older one that
+  // answers late (filters changed meanwhile) is dropped.
+  const latestFetchRef = useRef(0);
+  // Agent, Supplier and Supplier Reference No. sit with the admin-only Agent
+  // Name / Supplier columns.
+  const isAdmin = role === "admin";
+  // Agent logins don't get the Branch filter.
+  const isAgent = role === "agent";
+  const appliedAgentId = isAdmin ? detailFilters.agentId : "";
+  const appliedBookingDateFrom = detailFilters.bookingDateFrom;
+  const appliedBookingDateTo = detailFilters.bookingDateTo;
 
   const currentPage = pageState.page;
   const currentPerPage = pageState.perPage;
@@ -289,88 +560,162 @@ const AllBookingsList = () => {
     );
   }, []);
 
-  const handleMonthChange = useCallback((value) => { setSelectedMonth(value); resetPage(); }, [resetPage]);
-  const handleYearChange = useCallback((value) => { setSelectedYear(value); resetPage(); }, [resetPage]);
-
-  // Any client-side filter active? Search / Check-in Date / Booking Type
-  // all filter the already-fetched dataset (the unified endpoint has no
-  // search/date/type query params), mirroring HotelBookingList's
-  // isClientFiltering trick: fetch the FULL month/year-filtered dataset
-  // instead of just the current page whenever one of these is active.
+  // Any client-side filter active? Search / Booking Type filter the
+  // already-fetched dataset (the unified endpoint has no search/type query
+  // params), mirroring HotelBookingList's isClientFiltering trick: fetch the
+  // FULL Booking-Date-filtered dataset instead of just the current page
+  // whenever one of these is active. The Booking Details filters (all but
+  // Agent and Booking Date) work the same way.
   const isClientFiltering =
-    Boolean(search.trim()) || Boolean(checkInDateFilter.trim()) || bookingTypeFilter !== "all";
+    Boolean(search.trim()) ||
+    bookingTypeFilter !== "all" ||
+    hasClientDetailFilters(detailFilters);
 
-  const fetchBookings = useCallback(() => {
+  // While filtering here the page reads every booking, so changing page only
+  // re-slices them; it doesn't fetch again.
+  const serverPage = isClientFiltering ? 0 : currentPage - 1;
+  const serverSize = isClientFiltering ? SEARCH_ALL_PAGE_SIZE : currentPerPage;
+
+  // Every page of the list for these params, so a filter applied here sees
+  // all bookings, not only the first SEARCH_ALL_PAGE_SIZE.
+  const fetchAllPages = useCallback(async (baseParams) => {
+    const rows = [];
+    let branches = [];
+    for (let page = 0; ; page += 1) {
+      const { data } = await axiosInstance.get("/api/unified-bookings/list", {
+        params: { ...baseParams, page, size: SEARCH_ALL_PAGE_SIZE },
+        timeout: EXPORT_TIMEOUT_MS,
+      });
+      if (!data?.success || !data.bookings) {
+        const error = new Error("Unexpected unified bookings answer");
+        error.listMessage = data?.message;
+        throw error;
+      }
+      rows.push(...(Array.isArray(data.bookings.content) ? data.bookings.content : []));
+      if (page === 0 && Array.isArray(data.branches)) branches = data.branches;
+      if (page + 1 >= (data.bookings.totalPages || 0)) return { rows, branches };
+    }
+  }, []);
+
+  const fetchBookings = useCallback(async () => {
+    const requestId = latestFetchRef.current + 1;
+    latestFetchRef.current = requestId;
+    const isLatest = () => latestFetchRef.current === requestId;
     setLoading(true);
-    const params = {
-      page: isClientFiltering ? 0 : currentPage - 1,
-      size: isClientFiltering ? SEARCH_ALL_PAGE_SIZE : currentPerPage,
-    };
-    if (selectedMonth) params.month = Number(selectedMonth);
-    if (selectedYear) params.year = Number(selectedYear);
+    const baseParams = {};
+    if (appliedBookingDateFrom) baseParams.fromDate = appliedBookingDateFrom;
+    if (appliedBookingDateTo) baseParams.toDate = appliedBookingDateTo;
+    if (menuRole) baseParams.role = menuRole;
+    if (appliedAgentId) baseParams.agentId = appliedAgentId;
 
-    axiosInstance
-      .get("/api/unified-bookings/list", { params })
-      .then((res) => {
-        const body = res.data;
-        if (body && body.success && body.bookings) {
-          setBookings(Array.isArray(body.bookings.content) ? body.bookings.content : []);
-          setTotalElements(body.bookings.totalElements || 0);
-          setTotalPages(body.bookings.totalPages || 0);
-        } else {
-          setBookings([]);
-          setTotalElements(0);
-          setTotalPages(0);
-          toast.error((body && body.message) || "Failed to load bookings");
-        }
-      })
-      .catch((err) => {
+    try {
+      if (serverSize === SEARCH_ALL_PAGE_SIZE) {
+        const { rows, branches } = await fetchAllPages(baseParams);
+        if (!isLatest()) return;
+        setBookings(rows);
+        setTotalElements(rows.length);
+        setTotalPages(Math.max(1, Math.ceil(rows.length / SEARCH_ALL_PAGE_SIZE)));
+        setBranchOptions(branches);
+        return;
+      }
+      const res = await axiosInstance.get("/api/unified-bookings/list", {
+        params: { ...baseParams, page: serverPage, size: serverSize },
+      });
+      if (!isLatest()) return;
+      const body = res.data;
+      if (body && body.success && body.bookings) {
+        setBookings(Array.isArray(body.bookings.content) ? body.bookings.content : []);
+        setTotalElements(body.bookings.totalElements || 0);
+        setTotalPages(body.bookings.totalPages || 0);
+        setBranchOptions(Array.isArray(body.branches) ? body.branches : []);
+      } else {
         setBookings([]);
         setTotalElements(0);
         setTotalPages(0);
-        toast.error(err?.response?.data?.message || "Error loading bookings");
-      })
-      .finally(() => setLoading(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isClientFiltering, currentPage, currentPerPage, selectedMonth, selectedYear]);
+        toast.error((body && body.message) || "Failed to load bookings");
+      }
+    } catch (err) {
+      if (!isLatest()) return;
+      setBookings([]);
+      setTotalElements(0);
+      setTotalPages(0);
+      toast.error(err?.response?.data?.message || err?.listMessage || "Error loading bookings");
+    } finally {
+      if (isLatest()) setLoading(false);
+    }
+  }, [serverPage, serverSize, appliedBookingDateFrom, appliedBookingDateTo, menuRole, appliedAgentId, fetchAllPages]);
 
   useEffect(() => {
     fetchBookings();
   }, [fetchBookings]);
 
-  // Filter bookings based on Booking Type, Check-in Date and search —
-  // identical shape to HotelBookingList's filteredBookings memo.
-  const filteredBookings = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    const checkInPick = (checkInDateFilter || "").trim();
+  // A type picked in the filter before the hidden list arrived, and then
+  // hidden, would leave an empty table behind an option no longer shown.
+  useEffect(() => {
+    if (bookingTypeFilter !== "all" && hiddenTypes.has(bookingTypeFilter)) {
+      setBookingTypeFilter("all");
+      resetPage();
+    }
+  }, [hiddenTypes, bookingTypeFilter, resetPage]);
 
-    return bookings.filter((booking) => {
-      if (bookingTypeFilter !== "all" && booking.bookingType !== bookingTypeFilter) {
-        return false;
-      }
-      if (checkInPick && toIsoDay(booking.checkInDate) !== checkInPick) {
-        return false;
-      }
-      if (!query) return true;
-      return [
-        booking.bookingCode,
-        booking.agentName,
-        booking.primaryGuestName,
-        booking.referenceNumber,
-        booking.hotelName,
-        booking.bookingType,
-        formatDate(booking.bookingDate),
-        formatDate(booking.checkInDate),
-        formatDate(booking.checkOutDate),
-        booking.checkInDate,
-        booking.checkOutDate,
-        formatDeadlineDate(booking.deadlineDate),
-        booking.confirmationStatus,
-      ]
-        .map((val) => String(val ?? "").toLowerCase())
-        .some((val) => val.includes(query));
+  // Filter bookings based on Booking Type, search and the Booking Details
+  // filters — identical shape to HotelBookingList's filteredBookings memo.
+  const pageFilters = useMemo(
+    () => ({
+      bookingType: bookingTypeFilter,
+      query: search.trim().toLowerCase(),
+      hiddenTypes,
+      details: detailFilters,
+    }),
+    [search, bookingTypeFilter, hiddenTypes, detailFilters],
+  );
+
+  const updateDetail = (changes) => setTempDetailFilters((prev) => ({ ...prev, ...changes }));
+
+  const toggleStatus = (key) =>
+    setTempDetailFilters((prev) => {
+      const next = prev.statuses.includes(key)
+        ? prev.statuses.filter((k) => k !== key)
+        : ALL_STATUS_KEYS.filter((k) => k === key || prev.statuses.includes(k));
+      return { ...prev, statuses: next };
     });
-  }, [bookings, search, checkInDateFilter, bookingTypeFilter]);
+
+  // Search: applies the Booking Details filters as they stand in the inputs.
+  const handleDetailSearch = (e) => {
+    if (e) e.preventDefault();
+    const backwards = DATE_RANGE_FILTERS.find(
+      ({ from, to }) => tempDetailFilters[from] && tempDetailFilters[to] && tempDetailFilters[from] > tempDetailFilters[to],
+    );
+    if (backwards) {
+      toast.error(`${backwards.label}: the From date cannot be after the To date`);
+      return;
+    }
+    setDetailFilters(tempDetailFilters);
+    resetPage();
+  };
+
+  // Reset: every filter back to how the page opens.
+  const handleResetFilters = () => {
+    setTempDetailFilters(INITIAL_DETAIL_FILTERS);
+    setDetailFilters(INITIAL_DETAIL_FILTERS);
+    setSearch("");
+    setBookingTypeFilter("all");
+    resetPage();
+  };
+
+  const detailFiltersPending = JSON.stringify(tempDetailFilters) !== JSON.stringify(detailFilters);
+
+  // A chosen branch stays listed even if the bookings now in scope no longer
+  // carry it.
+  const branchSelectOptions = useMemo(() => {
+    const selected = tempDetailFilters.branch;
+    return selected && !branchOptions.includes(selected) ? [selected, ...branchOptions] : branchOptions;
+  }, [branchOptions, tempDetailFilters.branch]);
+
+  const filteredBookings = useMemo(
+    () => bookings.filter((booking) => matchesPageFilters(booking, pageFilters)),
+    [bookings, pageFilters],
+  );
 
   const filteredCount = filteredBookings.length;
   const displayedBookings = useMemo(() => {
@@ -402,15 +747,110 @@ const AllBookingsList = () => {
     navigate(`${row.detailRoute}${row.bookingId}`);
   };
 
+  // Excel download popup: the dates it opens with (the applied Booking Date
+  // range) and the page filters it says are also applied. The popup's own
+  // dates are Book Dates, so they take the place of the Booking Date filter.
+  const exportPeriod = { from: appliedBookingDateFrom || "", to: appliedBookingDateTo || "" };
+
+  const agentFilterName = appliedAgentId
+    ? bookings.find((b) => String(b.agentId ?? "") === String(appliedAgentId))?.agentName || `#${appliedAgentId}`
+    : "";
+  const exportFilterLabels = [
+    bookingTypeFilter !== "all" && `Booking Type: ${bookingTypeFilter}`,
+    search.trim() && `Search: "${search.trim()}"`,
+    ...DATE_RANGE_FILTERS.map(({ from, to, label, server }) => {
+      if (server) return false; // Booking Date: the popup's own From / To
+      const fromDay = detailFilters[from];
+      const toDay = detailFilters[to];
+      if (fromDay && toDay) return `${label}: ${formatDate(fromDay)} to ${formatDate(toDay)}`;
+      if (fromDay) return `${label}: from ${formatDate(fromDay)}`;
+      if (toDay) return `${label}: up to ${formatDate(toDay)}`;
+      return false;
+    }),
+    ...TEXT_FILTER_LABELS.map(([key, label]) => {
+      const value = String(detailFilters[key] || "").trim();
+      return value && `${label}: "${value}"`;
+    }),
+    agentFilterName && `Agent: ${agentFilterName}`,
+    detailFilters.supplierCode && `Supplier: ${detailFilters.supplierCode}`,
+    isStatusFilterActive(detailFilters.statuses) &&
+      `Status: ${
+        STATUS_GROUPS.filter((g) => detailFilters.statuses.includes(g.key)).map((g) => g.label).join(", ") || "none"
+      }`,
+  ].filter(Boolean);
+
+  // Every booking of the chosen Book Dates — all pages, not only the rows on
+  // screen — from the same endpoint the table reads.
+  const fetchBookingsForExport = async (fromDate, toDate) => {
+    const rows = [];
+    for (let page = 0; ; page += 1) {
+      const { data } = await axiosInstance.get("/api/unified-bookings/list", {
+        params: {
+          fromDate,
+          toDate,
+          page,
+          size: SEARCH_ALL_PAGE_SIZE,
+          ...(menuRole ? { role: menuRole } : {}),
+          ...(appliedAgentId ? { agentId: appliedAgentId } : {}),
+        },
+        timeout: EXPORT_TIMEOUT_MS,
+      });
+      if (!data?.success || !data.bookings) {
+        throw new Error("Unexpected unified bookings answer");
+      }
+      rows.push(...(Array.isArray(data.bookings.content) ? data.bookings.content : []));
+      if (page + 1 >= (data.bookings.totalPages || 0)) return rows;
+    }
+  };
+
+  const handleExport = async (fromDate, toDate) => {
+    setExporting(true);
+    try {
+      const fetched = await fetchBookingsForExport(fromDate, toDate);
+      // The popup's Book Dates replace the page's Booking Date filter.
+      const exportFilters = {
+        ...pageFilters,
+        details: { ...pageFilters.details, bookingDateFrom: "", bookingDateTo: "" },
+      };
+      const rows = fetched.filter((b) => {
+        // The server already narrowed to these dates; re-checked here so the
+        // file is right even against a server without that filter.
+        const bookDay = toIsoDay(b.bookingDate);
+        return bookDay >= fromDate && bookDay <= toDate && matchesPageFilters(b, exportFilters);
+      });
+      if (rows.length === 0) {
+        toast.error("No bookings found for the chosen dates");
+        return;
+      }
+      const columns = EXPORT_COLUMNS.filter((col) => !col.adminOnly || role === "admin");
+      downloadXlsx({
+        fileName: `all-bookings_${fromDate}_to_${toDate}.xlsx`,
+        sheetName: "All Bookings",
+        columns,
+        // "-" is the table's placeholder for a missing value; the file leaves
+        // the cell empty instead.
+        rows: rows.map((b, index) =>
+          columns.map((col) => {
+            const value = col.value(b, index);
+            return value === "-" ? "" : value;
+          }),
+        ),
+      });
+      toast.success(`Downloaded ${rows.length} ${rows.length === 1 ? "booking" : "bookings"}`);
+      setShowExport(false);
+    } catch (err) {
+      toast.error(err?.response?.data?.message || "Could not download the bookings. Please try again.");
+    } finally {
+      setExporting(false);
+    }
+  };
+
   // +1 for the Payment Status column.
   // 14 columns visible to every role; admins additionally see Agent Name and
   // Supplier, so 16 total. Update in sync with the <thead> below.
   // Column count bumped by one — new "Booker" column sits after Hotel.
   // Bumped again for the "No. of Rooms" column after Check Out.
   const colSpan = role === "admin" ? 18 : 16;
-  const tableMinWidth = Object.entries(COLUMN_WIDTHS)
-    .filter(([key]) => role === "admin" || !ADMIN_ONLY_COLUMNS.includes(key))
-    .reduce((sum, [, w]) => sum + w, 0);
 
   return (
     <div className="min-vh-100 bg-light d-flex flex-column hbl-modern">
@@ -419,7 +859,8 @@ const AllBookingsList = () => {
         <Sidebar />
         <main className="flex-grow-1 p-3" style={{ width: "100%", overflow: "hidden" }}>
           <Container fluid className="px-0">
-            {/* Header: Title + Search (left) | Time Period (right) */}
+            {/* Header: Title + Search. The Month/Year Time Period that sat on
+                the right is now the Booking Date range in Booking Details. */}
             <div className="d-flex justify-content-between align-items-end mb-3 hbl-header">
               <div className="hbl-header-left">
                 <h3 className="fw-bold text-dark mb-2">All Bookings</h3>
@@ -439,43 +880,6 @@ const AllBookingsList = () => {
                   />
                 </InputGroup>
               </div>
-              <Card className="shadow-sm border-0 hbl-timecard" style={{ borderRadius: "8px", minWidth: "260px" }}>
-                <Card.Body className="p-3">
-                  <h6 className="mb-2 fw-bold text-dark" style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}>
-                    Time Period
-                  </h6>
-                  <Row className="g-2">
-                    <Col xs={6}>
-                      <Form.Select
-                        value={selectedMonth}
-                        onChange={(e) => handleMonthChange(e.target.value)}
-                        className="form-control"
-                        size="sm"
-                        style={{ fontSize: "0.82rem", height: "45px" }}
-                      >
-                        <option value="">Month</option>
-                        {months.map((month, index) => (
-                          <option key={month} value={index + 1}>{month.slice(0, 3)}</option>
-                        ))}
-                      </Form.Select>
-                    </Col>
-                    <Col xs={6}>
-                      <Form.Select
-                        value={selectedYear}
-                        onChange={(e) => handleYearChange(e.target.value)}
-                        className="form-control"
-                        size="sm"
-                        style={{ fontSize: "0.82rem", height: "45px" }}
-                      >
-                        <option value="">Year</option>
-                        {years.map((year) => (
-                          <option key={year} value={year}>{year}</option>
-                        ))}
-                      </Form.Select>
-                    </Col>
-                  </Row>
-                </Card.Body>
-              </Card>
             </div>
 
             {/* Filters Section */}
@@ -483,6 +887,172 @@ const AllBookingsList = () => {
               <Col xs={12}>
                 <Card className="shadow-sm border-0 w-100" style={{ borderRadius: "8px" }}>
                   <Card.Body className="p-3">
+                    {/* Booking Details (2026-12-08) — the reference search
+                        screen's filters this page did not have yet. Applied
+                        with Search; see matchesDetailFilters. */}
+                    <Form className="abl-booking-filters" onSubmit={handleDetailSearch} noValidate>
+                      <h6 className="fw-bold text-primary mb-3" style={{ fontSize: "0.9rem", letterSpacing: "0.4px" }}>
+                        Booking Details
+                      </h6>
+                      <Row className="g-3">
+                        {DATE_RANGE_FILTERS.map(({ from, to, label, hint }) => (
+                          <Col xs={12} md={6} xl={4} key={from}>
+                            <Form.Label htmlFor={`abl-${from}`} title={hint}>{label}</Form.Label>
+                            <div className="d-flex gap-2">
+                              <Form.Control
+                                id={`abl-${from}`}
+                                type="date"
+                                size="sm"
+                                title={`${label} — From`}
+                                aria-label={`${label} from`}
+                                value={tempDetailFilters[from]}
+                                max={tempDetailFilters[to] || undefined}
+                                onChange={(e) => updateDetail({ [from]: e.target.value })}
+                              />
+                              <Form.Control
+                                type="date"
+                                size="sm"
+                                title={`${label} — To`}
+                                aria-label={`${label} to`}
+                                value={tempDetailFilters[to]}
+                                min={tempDetailFilters[from] || undefined}
+                                onChange={(e) => updateDetail({ [to]: e.target.value })}
+                              />
+                            </div>
+                          </Col>
+                        ))}
+                        <Col xs={12} md={6} xl={4}>
+                          <Form.Label htmlFor="abl-bookingReference">Booking Reference</Form.Label>
+                          <Form.Control
+                            id="abl-bookingReference"
+                            size="sm"
+                            placeholder="Booking Reference"
+                            value={tempDetailFilters.bookingReference}
+                            onChange={(e) => updateDetail({ bookingReference: e.target.value })}
+                          />
+                        </Col>
+                        {isAdmin && (
+                          <Col xs={12} md={6} xl={4}>
+                            <Form.Label htmlFor="abl-supplierReference">Supplier Reference No.</Form.Label>
+                            <Form.Control
+                              id="abl-supplierReference"
+                              size="sm"
+                              placeholder="Supplier Reference No."
+                              value={tempDetailFilters.supplierReference}
+                              onChange={(e) => updateDetail({ supplierReference: e.target.value })}
+                            />
+                          </Col>
+                        )}
+                        <Col xs={12} md={6} xl={4}>
+                          <DestinationCity
+                            label="City"
+                            value={tempDetailFilters.city}
+                            onChange={(cityName) => updateDetail({ city: cityName || "" })}
+                          />
+                        </Col>
+                        <Col xs={12} md={6} xl={4}>
+                          <Form.Label htmlFor="abl-guestName">Guest Name</Form.Label>
+                          <Form.Control
+                            id="abl-guestName"
+                            size="sm"
+                            placeholder="Guest Name"
+                            title="Lead guest — the Pax Name column"
+                            value={tempDetailFilters.guestName}
+                            onChange={(e) => updateDetail({ guestName: e.target.value })}
+                          />
+                        </Col>
+                        <Col xs={12} md={6} xl={4}>
+                          <Form.Label htmlFor="abl-serviceName">Service Name</Form.Label>
+                          <Form.Control
+                            id="abl-serviceName"
+                            size="sm"
+                            placeholder="Service Name"
+                            title="Hotel / package name — the Hotel column"
+                            value={tempDetailFilters.serviceName}
+                            onChange={(e) => updateDetail({ serviceName: e.target.value })}
+                          />
+                        </Col>
+                        {!isAgent && (
+                          <Col xs={12} md={6} xl={4}>
+                            <Form.Label htmlFor="abl-branch">Branch</Form.Label>
+                            <Form.Select
+                              id="abl-branch"
+                              size="sm"
+                              title="Location the booking was made from"
+                              value={tempDetailFilters.branch}
+                              onChange={(e) => updateDetail({ branch: e.target.value })}
+                            >
+                              <option value="">Select Branch</option>
+                              {branchSelectOptions.map((branch) => (
+                                <option key={branch} value={branch}>{branch}</option>
+                              ))}
+                            </Form.Select>
+                          </Col>
+                        )}
+                        {isAdmin && (
+                          <Col xs={12} md={6} xl={4}>
+                            <Agent
+                              value={tempDetailFilters.agentId}
+                              onChange={(id) => updateDetail({ agentId: id != null ? String(id) : "" })}
+                            />
+                          </Col>
+                        )}
+                        {isAdmin && (
+                          <Col xs={12} md={6} xl={4}>
+                            <Supplier
+                              value={tempDetailFilters.supplierId}
+                              onChange={(id, option) =>
+                                updateDetail({
+                                  supplierId: id != null ? String(id) : "",
+                                  supplierCode: String(option?.apiCode || "").trim().toUpperCase(),
+                                })
+                              }
+                            />
+                          </Col>
+                        )}
+                        <Col xs={12}>
+                          <div className="d-flex flex-wrap align-items-center justify-content-between gap-3">
+                            <div className="d-flex flex-wrap align-items-center gap-3" role="group" aria-label="Status">
+                              <span className="fw-semibold text-dark" style={{ fontSize: "0.85rem" }}>Status</span>
+                              {STATUS_GROUPS.map(({ key, label, title }) => (
+                                <Form.Check
+                                  key={key}
+                                  inline
+                                  type="checkbox"
+                                  id={`abl-status-${key}`}
+                                  className="mb-0 me-0"
+                                  label={label}
+                                  title={title}
+                                  checked={tempDetailFilters.statuses.includes(key)}
+                                  onChange={() => toggleStatus(key)}
+                                />
+                              ))}
+                            </div>
+                            <div className="d-flex flex-wrap align-items-center gap-2">
+                              {detailFiltersPending && (
+                                <span className="text-muted" style={{ fontSize: "0.8rem" }}>Press Search to apply</span>
+                              )}
+                              <Button type="submit" variant="primary" size="sm" style={{ minWidth: "110px", height: "36px" }}>
+                                <FaSearch className="me-1" />
+                                Search
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline-secondary"
+                                size="sm"
+                                onClick={handleResetFilters}
+                                title="Clear every filter on this page"
+                                style={{ minWidth: "110px", height: "36px" }}
+                              >
+                                <FaUndo className="me-1" />
+                                Reset
+                              </Button>
+                            </div>
+                          </div>
+                        </Col>
+                      </Row>
+                    </Form>
+                    <hr className="my-3" />
                     <Row className="g-2 align-items-end">
                       <Col xs={12} md={6} lg={4} xl={3}>
                         <h6 className="mb-2 fw-bold text-dark" style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}>
@@ -498,41 +1068,23 @@ const AllBookingsList = () => {
                           aria-label="Booking type filter"
                           style={{ fontSize: "0.85rem", height: "46px" }}
                         >
-                          {BOOKING_TYPE_OPTIONS.map((opt) => (
+                          {bookingTypeOptions.map((opt) => (
                             <option key={opt.value} value={opt.value}>{opt.label}</option>
                           ))}
                         </Form.Select>
                       </Col>
-                      <Col xs={12} md={6} lg={4} xl={3}>
-                        <h6 className="mb-2 fw-bold text-dark" style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}>
-                          Check-in Date
-                        </h6>
-                        <div className="d-flex gap-2">
-                          <Form.Control
-                            type="date"
-                            value={checkInDateFilter}
-                            onChange={(e) => {
-                              setCheckInDateFilter(e.target.value);
-                              resetPage();
-                            }}
-                            size="sm"
-                            aria-label="Check-in date filter"
-                            style={{ fontSize: "0.85rem", height: "46px" }}
-                          />
-                          <Button
-                            variant="outline-secondary"
-                            size="sm"
-                            onClick={() => {
-                              setCheckInDateFilter("");
-                              resetPage();
-                            }}
-                            disabled={!checkInDateFilter}
-                            aria-label="Clear check-in date filter"
-                            style={{ fontSize: "0.85rem", height: "46px", whiteSpace: "nowrap" }}
-                          >
-                            Clear
-                          </Button>
-                        </div>
+                      <Col xs={12} md="auto" className="ms-md-auto">
+                        <Button
+                          variant="outline-success"
+                          size="sm"
+                          onClick={() => setShowExport(true)}
+                          disabled={exporting}
+                          title="Download the bookings between two dates"
+                          style={{ fontSize: "0.85rem", height: "46px", whiteSpace: "nowrap" }}
+                        >
+                          <FaFileExcel className="me-1" />
+                          Excel
+                        </Button>
                       </Col>
                     </Row>
                   </Card.Body>
@@ -549,20 +1101,21 @@ const AllBookingsList = () => {
                     <p className="mt-2 text-muted">Loading bookings...</p>
                   </div>
                 ) : (
-                  <div className="abl-scroll" style={{ overflowX: "auto", width: "100%" }}>
+                  <div className="thin-scrollbar abl-table-wrap" style={{ overflowX: "hidden", width: "100%" }}>
                     <Table
                       hover
                       size="sm"
                       className="mb-0 align-middle table-bordered hbl-table abl-table"
                       style={{
-                        // Fixed layout with a minWidth equal to the column
-                        // sum: on wide screens the table fills the card,
-                        // on narrower ones the wrapper scrolls sideways
-                        // rather than crushing the columns.
+                        // Fits the viewport without a horizontal scrollbar:
+                        // fixed layout distributes width: 100% across
+                        // every column according to the widths below,
+                        // then whiteSpace:nowrap + ellipsis on th/td
+                        // means labels stay on one line and any overflow
+                        // truncates gracefully instead of wrapping.
                         tableLayout: "fixed",
                         width: "100%",
-                        minWidth: tableMinWidth,
-                        fontSize: "0.8rem",
+                        fontSize: "0.75rem",
                         borderCollapse: "separate",
                         borderSpacing: 0,
                       }}
@@ -615,10 +1168,10 @@ const AllBookingsList = () => {
                           {/* Booker — the operator who created the
                               booking (agent-staff picked in the search
                               form, or created_by as fallback). Populated
-                              by UnifiedBookingListServiceImpl in the
-                              Hotel section; other booking-type rows show
-                              "-" because they don't currently capture an
-                              agent-staff attribution. Sits after Hotel
+                              by UnifiedBookingListServiceImpl from each
+                              type's created_by (2026-12-04); Senior
+                              Citizen and Build Your Own Package record
+                              none and show "-". Sits after Hotel
                               per spec, distinct from Agent Name (agency)
                               and Pax Name (guest). */}
                           <th style={thStyle(undefined, COLUMN_WIDTHS.bookedBy)}>Booker</th>
@@ -637,7 +1190,7 @@ const AllBookingsList = () => {
                               content unchanged, still rendered by
                               NotificationCell. */}
                           <th style={thStyle("center", COLUMN_WIDTHS.status)}>Status</th>
-                          <th style={{ ...thStyle("center", COLUMN_WIDTHS.action), ...stickyActionStyle, backgroundColor: "#f8f9fa", zIndex: 2 }}>Action</th>
+                          <th className="abl-col-action" style={thStyle("center", COLUMN_WIDTHS.action)}>Action</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -655,8 +1208,8 @@ const AllBookingsList = () => {
                         ) : (
                           displayedBookings.map((b, i) => {
                             const baseCellStyle = {
-                              padding: "0.6rem 0.55rem",
-                              fontSize: "0.8rem",
+                              padding: "0.35rem 0.3rem",
+                              fontSize: "0.72rem",
                               border: "1px solid #dee2e6",
                               verticalAlign: "middle",
                               // Cell values wrap onto additional lines
@@ -672,11 +1225,9 @@ const AllBookingsList = () => {
                               whiteSpace: "normal",
                               overflow: "visible",
                               overflowWrap: "break-word",
+                              lineHeight: 1.3,
                               lineHeight: 1.4,
                             };
-                            // Short single-line values (dates, codes,
-                            // status labels) never break mid-token.
-                            const noWrapCellStyle = { ...baseCellStyle, whiteSpace: "nowrap" };
                             return (
                               <tr
                                 key={`${b.bookingType}-${b.bookingId}-${i}`}
@@ -705,24 +1256,24 @@ const AllBookingsList = () => {
                                     <span className="fw-medium text-dark">{b.primaryGuestName || "-"}</span>
                                   </span>
                                 </td>
-                                <td style={{ ...noWrapCellStyle, textAlign: "center", width: COLUMN_WIDTHS.pax }}>
+                                <td data-label="Pax" style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.pax }}>
                                   {b.pax != null ? (
                                     <span className="fw-medium text-dark">{b.pax}</span>
                                   ) : (
                                     <span className="text-muted">-</span>
                                   )}
                                 </td>
-                                <td style={{ ...noWrapCellStyle, width: COLUMN_WIDTHS.rsvnRef }} title={b.bookingCode || ""}>
+                                <td data-label="Rsvn Ref" style={{ ...baseCellStyle, width: COLUMN_WIDTHS.rsvnRef }} title={b.bookingCode || ""}>
                                   <span className="fw-bold text-primary">{b.bookingCode || "-"}</span>
                                 </td>
-                                <td style={{ ...noWrapCellStyle, textAlign: "center", fontFamily: "monospace", width: COLUMN_WIDTHS.confirmationNumber }} title={b.confirmationNumber || ""}>
+                                <td data-label="Hotel Conf" style={{ ...baseCellStyle, textAlign: "center", fontFamily: "monospace", width: COLUMN_WIDTHS.confirmationNumber }} title={b.confirmationNumber || ""}>
                                   {b.confirmationNumber ? (
                                     <span className="text-dark">{b.confirmationNumber}</span>
                                   ) : (
                                     <span className="text-muted">-</span>
                                   )}
                                 </td>
-                                <td className="text-muted" style={{ ...noWrapCellStyle, textAlign: "center", width: COLUMN_WIDTHS.bookDate }} title={formatDate(b.bookingDate) || ""}>
+                                <td data-label="Book Date" className="text-muted" style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.bookDate }} title={formatDate(b.bookingDate) || ""}>
                                   {formatDate(b.bookingDate) || "-"}
                                 </td>
                                 <td
@@ -754,10 +1305,9 @@ const AllBookingsList = () => {
                                   </div>
                                 </td>
                                 {/* Booker cell — mirrors the new "Booker"
-                                    header above. b.bookerName is null on
-                                    non-Hotel rows and legacy hotel rows
-                                    without agent_staff_name / created_by,
-                                    so we render "-" for those. */}
+                                    header above. b.bookerName is null when
+                                    the booking recorded no creator, so we
+                                    render "-" for those. */}
                                 <td data-label="Booker" style={{ ...baseCellStyle, width: COLUMN_WIDTHS.bookedBy }} title={b.bookerName || ""}>
                                   {b.bookerName ? (
                                     <span className="fw-medium text-dark">{b.bookerName}</span>
@@ -765,25 +1315,29 @@ const AllBookingsList = () => {
                                     <span className="text-muted">-</span>
                                   )}
                                 </td>
-                                <td className="text-muted" style={{ ...noWrapCellStyle, textAlign: "center", width: COLUMN_WIDTHS.checkIn }} title={formatDate(b.checkInDate) || ""}>
+                                <td data-label="Check In" className="text-muted" style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.checkIn }} title={formatDate(b.checkInDate) || ""}>
                                   {formatDate(b.checkInDate) || "-"}
                                 </td>
-                                <td className="text-muted" style={{ ...noWrapCellStyle, textAlign: "center", width: COLUMN_WIDTHS.checkOut }} title={formatDate(b.checkOutDate) || ""}>
+                                <td data-label="Check Out" className="text-muted" style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.checkOut }} title={formatDate(b.checkOutDate) || ""}>
                                   {formatDate(b.checkOutDate) || "-"}
                                 </td>
                                 <td
+                                  data-label="No. of Rooms"
                                   style={{
                                     ...baseCellStyle,
                                     textAlign: "center",
                                     width: COLUMN_WIDTHS.noOfRooms,
-                                    // Total + breakdown stack on separate lines.
+                                    // Total + breakdown stack on separate
+                                    // lines, like the Hotel cell.
                                     whiteSpace: "normal",
+                                    overflow: "visible",
+                                    textOverflow: "clip",
                                     wordBreak: "break-word",
                                   }}
                                 >
                                   <RoomCountSummary total={b.totalRooms} lines={b.roomSummary} />
                                 </td>
-                                <td className="text-muted" style={{ ...noWrapCellStyle, textAlign: "center", fontFamily: "monospace", width: COLUMN_WIDTHS.deadlineDate }} title={b.deadlineDate || ""}>
+                                <td data-label="Deadline Date" className="text-muted" style={{ ...baseCellStyle, textAlign: "center", fontFamily: "monospace", width: COLUMN_WIDTHS.deadlineDate }} title={b.deadlineDate || ""}>
                                   {formatDeadlineDate(b.deadlineDate)}
                                 </td>
                                 <td data-label="Payment Mode" style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.paymentMode }} title={getPaymentModeLabel(b)}>
@@ -799,7 +1353,7 @@ const AllBookingsList = () => {
                                     Paid, a cancellation → Paid or Un-Paid
                                     depending on whether it had been
                                     reconfirmed. See getPaymentStatusLabel. */}
-                                <td style={{ ...noWrapCellStyle, textAlign: "center", width: COLUMN_WIDTHS.paymentStatus }} title={getPaymentStatusLabel(b)}>
+                                <td data-label="Payment Status" style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.paymentStatus }} title={getPaymentStatusLabel(b)}>
                                   {(() => {
                                     const label = getPaymentStatusLabel(b);
                                     if (label === "-") return <span className="text-muted">-</span>;
@@ -819,10 +1373,10 @@ const AllBookingsList = () => {
                                     );
                                   })()}
                                 </td>
-                                <td style={{ ...noWrapCellStyle, textAlign: "center", width: COLUMN_WIDTHS.status }}>
+                                <td data-label="Status" style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.status }}>
                                   <NotificationCell booking={b} />
                                 </td>
-                                <td style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.action, ...stickyActionStyle, backgroundColor: "inherit" }}>
+                                <td data-label="Action" className="abl-col-action" style={{ ...baseCellStyle, textAlign: "center", width: COLUMN_WIDTHS.action }}>
                                   <div className="d-flex justify-content-center align-items-center">
                                     <FaEye
                                       role="button"
@@ -908,6 +1462,16 @@ const AllBookingsList = () => {
                 </Card.Body>
               </Card>
             )}
+
+            <AllBookingsExportModal
+              show={showExport}
+              onHide={() => setShowExport(false)}
+              onDownload={handleExport}
+              downloading={exporting}
+              initialFrom={exportPeriod.from}
+              initialTo={exportPeriod.to}
+              activeFilters={exportFilterLabels}
+            />
           </Container>
         </main>
       </div>
@@ -917,7 +1481,7 @@ const AllBookingsList = () => {
 
 function thStyle(textAlign, width) {
   return {
-    padding: "0.65rem 0.55rem",
+    padding: "0.35rem 0.25rem",
     fontWeight: "600",
     textTransform: "uppercase",
     color: "#495057",
@@ -936,13 +1500,12 @@ function thStyle(textAlign, width) {
   };
 }
 
-// Notification cell — identical logic to HotelBookingList.jsx's inline
-// status renderer: collapses a "Confirmed / ReConfirmed" history label
-// to just the latest state, shows On-Request rooms as orange "On
-// Request" even though the engine stamps them Confirmed, colors
-// Confirmed/ReConfirmed green, Not Confirmed red with a hint icon, and
-// any other/combined status (e.g. Cancelled) via per-segment coloring.
-function NotificationCell({ booking: b }) {
+// Status of a row as the Status column shows it — identical logic to
+// HotelBookingList.jsx's inline status renderer: collapses a "Confirmed /
+// ReConfirmed" history label to just the latest state and shows On-Request
+// rooms as "On Request" even though the engine stamps them Confirmed. Read by
+// NotificationCell below and by the Excel download.
+function resolveStatus(b) {
   const rawStatus = String(b.confirmationStatus || "");
   const rawSegments = rawStatus.split("/").map((seg) => seg.trim());
   const isConfirmHistoryCompound =
@@ -950,28 +1513,42 @@ function NotificationCell({ booking: b }) {
     rawSegments.every((seg) => ["confirmed", "reconfirmed"].includes(seg.replace(/\s+/g, "").toLowerCase()));
   const effectiveStatus = isConfirmHistoryCompound ? rawSegments[rawSegments.length - 1] : rawStatus;
   const normalizedStatus = effectiveStatus.replace(/\s+/g, "").toLowerCase();
-  const isConfirmed = normalizedStatus === "confirmed";
-  const isReconfirmed = normalizedStatus === "reconfirmed";
-  const isNotConfirmed = normalizedStatus === "notconfirmed";
-  const showConfirmIcon = isNotConfirmed;
 
   const isOnRequestRoom = /^on\s*request$/i.test(String(b.roomStatus || "").trim());
   const isOnRequestStillPending = isOnRequestRoom && !b.onRequestConfirmed;
-  if (isOnRequestStillPending && isConfirmed) {
+  if (normalizedStatus === "confirmed") {
+    return isOnRequestStillPending
+      ? { kind: "onRequestPending", label: "On Request" }
+      : { kind: "confirmed", label: "Confirmed" };
+  }
+  if (normalizedStatus === "reconfirmed") return { kind: "reconfirmed", label: "ReConfirmed" };
+  if (normalizedStatus === "notconfirmed") return { kind: "notConfirmed", label: "Not Confirmed" };
+  return { kind: "other", label: effectiveStatus || "-" };
+}
+
+// Notification cell — colors On Request orange, Confirmed/ReConfirmed
+// green, Not Confirmed red with a hint icon, and any other/combined status
+// (e.g. Cancelled) via per-segment coloring.
+function NotificationCell({ booking: b }) {
+  const { kind, label } = resolveStatus(b);
+  const isNotConfirmed = kind === "notConfirmed";
+  const showConfirmIcon = isNotConfirmed;
+
+  if (kind === "onRequestPending") {
     return (
       <span style={{ color: "#e67e22", padding: "0.32rem 0.6rem", fontSize: "0.82rem", fontWeight: "600", borderRadius: "0.375rem", display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
         On Request
       </span>
     );
   }
-  if (isConfirmed) {
+  if (kind === "confirmed") {
     return (
       <span style={{ color: "#06a301", padding: "0.32rem 0.6rem", fontSize: "0.82rem", fontWeight: "600", borderRadius: "0.375rem", display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
         Confirmed
       </span>
     );
   }
-  if (isReconfirmed) {
+  if (kind === "reconfirmed") {
     return (
       <span style={{ color: "#06a301", padding: "0.32rem 0.6rem", fontSize: "0.82rem", fontWeight: "600", borderRadius: "0.375rem", display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
         ReConfirmed
@@ -979,7 +1556,6 @@ function NotificationCell({ booking: b }) {
     );
   }
 
-  const label = isNotConfirmed ? "Not Confirmed" : effectiveStatus || "-";
   return (
     <div
       className="d-inline-flex align-items-center justify-content-center gap-2"

@@ -122,6 +122,27 @@ describe("filterHotelResults", () => {
     expect(filterHotelResults(all, { nameQuery: "   " })).toHaveLength(all.length);
   });
 
+  test("hotel name matches with or without accents", () => {
+    // Built from char codes, so the source file holds no accented letters.
+    const eAcute = String.fromCharCode(0xe9);
+    const eWithCombiningAcute = String.fromCharCode(0x65, 0x301);
+    const renamed = hotel({ id: "s1-A", name: `Le M${eAcute}ridien Paris Arc De Triomphe` });
+    const plain = hotel({ id: "s1-B", name: "Le Meridien Etoile" });
+    const decomposed = hotel({ id: "s1-C", name: `Le Royal M${eWithCombiningAcute}ridien` });
+    const list = [renamed, plain, decomposed];
+
+    expect(ids(filterHotelResults(list, { nameQuery: "le meridien" }))).toEqual([
+      "s1-A",
+      "s1-B",
+      "s1-C",
+    ]);
+    expect(ids(filterHotelResults(list, { nameQuery: `M${eAcute}RIDIEN etoile` }))).toEqual([
+      "s1-B",
+    ]);
+    expect(ids(filterHotelResults(list, { nameQuery: "arc triomphe" }))).toEqual(["s1-A"]);
+    expect(ids(filterHotelResults(list, { nameQuery: "royal meridien" }))).toEqual(["s1-C"]);
+  });
+
   test("star rating keeps that rating only", () => {
     expect(ids(filterHotelResults(all, { starRating: 4 }))).toEqual([
       "s1-IN5",

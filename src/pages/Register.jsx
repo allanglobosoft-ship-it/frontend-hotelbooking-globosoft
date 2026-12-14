@@ -141,7 +141,15 @@ const describeServerError = (error) => {
   let message = "";
   let fieldErrors = null;
 
-  if (typeof data === "string" && data.trim()) {
+  // An HTML page instead of an API reply: nginx answers some failures itself
+  // (413 when the upload is over its body-size limit, 502/504 when the
+  // backend is down or slow), so Spring never sees the request. The toast
+  // used to print that page's raw markup. Skip it and use the status-based
+  // messages below instead.
+  const isHtmlPage =
+    typeof data === "string" && /^\s*</.test(data) && /<(html|body|head|title)[\s>]/i.test(data);
+
+  if (typeof data === "string" && data.trim() && !isHtmlPage) {
     message = data.trim();
   } else if (data && typeof data === "object") {
     if (data.errors && typeof data.errors === "object" && !Array.isArray(data.errors)) {
@@ -166,7 +174,9 @@ const describeServerError = (error) => {
 
   if (!message) {
     if (res) {
-      if (res.status === 413) message = "The uploaded file is too large. Please choose a smaller file (max 10 MB).";
+      // No size in this text: nginx's limit (if it sent the 413) can be lower
+      // than the 10 MB the file picker allows.
+      if (res.status === 413) message = "The trade licence file is too large for the server to accept. Please upload a smaller file (a compressed PDF or a lower-resolution photo) and try again.";
       else if (res.status === 401 || res.status === 403) message = "The registration service refused the request. Please reload the page and try again.";
       else if (res.status >= 500) message = `The server could not process the registration (HTTP ${res.status}). Please try again in a moment.`;
       else message = `Registration failed (HTTP ${res.status}).`;
@@ -322,15 +332,8 @@ const Register = () => {
 
       const currencyData = Array.isArray(response.data) ? response.data : [];
       setCurrencies(currencyData);
-
-      // Auto-select first currency if none selected
-      if (currencyData.length > 0 && !formData.currency) {
-        console.log("Auto-selecting currency:", currencyData[0].currencyId);
-        setFormData(prev => ({
-          ...prev,
-          currency: currencyData[0].currencyId
-        }));
-      }
+      // No auto-select — the dropdown stays on "Select currency" until the
+      // user picks one; required-field validation enforces a choice.
     } catch (error) {
       console.log("axios call error for currency list : ", error);
     }
@@ -451,6 +454,7 @@ const Register = () => {
       // if (!formData.markup) newErrors.markup = "Markup is required";
 
     } else if (currentStep === 2) {
+      if (!formData.salutation) newErrors.salutation = "Salutation is required";
       if (!formData.firstName.trim()) newErrors.firstName = "First Name is required";
       if (!formData.lastName.trim()) newErrors.lastName = "Last Name is required";
       if (!formData.mobileNumber.trim()) newErrors.mobileNumber = "Mobile Number is required";
@@ -552,6 +556,7 @@ const Register = () => {
       newErrors.agentCategoryId = "Company Type or Agent category is required";
     if (!formData.currency) newErrors.currency = "Currency is required";
     // if (!formData.markup) newErrors.markup = "Markup is required";
+    if (!formData.salutation) newErrors.salutation = "Salutation is required";
     if (!formData.firstName.trim())
       newErrors.firstName = "First Name is required";
     if (!formData.lastName.trim()) newErrors.lastName = "Last Name is required";
@@ -1191,20 +1196,28 @@ const Register = () => {
                         <Row className="g-3">
                           <Col md={2}>
                             <Form.Group>
-                              <Form.Label className="form-label">Salutation</Form.Label>
+                              <Form.Label className="form-label">
+                                Salutation <span className="required">*</span>
+                              </Form.Label>
                               <Form.Select
                                 name="salutation"
                                 value={formData.salutation}
                                 onChange={handleChange}
-                                className="form-input"
+                                className={`form-input ${errors.salutation ? 'is-invalid' : ''}`}
                               >
                                 <option value="">Select</option>
                                 {SALUTATIONS.map((s) => (
                                   <option key={s} value={s}>
                                     {s}
                                   </option>
+                                  
                                 ))}
                               </Form.Select>
+                              {errors.salutation && (
+                                <Form.Control.Feedback type="invalid">
+                                  {errors.salutation}
+                                </Form.Control.Feedback>
+                              )}
                             </Form.Group>
                           </Col>
 

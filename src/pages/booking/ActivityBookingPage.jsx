@@ -13,6 +13,7 @@ import {
 } from "react-bootstrap";
 import { FaTicketAlt, FaCheckCircle, FaCalendarAlt, FaMapMarkerAlt, FaUsers, FaClock, FaPlus, FaRoute } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import { toast } from "react-hot-toast";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
@@ -339,6 +340,8 @@ const ActivityBookingPage = () => {
   };
 
   const confirmBooking = async () => {
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     const { errors, hasErrors } = validateForm();
 
     if (hasErrors) {

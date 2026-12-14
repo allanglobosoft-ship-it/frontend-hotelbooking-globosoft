@@ -20,6 +20,12 @@ import BackButton from "../../components/BackButton";
 import "../../styles/CityMapping.css";
 import AutomatedCityMappingButton from "./autocitymap/AutomatedCityMappingButton";
 
+// ATHARVA_V2 is shown as ATHARVA_V2_API, like everywhere else in the app, but
+// api_city_mapping stores it as atharva_v2: a platform whose label is not its
+// provider key is mapped here before anything is sent to the backend.
+const PLATFORM_API_PROVIDER = { ATHARVA_V2_API: "atharva_v2" };
+const apiProviderOf = (platform) => PLATFORM_API_PROVIDER[platform] || platform;
+
 const CityMapping = () => {
   const [loading, setLoading] = useState(false);
   const [mappings, setMappings] = useState([]);
@@ -39,6 +45,7 @@ const CityMapping = () => {
     "Atharva",
     "Grn",
     "Goglobal",
+    "ATHARVA_V2_API",
   ]);
 
   // Row-wise selections and status per platform in the overview table
@@ -141,6 +148,45 @@ const CityMapping = () => {
     apiCityId: "",
   });
 
+  // A city can be mapped to several cities of one platform (Kochi to the
+  // platform's Kochi, Cochin and Ernakulam): one row each. These are the rows
+  // the chosen master city already has for the chosen platform.
+  const [existingRows, setExistingRows] = useState([]);
+  const [existingLoading, setExistingLoading] = useState(false);
+
+  const loadExistingRows = async (masterCountryId, masterCityId, platform) => {
+    if (!masterCityId || !platform) {
+      setExistingRows([]);
+      return;
+    }
+    setExistingLoading(true);
+    try {
+      const res = await axiosInstance.get("/api/cityMapping", {
+        params: {
+          apiProvider: apiProviderOf(platform).toLowerCase(),
+          countryId: masterCountryId || undefined,
+          cityId: masterCityId,
+          page: 0,
+          limit: 100,
+        },
+      });
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      setExistingRows(rows.filter((r) => !r.isDeleted));
+    } catch (e) {
+      setExistingRows([]);
+    } finally {
+      setExistingLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadExistingRows(
+      formData.masterCountryId,
+      formData.masterCityId,
+      formData.apiProvider,
+    );
+  }, [formData.masterCountryId, formData.masterCityId, formData.apiProvider]);
+
   // Generic form input handler
   const handleChange = (e) => {
     const { name, value } = e.target;
@@ -194,7 +240,7 @@ const CityMapping = () => {
 
   const platformCountryApis = {
     Iwtx: {
-      countries: "api/iwtx/countrylist",
+      countries: "/api/iwtx/countrylist",
     },
     Darina: {
       countries: "/api/darina/countrylist",
@@ -221,11 +267,14 @@ const CityMapping = () => {
     Goglobal: {
       countries: "/api/goglobal/countrylist",
     },
+    ATHARVA_V2_API: {
+      countries: "/api/atharva-v2/countrylist",
+    },
   };
 
   const platformCityApis = {
     Iwtx: {
-      cities: "api/iwtx/citylist",
+      cities: "/api/iwtx/citylist",
     },
     Darina: {
       cities: "/api/darina/citylist",
@@ -251,6 +300,9 @@ const CityMapping = () => {
     },
     Goglobal: {
       cities: "/api/goglobal/citylist",
+    },
+    ATHARVA_V2_API: {
+      cities: "/api/atharva-v2/citylist",
     },
   };
 
@@ -383,7 +435,7 @@ const CityMapping = () => {
 
     try {
       let searchReq = {
-        apiProvider: platform.toLowerCase(),
+        apiProvider: apiProviderOf(platform).toLowerCase(),
         apiCountryId,
         apiCityId,
       };
@@ -451,24 +503,29 @@ const CityMapping = () => {
     }
 
     try {
-      const res = await axiosInstance.post("/api/cityMapping/save", formData);
-      setMappings((prev) => [...prev, res.data]);
-      toast.success("Mapping added successfully ✅");
-
-      // Reset form
-      setFormData({
-        masterCountryId: "",
-        masterCityId: "",
-        apiProvider: "",
-        apiCountryId: "",
-        apiCityId: "",
+      const res = await axiosInstance.post("/api/cityMapping/save", {
+        ...formData,
+        apiProvider: apiProviderOf(formData.apiProvider),
       });
-      setSelectedCountryOption(null);
-      setSelectedCityOption(null);
+      setMappings((prev) => [...prev, res.data]);
+      toast.success(
+        "Mapping added ✅ — pick another platform city to map this city to more than one",
+      );
+
+      // Only the platform city is cleared: the master city, platform and
+      // platform country stay, so the next platform city of the same city
+      // (Kochi: Kochi, then Cochin, then Ernakulam) can be added straight away.
+      setFormData((prev) => ({ ...prev, apiCityId: "" }));
+      setSelectedPlatformCityOption(null);
+      loadExistingRows(
+        formData.masterCountryId,
+        formData.masterCityId,
+        formData.apiProvider,
+      );
     } catch (err) {
-      // The backend refuses a second mapping for an already-mapped city
-      // (409 with a message naming the city) — show that instead of the
-      // generic text so the user knows to unmap the existing row first.
+      // The backend refuses a platform city of another platform country
+      // than the city's existing rows (409 with a message naming the city)
+      // — show that instead of the generic text.
       toast.error(err?.response?.data?.message || "Failed to save mapping ❌");
       console.error(err);
     }
@@ -490,6 +547,9 @@ const CityMapping = () => {
     // GoGlobal same shape as the others — numeric CountryId picker
     // then city picker paged from goglobal_destinations.
     Goglobal: { showCountry: true, showCity: true },
+    // ATHARVA_V2 same shape — numeric CountryId picker, then cities from
+    // atharva_v2_city (both loaded from the supplier the first time).
+    ATHARVA_V2_API: { showCountry: true, showCity: true },
     // add more platforms as needed
   };
 
@@ -732,6 +792,38 @@ const CityMapping = () => {
                       </Button>
                     </Col>
                   </Row>
+
+                  {formData.masterCityId && formData.apiProvider && (
+                    <div className="small">
+                      <span className="text-muted me-2">
+                        Already mapped for {formData.apiProvider}:
+                      </span>
+                      {existingLoading ? (
+                        <Spinner animation="border" size="sm" />
+                      ) : existingRows.length === 0 ? (
+                        <span className="text-muted">none yet</span>
+                      ) : (
+                        existingRows.map((r) => (
+                          <Badge
+                            key={r.id}
+                            bg="light"
+                            text="dark"
+                            className="border me-1 fw-normal"
+                          >
+                            platform city {r.apiCityId}
+                            {r.apiCityCode ? ` (${r.apiCityCode})` : ""} ·
+                            mapping {r.id}
+                          </Badge>
+                        ))
+                      )}
+                      <div className="text-muted mt-1">
+                        A city can be mapped to several cities of one platform
+                        (for example Kochi to Kochi, Cochin and Ernakulam): add
+                        them one at a time. They must all be in the same
+                        platform country.
+                      </div>
+                    </div>
+                  )}
                 </Card.Body>
               </Card>
               {/* Mappings Table */}

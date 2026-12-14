@@ -75,7 +75,9 @@ export default function Supplier({ value, onChange }) {
                       (e.currentTarget.style.backgroundColor = "white")
                     }
                     onClick={() => {
-                      onChange(opt.id);
+                      // The whole option goes along too, for pages that
+                      // compare supplier codes (All Bookings).
+                      onChange(opt.id, opt);
                       setIsOpen(false);
                       setSearchTerm("");
                     }}

@@ -395,6 +395,26 @@ export const PARTNER_COMMON_ROUTES = [
   "/landingPage",
 ];
 
+/**
+ * Supplier logins only: the room list and booking pages of hotels sold by the
+ * API suppliers, which these features' searches open. A Supplier may walk
+ * through a booking up to its last step but never makes it
+ * (utils/supplierBookingAccess.js and the backend's SupplierBookingBlock).
+ */
+const SUPPLIER_HOTEL_ROUTES = [
+  "/api-room-list",
+  "/api-booking-page-hotels",
+  "/hotel-booking-page",
+];
+const SUPPLIER_HOTEL_FEATURES = [
+  "nb_hotel",
+  "nb_24hr",
+  "nb_last_minute",
+  "nb_long_stay",
+  "nb_day_stay",
+  "nb_religious",
+];
+
 const FEATURE_BY_CODE = Object.fromEntries(PARTNER_FEATURES.map((f) => [f.code, f]));
 
 /**
@@ -463,9 +483,16 @@ export const isPartnerCommonRoute = (pathname) =>
  * The route-guard decision: true when the path is a partner-common route or
  * is unlocked by one of the approved feature codes.
  */
-export function isPathAllowedForPartner(pathname, approvedCodes) {
+export function isPathAllowedForPartner(pathname, approvedCodes, role) {
   if (isPartnerCommonRoute(pathname)) return true;
   const approved = new Set(approvedCodes || []);
+  if (
+    String(role || "").trim().toLowerCase() === "supplier" &&
+    SUPPLIER_HOTEL_ROUTES.some((r) => matchesRoutePattern(r, pathname)) &&
+    SUPPLIER_HOTEL_FEATURES.some((c) => approved.has(c))
+  ) {
+    return true;
+  }
   return featuresForPath(pathname).some((c) => approved.has(c));
 }
 

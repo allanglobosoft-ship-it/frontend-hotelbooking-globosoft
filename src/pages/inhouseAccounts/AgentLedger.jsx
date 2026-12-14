@@ -64,6 +64,8 @@ const ENTRY_TYPES = [
   { value: "BOOKING_DEBIT", label: "Booking made" },
   { value: "CANCELLATION_CREDIT", label: "Booking cancelled" },
   { value: "CANCELLATION_NOT_REFUNDED", label: "Cancelled, not refunded" },
+  { value: "CANCELLATION_CHARGE_LOWERED", label: "Cancellation charge lowered" },
+  { value: "CANCELLATION_CHARGE_RAISED", label: "Cancellation charge raised" },
   { value: "RECEIPT_CREDIT", label: "Money paid in" },
   { value: "ADDITIONAL_CREDIT", label: "Credit added" },
   { value: "CREDIT_LIMIT_INCREASE", label: "Limit raised" },
@@ -102,6 +104,7 @@ const MODULES = [
   { value: "SENIOR_CITIZEN", label: "Senior Citizen" },
   { value: "STUDENT", label: "Student" },
   { value: "ACTIVITY", label: "Activity" },
+  { value: "OFFLINE", label: "Offline" },
   { value: "TRIP", label: "Trip" },
   { value: "ACCOUNTS", label: "Accounts" },
   { value: "OTHER", label: "Other" },
@@ -118,6 +121,13 @@ const BLANK_ADJUST = { agentId: "", action: "ADD", amount: "", remarks: "" };
 const isManualAdjustment = (e) =>
   e.sourceModule === "ACCOUNTS" &&
   (e.entryType === "ADJUSTMENT_CREDIT" || e.entryType === "ADJUSTMENT_DEBIT");
+
+// Finance changed a cancelled booking's cancellation charge (Finance →
+// Refund Review → Cancellation Charges): its own line, next to the
+// cancellation's line.
+const isChargeChange = (e) =>
+  e.entryType === "CANCELLATION_CHARGE_LOWERED" ||
+  e.entryType === "CANCELLATION_CHARGE_RAISED";
 
 const validateAdjust = (form, agent) => {
   const errors = {};
@@ -563,7 +573,17 @@ export default function AgentLedger() {
                 they had left to spend right after it. A cancelled
                 non-refundable booking shows as <b>Cancelled, not refunded</b>:
                 nothing goes back to the agent's credit, and only the Finance
-                team can refund it.
+                team can refund it. An <b>offline booking</b> is charged when
+                our team confirms it. Cancelled before its cancellation
+                deadline, the amount goes back (<b>Booking cancelled</b>);
+                cancelled after the deadline, it shows as{" "}
+                <b>Cancelled, not refunded</b>. One cancelled before it was
+                confirmed was never charged, so it has no line here. When the
+                Finance team later agrees a refund on a cancelled booking, the
+                amount given back shows as its own line,{" "}
+                <b>Cancellation charge lowered</b> (<b>Cancellation charge
+                raised</b> when the charge goes up); the cancellation's own
+                line stays as it was.
                 {isAdmin && (
                   <>
                     {" "}
@@ -831,7 +851,7 @@ export default function AgentLedger() {
                                 {e.remarks}
                               </div>
                             )}
-                            {isManualAdjustment(e) &&
+                            {(isManualAdjustment(e) || isChargeChange(e)) &&
                               e.createdBy &&
                               e.createdBy !== "system" && (
                                 <div className="small text-muted">

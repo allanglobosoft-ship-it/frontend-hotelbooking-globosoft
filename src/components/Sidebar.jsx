@@ -26,7 +26,7 @@ import {
   KeyRound,
   Plug,
 } from "lucide-react";
-import { FaAd, FaBrain, FaBullhorn, FaBullseye, FaFileAlt, FaImages, FaRobot, FaTags, FaUser } from "react-icons/fa";
+import { FaBullhorn, FaFileAlt, FaImages, FaRobot, FaTags, FaUser } from "react-icons/fa";
 import axiosInstance from "./AxiosInstance";
 // Booking-code search box — hidden for now. To bring it back, uncomment this
 // import, the three blocks marked "Booking-code search (hidden)" below, and
@@ -36,6 +36,7 @@ import { isAgentComingSoon, COMING_SOON_TITLE } from "../config/agentComingSoon"
 import { isPartnerRole } from "../config/partnerFeatures";
 import PartnerSidebar from "./PartnerSidebar";
 import { getUserRole, getCurrentActiveRole, setCurrentActiveRole, getUserName } from "../utils/authSession";
+import useHiddenMenuCodes from "../hooks/useHiddenMenuCodes";
 
 
 let labelForDashboard = " ";
@@ -111,19 +112,11 @@ function SubmenuPendingBadge({ count }) {
 export default function Sidebar() {
   const [show, setShow] = useState(false);
   const handleClose = () => setShow(false);
-  const handleShow = () => setShow(true);
   const [openGroups, setOpenGroups] = useState({});
   const sidebarRef = useRef(null);
   const offcanvasRef = useRef(null);
   const [hotelId, setHotelId] = useState(null);
 
-  /**
-   * Codes that super_admin has explicitly HIDDEN for the caller's role,
-   * fetched once on mount from /api/sidebar/hidden-menus. Empty set on
-   * error → sidebar keeps its full hardcoded menu (fail-open, so a
-   * transient DB hiccup never blanks the sidebar).
-   */
-  const [hiddenCodes, setHiddenCodes] = useState(() => new Set());
   /**
    * PENDING self-registration counts per Approvals submenu entry, keyed by
    * the child's menu code. The Approvals label shows their sum so admins
@@ -132,11 +125,6 @@ export default function Sidebar() {
    * fetch it.
    */
   const [approvalsPendingByCode, setApprovalsPendingByCode] = useState({});
-  // Entries hidden by super_admin are left out so the total always equals
-  // the sum of the counts visible in the expanded submenu.
-  const approvalsPendingCount = Object.entries(approvalsPendingByCode)
-    .filter(([code]) => !hiddenCodes.has(code))
-    .reduce((sum, [, n]) => sum + n, 0);
 
   // Desktop sidebar collapse (remembered across reloads). When collapsed the
   // <aside> is removed so the page content reclaims the space, and a small
@@ -194,6 +182,19 @@ export default function Sidebar() {
     getCurrentActiveRole().toLowerCase() ||
     storedRoles[0] ||
     "";
+
+  /**
+   * Codes that super_admin has explicitly HIDDEN for the caller's role
+   * (Masters → Assign Menu). Empty set on error → sidebar keeps its full
+   * hardcoded menu (fail-open, so a transient DB hiccup never blanks the
+   * sidebar). Applied via roleAllows in renderSidebar.
+   */
+  const hiddenCodes = useHiddenMenuCodes(currentRole);
+  // Entries hidden by super_admin are left out so the total always equals
+  // the sum of the counts visible in the expanded submenu.
+  const approvalsPendingCount = Object.entries(approvalsPendingByCode)
+    .filter(([code]) => !hiddenCodes.has(code))
+    .reduce((sum, [, n]) => sum + n, 0);
 
   // Sub-account (sub-agent / sub-user) logins use a "prefix.mainAgent"
   // username, which always contains a dot; main-agent login usernames are
@@ -272,38 +273,6 @@ export default function Sidebar() {
     })();
     return () => {
       cancelled = true;
-    };
-  }, [currentRole]);
-
-  // Fetch the per-role hidden-menu set from the backend once per role
-  // change. Fail-open — any error keeps the full hardcoded menu visible,
-  // so a network hiccup can never blank the sidebar. Applied via
-  // roleAllows below (returns false when the item's code is in the set).
-  // Also re-fetched when the Assign Menu screen saves or resets a role
-  // ("sidebarHiddenMenusChanged"), so the change shows without a reload.
-  useEffect(() => {
-    if (!currentRole) {
-      setHiddenCodes(new Set());
-      return undefined;
-    }
-    let cancelled = false;
-    const loadHiddenCodes = async () => {
-      try {
-        const res = await axiosInstance.get("/api/sidebar/hidden-menus", {
-          params: { role: currentRole },
-        });
-        if (cancelled) return;
-        const codes = Array.isArray(res?.data?.codes) ? res.data.codes : [];
-        setHiddenCodes(new Set(codes));
-      } catch (_) {
-        if (!cancelled) setHiddenCodes(new Set());
-      }
-    };
-    loadHiddenCodes();
-    window.addEventListener("sidebarHiddenMenusChanged", loadHiddenCodes);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("sidebarHiddenMenusChanged", loadHiddenCodes);
     };
   }, [currentRole]);
 
@@ -506,6 +475,9 @@ export function buildSidebarItems({ currentRole, hotelId, dashboardPath }) {
             { label: "Bulk (Auto) Mapping", to: "/masters/city-mapping-bulk", roles: ["super_admin"] },
             { label: "Hotel", to: "/masters/hotel-mapping" },
             { label: "Fetch Hotels", to: "/masters/fetch-new-hotels" },
+            // RateHawk hotel static data: daily incremental dump + full refresh
+            // after a missed day, as RateHawk requires (status + manual runs).
+            { label: "RateHawk Static Data", to: "/masters/ratehawk-static-data" },
 
             // Nested subgroup — a child carrying its own `children` renders as
             // a collapsible accordion inside the group (see the group renderer
@@ -657,7 +629,7 @@ export function buildSidebarItems({ currentRole, hotelId, dashboardPath }) {
         { code: "reg_ayurveda",      label: "Ayurveda",                       to: "/registration/ayurveda" },
         { code: "reg_scheffer",      label: "Chauffeur Driver and Limousine", to: "/registration/schefferDriver" },
         { code: "reg_package_addons", label: "Build Your Own Package Add-Ons", to: "/registration/package-addons" },
-      ],
+      ], 
     },
     {
       code: "top_registration", // same visibility bucket — agent variant of the same top-level slot
@@ -697,7 +669,7 @@ export function buildSidebarItems({ currentRole, hotelId, dashboardPath }) {
           code: "nb_offline",
           label: "Offline",
           to: "/new-booking/offline-search",
-          roles: ["admin", "agent"],
+          roles: ["admin","agent"],
         },
         { code: "nb_restaurant",    label: "Restaurant",       to: "/new-booking/restaurant" },
         { code: "nb_honeymoon",     label: "Honeymoon Package", to: "/new-booking/honeymoon" },
@@ -721,7 +693,7 @@ export function buildSidebarItems({ currentRole, hotelId, dashboardPath }) {
           to: "/new-booking/religious",
         },
 
-         // Flight flow
+         // Flight flow 
         {
           label: "Flight",
           to: "/new-booking/flight",
@@ -796,7 +768,7 @@ export function buildSidebarItems({ currentRole, hotelId, dashboardPath }) {
           code: "bl_offline",
           label: "Offline",
           to: "/booking-details/offline-booking-list",
-          roles: ["admin", "agent"],
+          roles: ["admin","agent"],
         },
         {
           code: "bl_restaurant",
@@ -892,9 +864,19 @@ export function buildSidebarItems({ currentRole, hotelId, dashboardPath }) {
       roles: ["admin", "staff"],
       children: [
         {
+          // Its "Cancellation Charges" button (next to "Resolved") changes
+          // a cancelled hotel booking's charge after a negotiated refund.
           code: "fin_refund_review",
           label: "Refund Review",
           to: "/finance/refund-review",
+        },
+        {
+          // CC Avenue payments staff must act on: paid but not booked,
+          // being verified, flagged. Seeded as fin_card_payments in the
+          // backend's MenuItemSeeder.
+          code: "fin_card_payments",
+          label: "Card Payments",
+          to: "/finance/card-payments",
         },
       ],
     },
@@ -1019,6 +1001,13 @@ export function buildSidebarItems({ currentRole, hotelId, dashboardPath }) {
           to: "/report/hotel-booking-history",
           roles: ["admin"],
         },
+        {
+          // One file per supplier for every hotel search: hotels found and the
+          // supplier's raw XML / JSON replies, kept for 2 days.
+          label: "Supplier Search Logs",
+          to: "/report/supplier-search-logs",
+          roles: ["admin"],
+        },
       ],
     },
 
@@ -1035,11 +1024,11 @@ export function buildSidebarItems({ currentRole, hotelId, dashboardPath }) {
       ],
     },
     {
-      code: "top_agent_incentive", // agent-side variant of the same top-level slot 
+      code: "top_agent_incentive", // agent-side variant of the same top-level slot
       label: "My Incentives",
       roles: ["agent"],
       children: [
-        { label: "Dashboard", to: "/incentive/my-incentives" }, 
+        { label: "Dashboard", to: "/incentive/my-incentives" },
         { label: "My Claims", to: "/incentive/claims" },
       ],
     },
@@ -1095,18 +1084,18 @@ export function buildSidebarItems({ currentRole, hotelId, dashboardPath }) {
   ];
 }
 
-  // Filter menu based on allowed roles. Child items (and items inside
-  // groups) may also carry a `roles` key — those without one stay visible
-  // to every role that can see the parent.
-  //
-  // super_admin inherits every menu that admin can see so a SUPER_ADMIN
-  // login keeps every admin tool (Manage Masters, Reports, Registration,
-  // …) and additionally sees SUPER_ADMIN-only groups (roles: ["super_admin"]).
-  //
-  // `excludeRoles` opts individual items OUT of that inheritance — used for
-  // screens where admin's context (their own company) makes sense but
-  // super_admin's "sees everything" model doesn't (e.g., the per-company
-  // API access page super_admin governs via a different super_admin screen).
+// Filter menu based on allowed roles. Child items (and items inside
+// groups) may also carry a `roles` key — those without one stay visible
+// to every role that can see the parent.
+//
+// super_admin inherits every menu that admin can see so a SUPER_ADMIN
+// login keeps every admin tool (Manage Masters, Reports, Registration,
+// …) and additionally sees SUPER_ADMIN-only groups (roles: ["super_admin"]).
+//
+// `excludeRoles` opts individual items OUT of that inheritance — used for
+// screens where admin's context (their own company) makes sense but
+// super_admin's "sees everything" model doesn't (e.g., the per-company
+// API access page super_admin governs via a different super_admin screen).
 export function sidebarEntryAllowed(entry, role) {
   if (!entry.roles) return true;
   if (Array.isArray(entry.excludeRoles) && entry.excludeRoles.includes(role)) return false;
@@ -1340,10 +1329,17 @@ function renderSidebar({
           height: "calc(100vh - 60px)", // 👈 reserve space
           background: "var(--color-bg, #fff)",
           borderRight: "1px solid var(--color-border, #e5e7eb)",
-          // Must sit above page-level sticky strips (e.g. the hotel search
-          // .hs-summary-bar at 1020): submenus rendered inside this <aside>
-          // are trapped in its stacking context and were painted underneath.
-          // Modals / toasts use 9999+, so they still sit above the sidebar.
+          // Must sit above every page-level sticky strip. Previously 100
+          // which created a stacking context BELOW page-level sticky
+          // bars like /new-booking/hotel's .hs-summary-bar (was 1020).
+          // Any popover / submenu rendered inside this <aside> was
+          // trapped in this stacking context and painted UNDER the
+          // summary bar, hiding submenu items like the first "Hotel"
+          // entry. 1050 keeps the sidebar under the TopBar (1030? no —
+          // TopBar sits above, so pick a value clearly above every
+          // in-page sticky strip). Any element that legitimately needs
+          // to sit on top of the sidebar (modals, toasts) already uses
+          // 9999+ so no regression there.
           zIndex: 1050,
         }}
       >
@@ -1941,7 +1937,9 @@ function getIcon(label) {
       return <LayoutDashboard {...iconProps} />;
 
     // Super-admin-only identity-and-access group — Roles, Login Logs,
-    // Role Assign, Admin Management.
+    // Role Assign, Admin Management. UserCog reads as "user
+    // administration" and is distinct from the "Users" glyph already
+    // used by the "Assigned Agents" entry.
     case "User Management":
       return <UserCog {...iconProps} />;
 

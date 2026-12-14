@@ -24,6 +24,7 @@ import {
 } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
 import { clearAuthSession, getUserName, getUserRole, getCurrentActiveRole } from "../../utils/authSession";
+import { isAgentLogin } from "../../utils/supplierDisplay";
 import TopBar from "../../components/TopBar";
 import Sidebar from "../../components/Sidebar";
 
@@ -202,7 +203,7 @@ const Profile = () => {
                       }}
                     >
                       {initialsOf(profile?.name || userName)}
-              </div>
+                    </div>
                     <div className="flex-grow-1">
                       <h4 className="fw-bold mb-1">
                         {profile?.name || userName || "Signed-in User"}
@@ -221,8 +222,8 @@ const Profile = () => {
                             (Roles: {roles.join(", ")})
                           </span>
                         )}
-              </div>
-            </div>
+                      </div>
+                    </div>
                     <div className="d-flex gap-2 flex-wrap">
                       <Button
                         variant="outline-primary"
@@ -351,17 +352,22 @@ const Profile = () => {
                             className="form-control"
                           />
                         </Col>
-                        <Col md={6}>
-                          <label className="form-label fw-semibold">
-                            Markup
-                          </label>
-                          <input
-                            type="text"
-                            value={profile.markup || ""}
-                            readOnly
-                            className="form-control"
-                          />
-                        </Col>
+                        {/* The markup tier is ours: agents and their
+                            sub-accounts never see it (the backend also
+                            leaves it out for them). */}
+                        {!isAgentLogin() && (
+                          <Col md={6}>
+                            <label className="form-label fw-semibold">
+                              Markup
+                            </label>
+                            <input
+                              type="text"
+                              value={profile.markup || ""}
+                              readOnly
+                              className="form-control"
+                            />
+                          </Col>
+                        )}
                       </Row>
                     </Card.Body>
                   </Card>
@@ -427,7 +433,7 @@ const Profile = () => {
                             <div className="text-muted small mt-2">
                               Personal contact details are not stored for this
                               account type.
-              </div>
+                            </div>
                           </Card.Body>
                         </Card>
                       </Col>
@@ -461,7 +467,7 @@ const Profile = () => {
                             <FaSignOutAlt className="me-2" />
                             Logout
                           </Button>
-              </div>
+                        </div>
                       </Card.Body>
                     </Card>
                   </>

@@ -403,6 +403,9 @@ const AgentView = () => {
   // One-time post-load alert. Fires once per fresh agent fetch when either
   // Markup or Currency is missing — typical right after approval — so the
   // admin sees it without having to click one of the guarded actions first.
+  // Edit is the only way out: there is no Later button, and clicking outside
+  // or pressing Esc does not close it. Nothing is stored, so a page reload
+  // mounts the page again and the alert shows again while a value is missing.
   useEffect(() => {
     if (!agent) return;
     if (missingConfigAlertShownRef.current) return;
@@ -417,10 +420,10 @@ const AgentView = () => {
         `<b>${missing.join("</b> and <b>")}</b> for this agent.</p>` +
         `</div>`,
       icon: "warning",
-      showCancelButton: true,
       confirmButtonText: "Edit",
-      cancelButtonText: "Later",
       confirmButtonColor: "#0d6efd",
+      allowOutsideClick: false,
+      allowEscapeKey: false,
     }).then((res) => {
       if (res.isConfirmed) setShowInlineEdit(true);
     });

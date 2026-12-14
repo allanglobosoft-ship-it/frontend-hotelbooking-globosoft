@@ -92,6 +92,20 @@ function sortByPrice(results, direction) {
 }
 
 /**
+ * Text for matching a hotel name: lower case and without accents. NFD splits
+ * an accented letter into the letter and a combining mark (U+0300 to U+036F),
+ * and the marks are dropped, so "é" matches "e" and "e" matches "é".
+ */
+function foldForNameMatch(text) {
+  let out = "";
+  for (const ch of String(text ?? "").normalize("NFD")) {
+    const code = ch.charCodeAt(0);
+    if (code < 0x300 || code > 0x36f) out += ch;
+  }
+  return out.toLowerCase();
+}
+
+/**
  * The hotels that pass every filter on the results page, in the order the
  * list shows them.
  *
@@ -105,16 +119,16 @@ export function filterHotelResults(results, filters = {}, lookups = {}) {
   const twentyFourHourMap = lookups.twentyFourHourMap || {};
   let out = Array.isArray(results) ? results : [];
 
-  // Hotel name: every word must appear somewhere in the name, any case, so
-  // "smart hyde" finds "Smart Hyde Park Inn".
-  const tokens = String(filters.nameQuery || "")
+  // Hotel name: every word must appear somewhere in the name, any case, with
+  // or without accents, so "smart hyde" finds "Smart Hyde Park Inn" and
+  // "le meridien" finds "Le Méridien Paris Arc De Triomphe".
+  const tokens = foldForNameMatch(filters.nameQuery)
     .trim()
-    .toLowerCase()
     .split(/\s+/)
     .filter(Boolean);
   if (tokens.length > 0) {
     out = out.filter((hotel) => {
-      const name = String(hotel?.name || "").toLowerCase();
+      const name = foldForNameMatch(hotel?.name);
       return tokens.every((t) => name.includes(t));
     });
   }

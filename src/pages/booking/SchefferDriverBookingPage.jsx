@@ -15,6 +15,7 @@ import {
 } from "react-bootstrap";
 import { FaCar, FaUserAlt, FaCheckCircle, FaCalendarAlt, FaMapMarkerAlt, FaArrowLeft } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking, isSupplierLogin } from "../../utils/supplierBookingAccess";
 import { toast } from "react-hot-toast";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
@@ -239,10 +240,12 @@ const SchefferDriverBookingPage = () => {
   // same-priority resolution used in the payload builder below (session →
   // localStorage → fallback "1"). Kept as a plain expression, not a hook,
   // so the effects below can read the current value on every render.
-  const resolvedAgentId =
-    sessionStorage.getItem("makeYourOwnPackageAgentId") ||
-    localStorage.getItem("makeYourOwnPackageAgentId") ||
-    "1";
+  // A Supplier login has no agent, so none is looked up.
+  const resolvedAgentId = isSupplierLogin()
+    ? ""
+    : sessionStorage.getItem("makeYourOwnPackageAgentId") ||
+      localStorage.getItem("makeYourOwnPackageAgentId") ||
+      "1";
 
   // ── Fetch the agent's effective available credit ──
   // Same endpoint + fallback shape as /hotel-booking-page. On any
@@ -641,6 +644,8 @@ const SchefferDriverBookingPage = () => {
   // the Order Summary modal. Mirrors HotelBookingPage.jsx's confirmBooking.
   const submitBooking = async () => {
     if (!pendingPayload) return;
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     setIsSubmitting(true);
     try {
       const response = await axiosInstance.post("/api/scheffer/book", pendingPayload);

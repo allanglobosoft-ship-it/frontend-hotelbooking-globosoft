@@ -42,6 +42,7 @@ import "../../../styles/HotelSearch.css";
 import DashboardRedirections from "../../../components/DashboardRedirections";
 import { isAgentLogin } from "../../../utils/supplierDisplay";
 import { getCurrentActiveRole } from "../../../utils/authSession";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 
 function Counter({ value, min, max, onChange }) {
   return (
@@ -227,6 +228,10 @@ export default function SeniorCitizenSearch() {
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
 
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
+
   // Logged-in agent's name — for agent logins the booking is done by the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
   // this name is shown instead. Empty for admin/staff.
@@ -303,8 +308,8 @@ export default function SeniorCitizenSearch() {
   ];
   const channelTypeOptions = [{ value: "inhouse", label: "Inhouse" }];
 
-  // ── Display currency (rates are AED; converts for display). Defaults to
-  // the agent's configured currency; the chosen {code, factor} rides the
+  // ── Display currency (rates are AED; converts for display). Admins default
+  // to AED, agent logins to their configured currency; the chosen {code, factor} rides the
   // navigate state to the room list / booking page / create payload. ───────
   const [currencyOptions, setCurrencyOptions] = useState([]);
   const [selectedCurrency, setSelectedCurrency] = useState(null);
@@ -441,7 +446,7 @@ export default function SeniorCitizenSearch() {
 
   useEffect(() => {
     countryList();
-    (async () => {
+    if (!isSupplier) (async () => {
       try {
         const { data } = await axiosInstance.get("/api/agent?activeOnly=true");
         setAgents(Array.isArray(data) ? data : data?.content || []);
@@ -539,6 +544,11 @@ export default function SeniorCitizenSearch() {
   // `agent` already holds the selected agent (admins) or the resolved own id
   // (agent logins, set above). Stops once the operator picks a currency.
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!agent || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -554,7 +564,7 @@ export default function SeniorCitizenSearch() {
     return () => {
       cancelled = true;
     };
-  }, [agent, currencyOptions]);
+  }, [agent, currencyOptions, isAgentRole]);
 
   const aedBaseRate = useMemo(() => {
     const aed = currencyOptions.find((o) => o.code === "AED");
@@ -639,7 +649,7 @@ export default function SeniorCitizenSearch() {
       e.checkOut = "Check-out must be after check-in";
     // Agent logins book under themselves (picker hidden, id seeded above) —
     // skip this check for them or the search can never pass validation.
-    if (!isAgentRole && !agent) e.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Agent is required";
 
     // Senior-citizen rule — the booking only qualifies if at least one
     // adult across all rooms is aged 60+. Without this guard the flow
@@ -695,7 +705,7 @@ export default function SeniorCitizenSearch() {
         noOfRooms,
         destinationCityId: selectedDestination.value,
         destinationCountryId: selectedDestination.countryId,
-        agentId: Number(agent),
+        agentId: isSupplier ? null : Number(agent),
         roomConfigurations,
       };
 
@@ -967,7 +977,7 @@ export default function SeniorCitizenSearch() {
                 <Row className="g-4">
                   {/* 1. Agent — hidden for agent logins (they book under
                        themselves; the id is resolved automatically). */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                     <Col lg={4} md={6}>
                       <Form.Group>
                         <Form.Label className="fw-semibold text-dark">

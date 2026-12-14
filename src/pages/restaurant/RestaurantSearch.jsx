@@ -32,6 +32,7 @@ import { logAgentSearch } from "../../utils/agentSearchLog";
 import RestaurantCard from "./RestaurantCard";
 import AdvertisementCarousel from "../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../components/AgentCreditBalance";
+import { isSupplierLogin } from "../../utils/supplierBookingAccess";
 
 const MEAL_TYPES = ["Any", "Breakfast", "Lunch", "Dinner", "High Tea"];
 const today = () => new Date().toISOString().slice(0, 10);
@@ -85,6 +86,10 @@ const RestaurantSearch = () => {
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
 
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
+
   // Re-hydrate the form from sessionStorage when present — happens when
   // the user pressed "Back" on the booking page. Falls back to sensible
   // defaults on a fresh visit.
@@ -104,8 +109,8 @@ const RestaurantSearch = () => {
     destination: restoredCriteria?.destination || null,
     countryId: restoredCriteria?.countryId || "",
     countryName: restoredCriteria?.countryName || "",
-    agentId: restoredCriteria?.agentId || "",
-    agentName: restoredCriteria?.agentName || "",
+    agentId: (!isSupplier && restoredCriteria?.agentId) || "",
+    agentName: (!isSupplier && restoredCriteria?.agentName) || "",
     memberCount: restoredCriteria?.memberCount || 2,
     mealType: restoredCriteria?.mealType || "Any",
   });
@@ -170,6 +175,7 @@ const RestaurantSearch = () => {
 
   /** Load agents from /api/agent — same source HotelSearch uses. */
   useEffect(() => {
+    if (isSupplier) return undefined;
     let cancelled = false;
     (async () => {
       setAgentsLoading(true);
@@ -340,7 +346,7 @@ const RestaurantSearch = () => {
     // City/Place is required and is loaded only for the chosen country.
     if (!form.destination)
       err.destination = "City / Place is required";
-    if (!isAgentRole && !form.agentId) err.agentId = "Agent is required";
+    if (!isAgentRole && !isSupplier && !form.agentId) err.agentId = "Agent is required";
     if (!form.memberCount || Number(form.memberCount) < 1)
       err.memberCount = "At least 1 member";
     return err;
@@ -621,7 +627,7 @@ const RestaurantSearch = () => {
                   <Row className="g-3">
                     {/* Agent — placed first per layout request. Hidden for
                         agent logins (they book under themselves). */}
-                    {!isAgentRole && (
+                    {!isAgentRole && !isSupplier && (
                     <Col lg={4} md={6}>
                       <Form.Label className="fw-semibold text-dark">
                         <FaUserTie className="me-1 text-info" /> Agent *

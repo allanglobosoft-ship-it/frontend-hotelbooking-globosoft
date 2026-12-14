@@ -35,6 +35,7 @@ import {
 } from "react-icons/fa";
 import { useNavigate } from "react-router-dom";
 import AgentSelect from "../../components/AgentSelect";
+import { blockSupplierBooking, isSupplierLogin } from "../../utils/supplierBookingAccess";
 import toast from "react-hot-toast";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
@@ -251,6 +252,9 @@ const AyurvedaSearch = () => {
 
   // Agent — when set, the backend applies the agent's markup to every
   // listed price and we display both the original and marked-up rate.
+  // A Supplier login has no agent: the picker is hidden and prices carry no
+  // agent markup.
+  const isSupplier = isSupplierLogin();
   const [agentId, setAgentId] = useState("");
   const [agents, setAgents] = useState([]);
 
@@ -399,6 +403,7 @@ const AyurvedaSearch = () => {
   // Load the agent list once — used for the agent dropdown so the
   // search results can be priced with the agent's markup applied.
   useEffect(() => {
+    if (isSupplier) return;
     axiosInstance
       .get("/api/agent?activeOnly=true")
       .then((res) => {
@@ -495,6 +500,8 @@ const AyurvedaSearch = () => {
 
   const submitBooking = async () => {
     if (!bookingTarget) return;
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     const userId = getUserId();
     if (!userId) {
       toast.error("Please log in to book");
@@ -625,6 +632,8 @@ const AyurvedaSearch = () => {
     setComboForm((prev) => ({ ...prev, [k]: v }));
 
   const submitCombo = async () => {
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     const userId = getUserId();
     if (!userId) {
       toast.error("Please log in to book");
@@ -1329,6 +1338,7 @@ const AyurvedaSearch = () => {
                 ))}
               </Form.Select>
 
+              {!isSupplier && (
               <div style={{ minWidth: 240, maxWidth: 320 }}
                    title="Select an agent to apply their markup to displayed prices">
                 <AgentSelect
@@ -1338,6 +1348,7 @@ const AyurvedaSearch = () => {
                   onChange={(v) => setAgentId(v)}
                 />
               </div>
+              )}
 
               {activeTab === "packages" && (
                 <>

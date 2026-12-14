@@ -47,6 +47,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import Select from "react-select";
 import { toast } from "react-hot-toast";
 import axiosInstance from "../../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../../utils/supplierBookingAccess";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import QuotationPdfCard from "../../../components/quotation/QuotationPdfCard";
@@ -591,6 +592,8 @@ export default function MeetAndSpaceBookingPage() {
   // ── Confirm booking ─────────────────────────────────────────────────
   const handleConfirm = async () => {
     if (!space) return;
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     if (!validate()) {
       const fresh = collectErrors();
       toastErrors(fresh);

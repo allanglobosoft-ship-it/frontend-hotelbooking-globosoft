@@ -28,6 +28,7 @@ import {
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
+import { isSupplierLogin, SUPPLIER_CART_ID } from "../../utils/supplierBookingAccess";
 
 /**
  * v3 Make-Your-Own-Package — Step 1: unified criteria.
@@ -57,8 +58,11 @@ const MakePkgV3Form = () => {
   // Trip basics
   const [travelDate, setTravelDate] = useState(todayStr());
   const [agentList, setAgentList] = useState([]);
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
   const [agentId, setAgentId] = useState(
-    localStorage.getItem("makeYourOwnPackageAgentId") || ""
+    isSupplier ? "" : localStorage.getItem("makeYourOwnPackageAgentId") || ""
   );
 
   // Nationality
@@ -98,7 +102,7 @@ const MakePkgV3Form = () => {
     sessionStorage.setItem("makePkgFlow", V3_FLOW);
 
     // Load agents
-    axiosInstance
+    if (!isSupplier) axiosInstance
       .get("/api/agent?activeOnly=true")
       .then((r) => setAgentList(Array.isArray(r.data) ? r.data : []))
       .catch(() => setAgentList([]));
@@ -172,7 +176,7 @@ const MakePkgV3Form = () => {
   // ── submit ──────────────────────────────────────────────────────────
   const onSubmit = async (e) => {
     e.preventDefault();
-    if (!agentId) return toast.error("Pick an agent");
+    if (!isSupplier && !agentId) return toast.error("Pick an agent");
     if (!nationality) return toast.error("Pick a nationality");
     if (
       itinerary.some(
@@ -186,10 +190,13 @@ const MakePkgV3Form = () => {
     }
     if (Number(adults) < 1) return toast.error("At least 1 adult");
 
-    sessionStorage.setItem("makeYourOwnPackageAgentId", agentId);
+    sessionStorage.setItem(
+      "makeYourOwnPackageAgentId",
+      isSupplier ? SUPPLIER_CART_ID : agentId
+    );
 
     const criteria = {
-      agentId: Number(agentId),
+      agentId: isSupplier ? null : Number(agentId),
       nationalityId: nationality.value,
       nationalityCode: nationality.code,
       checkIn: travelDate,
@@ -276,6 +283,7 @@ const MakePkgV3Form = () => {
                 <Card.Body>
                   <SectionTitle>Trip basics</SectionTitle>
                   <Row className="g-3">
+                    {!isSupplier && (
                     <Col md={3}>
                       <Form.Label>
                         Agent <span className="text-danger">*</span>
@@ -292,6 +300,7 @@ const MakePkgV3Form = () => {
                         ))}
                       </Form.Select>
                     </Col>
+                    )}
                     <Col md={3}>
                       <Form.Label>
                         Nationality <span className="text-danger">*</span>

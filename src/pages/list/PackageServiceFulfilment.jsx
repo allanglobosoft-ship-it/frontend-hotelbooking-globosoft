@@ -16,7 +16,8 @@
 //     per day, while backend package.service-fulfilment.itinerary.enabled is
 //     on (the backend sends no itinerary lines otherwise): book the day by
 //     hand, or mark it "Not needed" with a reason.
-// Agents see only the statuses (never a supplier or a cost). When the last
+// Agents see only the statuses (never a supplier, a cost or a service's own
+// price: a package shows agents its total only). When the last
 // service is confirmed the booking is Confirmed (backend). Rejecting the
 // whole booking uses the existing /fulfilment/{id}/reject.
 //
@@ -29,6 +30,8 @@ import { Modal, Button, Table, Form, Spinner, Badge } from "react-bootstrap";
 import { toast } from "react-hot-toast";
 import { FaCar, FaChevronDown, FaHotel, FaPlane, FaTicketAlt } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
+import { isAgentLogin } from "../../utils/supplierDisplay";
+import { postWithChargeConfirm } from "../../utils/packageCancelCharge";
 
 const BASE = "/api/v1/package-booking/service-fulfilment";
 const REJECT_BASE = "/api/v1/package-booking/fulfilment";
@@ -304,6 +307,7 @@ const ServiceSection = ({
   embedded,
 }) => {
   const summary = tracked ? sectionSummary(summaryLines || lines) : null;
+  const hideRates = isAgentLogin();
   const [open, setOpen] = useState(!collapsible);
   const [opened, setOpened] = useState(!collapsible);
   const toggle = () => {
@@ -380,9 +384,11 @@ const ServiceSection = ({
           <tr>
             <th>{isHotel ? "Hotel" : "Service"}</th>
             {isHotel && <th style={{ width: 110 }}>Hotel ID</th>}
-            <th className="text-end" style={{ width: 150 }}>
-              {isHotel ? "Per Pax Rate" : "Rate"}
-            </th>
+            {!hideRates && (
+              <th className="text-end" style={{ width: 150 }}>
+                {isHotel ? "Per Pax Rate" : "Rate"}
+              </th>
+            )}
             {tracked && <th style={{ width: 170, paddingLeft: 20 }}>Status</th>}
             {admin && <th style={{ width: 280, paddingLeft: 20 }}>Supplier</th>}
           </tr>
@@ -397,12 +403,14 @@ const ServiceSection = ({
                 )}
               </td>
               {isHotel && <td>{line.agentSupplierHotel ? "—" : line.hotelId ?? "—"}</td>}
-              <td className="text-end">
-                {money(line.rate || 0, line.currency)}
-                {isHotel && line.agentSupplierHotel && (
-                  <div className="small text-muted">Whole stay</div>
-                )}
-              </td>
+              {!hideRates && (
+                <td className="text-end">
+                  {money(line.rate || 0, line.currency)}
+                  {isHotel && line.agentSupplierHotel && (
+                    <div className="small text-muted">Whole stay</div>
+                  )}
+                </td>
+              )}
               {tracked && (
                 <td style={{ paddingLeft: 20 }}>
                   <StatusBadge
@@ -1325,7 +1333,7 @@ const BookHotelCard = ({
           Book Hotel
           {summary && <StatusBadge status={summary.status} label={summary.label} variants={LINE_VARIANTS} />}
         </button>
-        {/* Status / Reject booking, then the open-close arrow at the far right. */}
+        {/* Status, then the open-close arrow at the far right. */}
         <span className="d-flex align-items-center gap-2 ms-auto">
           {headerExtra}
           <button
@@ -1871,7 +1879,7 @@ const BookTransferCard = ({
                 <strong>{line.name}</strong>
                 {line.dayDate && <span className="text-muted">{line.dayDate}</span>}
                 {line.flightNumber && <span className="text-muted">· Flight {line.flightNumber}</span>}
-                {line.serviceType === "TRANSFER" && line.rate != null && (
+                {line.serviceType === "TRANSFER" && line.rate != null && !isAgentLogin() && (
                   <span className="text-muted">· {money(line.rate, line.currency)}</span>
                 )}
                 {tracked && (
@@ -2091,9 +2099,13 @@ const RejectModal = ({ show, bookingId, onHide, onDone }) => {
     if (!ok) return;
     setSaving(true);
     try {
-      const res = await axiosInstance.post(`${REJECT_BASE}/${bookingId}/reject`, {
-        reason: reason.trim(),
-      });
+      const res = await postWithChargeConfirm((accept) =>
+        axiosInstance.post(`${REJECT_BASE}/${bookingId}/reject`, {
+          reason: reason.trim(),
+          ...accept,
+        }),
+      );
+      if (!res) return;
       toast.success(res?.data?.message || "Booking rejected and cancelled.");
       onDone();
       onHide();
@@ -2243,8 +2255,9 @@ export const ServiceFulfilmentSections = ({
     (l) => l.serviceType === "ARRIVAL_TRANSFER" || l.serviceType === "DEPARTURE_TRANSFER",
   );
 
-  // The booking's overall status and the whole-booking Reject sit on the
-  // Book Hotel card (the first of the three).
+  // The booking's overall status sits on the Book Hotel card (the first of
+  // the three). The whole-booking "Reject booking" button was removed from
+  // this heading at the client's request.
   const hotelHeaderExtra = data ? (
     <span className="d-flex align-items-center gap-2">
       {tracked && data.totalCount > 0 && (
@@ -2255,16 +2268,6 @@ export const ServiceFulfilmentSections = ({
           } services confirmed`}
           variants={OVERALL_VARIANTS}
         />
-      )}
-      {admin && data.canReject && (
-        <Button
-          size="sm"
-          variant="outline-danger"
-          style={{ fontSize: "0.75rem", padding: "1px 8px" }}
-          onClick={() => setShowReject(true)}
-        >
-          Reject booking
-        </Button>
       )}
     </span>
   ) : null;
@@ -2387,7 +2390,7 @@ export const ServiceFulfilmentSections = ({
 
     return (
       <>
-        {/* The booking's status and Reject booking go into the card's heading. */}
+        {/* The booking's status goes into the card's heading. */}
         {headerTarget && hotelHeaderExtra && createPortal(hotelHeaderExtra, headerTarget)}
         <div className="border-top mt-2 pt-2">
           {!data && (

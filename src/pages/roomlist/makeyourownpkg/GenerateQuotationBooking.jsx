@@ -34,6 +34,7 @@ import {
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../../utils/supplierBookingAccess";
 import toast from "react-hot-toast";
 import "../../../styles/HotelBookingPage.css";
 import "../../../styles/MakePkgBookingPage.css";
@@ -496,6 +497,8 @@ const GenerateQuotationBooking = () => {
   };
 
   const confirmBooking = async () => {
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     setIsSubmitting(true);
     try {
       const hotels = getHotels();

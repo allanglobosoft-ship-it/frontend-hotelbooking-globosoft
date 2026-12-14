@@ -45,8 +45,10 @@ import AddOnServicesPanel, {
   buildAddOnLineItemsForPayload,
 } from "../../../components/AddOnServicesPanel";
 import axiosInstance from "../../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../../utils/supplierBookingAccess";
 import toast from "react-hot-toast";
 import { REFUND_NON_REFUNDABLE, refundLabelText } from "../../../utils/refundLabel";
+import { packageCutoffDay } from "../../../utils/rateDeadline";
 import "../../../styles/HotelBookingPage.css";
 import "../../../styles/MakePkgBookingPage.css";
 import "../../../styles/MakeYourOwnPackageV2.css";
@@ -1401,6 +1403,8 @@ const MakePkgBookingPageV2 = () => {
 
   // Confirm and submit booking
   const confirmBooking = async () => {
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     setIsSubmitting(true);
     try {
       const hotels = getHotels();
@@ -1511,8 +1515,9 @@ const MakePkgBookingPageV2 = () => {
               return `${year}-${month}-${day}T00:00:00`;
             } else {
               // The backend's own last free day, when the rate carries it.
+              // (RateHawk's exact time saves the day before — packages go by day.)
               if (hotel.refundTerms?.cutoff) {
-                return `${hotel.refundTerms.cutoff}T00:00:00`;
+                return `${packageCutoffDay(hotel.refundTerms)}T00:00:00`;
               }
               // Refundable: 2 days before earliest fromDate from cancellationPolicy
               const policies = hotel.cancellationPolicy || [];
@@ -2746,7 +2751,7 @@ const MakePkgBookingPageV2 = () => {
               Review the package, enter the guest details, then continue to the
               policies and order summary. Nothing is booked until you confirm on
               the final summary.
-            </div>
+                          </div>
 
             {/* (Old "Confirm Booking" totals card removed — the same
                 breakdown now lives in the sticky Package Summary
@@ -2788,7 +2793,7 @@ const MakePkgBookingPageV2 = () => {
                             <Badge bg="danger">
                               {primaryGuestErrorCount} to fix
                             </Badge>
-                          )}
+                        )}
                         </span>
                       </h5>
                     </Accordion.Header>
@@ -2796,7 +2801,7 @@ const MakePkgBookingPageV2 = () => {
                       <div className="text-muted small myop-v2-section-intro">
                         Lead guest for this booking. The name entered here is
                         also pre-filled as the first guest of each room below.
-                      </div>
+                            </div>
                       <Form className="booking-form">
                         <Row className="g-2">
                           <Col md={2}>
@@ -2815,7 +2820,7 @@ const MakePkgBookingPageV2 = () => {
                                 !!validationErrors.primaryGuest_salutation
                               }
                               required
-                            >
+                                      >
                               <option value="">Select</option>
                               <option value="Mr">Mr</option>
                               <option value="Mrs">Mrs</option>
@@ -2843,7 +2848,7 @@ const MakePkgBookingPageV2 = () => {
                                 !!validationErrors.primaryGuest_firstName
                               }
                               required
-                            />
+                                          />
                             <Form.Control.Feedback type="invalid">
                               {validationErrors.primaryGuest_firstName}
                             </Form.Control.Feedback>
@@ -3522,7 +3527,7 @@ const MakePkgBookingPageV2 = () => {
                                   <span className="text-muted small">Optional</span>
                                 </div>
                                 <Row className="g-3 mb-2">
-                                  {/* Tourism Dirhams */}
+                                {/* Tourism Dirhams */}
                                   <Col md={4}>
                                     <Form.Label>
                                       Tourism Dirhams (AED)
@@ -3541,48 +3546,48 @@ const MakePkgBookingPageV2 = () => {
                                       min="0"
                                     />
                                   </Col>
-                                  {/* Booking Confirmation */}
+                                {/* Booking Confirmation */}
                                   <Col md={8}>
-                                    <Form.Label className="mb-2">
+                                  <Form.Label className="mb-2">
                                       Voucher option
-                                    </Form.Label>
-                                    <div>
-                                      <Form.Check
-                                        type="radio"
-                                        label="Book & Voucher"
-                                        name={`bookingConfirmation-${hotelIndex}`}
-                                        value="Book & Voucher"
-                                        checked={
-                                          hotelBookingConfirmation[hotelIndex] ===
-                                          "Book & Voucher"
-                                        }
-                                        onChange={(e) =>
-                                          setHotelBookingConfirmation({
-                                            ...hotelBookingConfirmation,
-                                            [hotelIndex]: e.target.value,
-                                          })
-                                        }
-                                        inline
-                                        className="me-3"
-                                      />
-                                      <Form.Check
-                                        type="radio"
-                                        label="Book Now & Voucher later"
-                                        name={`bookingConfirmation-${hotelIndex}`}
-                                        value="Book Now & Voucher later"
-                                        checked={
-                                          hotelBookingConfirmation[hotelIndex] ===
-                                          "Book Now & Voucher later"
-                                        }
-                                        onChange={(e) =>
-                                          setHotelBookingConfirmation({
-                                            ...hotelBookingConfirmation,
-                                            [hotelIndex]: e.target.value,
-                                          })
-                                        }
-                                        inline
-                                      />
-                                    </div>
+                                  </Form.Label>
+                                  <div>
+                                    <Form.Check
+                                      type="radio"
+                                      label="Book & Voucher"
+                                      name={`bookingConfirmation-${hotelIndex}`}
+                                      value="Book & Voucher"
+                                      checked={
+                                        hotelBookingConfirmation[hotelIndex] ===
+                                        "Book & Voucher"
+                                      }
+                                      onChange={(e) =>
+                                        setHotelBookingConfirmation({
+                                          ...hotelBookingConfirmation,
+                                          [hotelIndex]: e.target.value,
+                                        })
+                                      }
+                                      inline
+                                      className="me-3"
+                                    />
+                                    <Form.Check
+                                      type="radio"
+                                      label="Book Now & Voucher later"
+                                      name={`bookingConfirmation-${hotelIndex}`}
+                                      value="Book Now & Voucher later"
+                                      checked={
+                                        hotelBookingConfirmation[hotelIndex] ===
+                                        "Book Now & Voucher later"
+                                      }
+                                      onChange={(e) =>
+                                        setHotelBookingConfirmation({
+                                          ...hotelBookingConfirmation,
+                                          [hotelIndex]: e.target.value,
+                                        })
+                                      }
+                                      inline
+                                    />
+                                  </div>
                                   </Col>
                                 </Row>
 
@@ -3991,7 +3996,7 @@ const MakePkgBookingPageV2 = () => {
 
                   {/* Itinerary Option Section */}
                   <Accordion.Item eventKey="0" className="mb-2">
-                    <Accordion.Header>
+                      <Accordion.Header>
                       <h5 className="mb-0 fw-bold d-flex align-items-center flex-wrap">
                         Itinerary
                         {uniqueActivityDates.length > 0 && (
@@ -4002,10 +4007,10 @@ const MakePkgBookingPageV2 = () => {
                         )}
                         <span className="myop-v2-section-badges">
                           <Badge bg="light" text="dark" className="border">Optional</Badge>
-                        </span>
-                      </h5>
-                    </Accordion.Header>
-                    <Accordion.Body>
+                          </span>
+                        </h5>
+                      </Accordion.Header>
+                      <Accordion.Body>
                       <div className="text-muted small myop-v2-section-intro">
                         Optionally attach day-wise itinerary notes to each
                         activity date using the <FaPlus size={10} /> button.
@@ -4026,7 +4031,7 @@ const MakePkgBookingPageV2 = () => {
                                 className="rounded-circle itinerary-plus-btn"
                                 onClick={() =>
                                   handleOpenItineraryModal(dateString)
-                                }
+                          }
                               >
                                 <FaPlus />
                               </Button>
@@ -4040,13 +4045,13 @@ const MakePkgBookingPageV2 = () => {
                                     const itinerary = itineraryList.find(
                                       (item) =>
                                         item.itineraryId === itineraryId,
-                                    );
+                          );
                                     if (!itinerary) return null;
-                                    return (
-                                      <div
+                          return (
+                            <div
                                         key={itineraryId}
                                         className="d-flex justify-content-between align-items-center mb-2 itinerary-preview-item"
-                                      >
+                            >
                                         <div className="d-flex align-items-center flex-grow-1">
                                           <FaCheckCircle
                                             className="text-success me-2"
@@ -4055,11 +4060,11 @@ const MakePkgBookingPageV2 = () => {
                                           <span className="small">
                                             {itinerary.itineraryHeading ||
                                               "Untitled"}
-                                          </span>
-                                        </div>
+                                </span>
+                              </div>
                                         <Button
                                           variant="link"
-                                          size="sm"
+                                      size="sm"
                                           className="text-danger p-0 ms-2"
                                           style={{
                                             fontSize: "0.75rem",
@@ -4078,8 +4083,8 @@ const MakePkgBookingPageV2 = () => {
                                         >
                                           ×
                                         </Button>
-                                      </div>
-                                    );
+                            </div>
+                          );
                                   },
                                 )}
                               </div>
@@ -4092,8 +4097,8 @@ const MakePkgBookingPageV2 = () => {
                           </div>
                         )}
                       </div>
-                    </Accordion.Body>
-                  </Accordion.Item>
+                      </Accordion.Body>
+                    </Accordion.Item>
 
                   {/* Visa Information accordion removed in v2 — the
                       Visa YES/NO + support contact is captured on the
@@ -4655,7 +4660,7 @@ const MakePkgBookingPageV2 = () => {
                             }
                             const dates = [];
                             hotelsArr.forEach((it) => {
-                              const cutoff = it.hotel?.refundTerms?.cutoff;
+                              const cutoff = packageCutoffDay(it.hotel?.refundTerms);
                               if (cutoff) {
                                 dates.push(new Date(`${cutoff}T00:00:00`));
                                 return;
@@ -4726,7 +4731,7 @@ const MakePkgBookingPageV2 = () => {
                                   <div className="myop-v2-breakup-row">
                                     <span>Services — selling price (for reference)</span>
                                     <span className="myop-v2-money">{fmtAed(sellingPrice)}</span>
-                                  </div>
+                            </div>
                                   <div className="myop-v2-breakup-row">
                                     <span>Services — without markup</span>
                                     <span className="myop-v2-money">{fmtAed(totalPrice)}</span>
@@ -4897,7 +4902,7 @@ const MakePkgBookingPageV2 = () => {
                     Review &amp; Confirm Booking
                     <FaArrowRight className="ms-2" />
                   </button>
-            </div>
+                </div>
           </Container>
         </main>
       </div>
@@ -5345,8 +5350,8 @@ const MakePkgBookingPageV2 = () => {
                           The customer has reviewed and accepted both policy
                           sections. This acceptance will be saved with the
                           booking for the audit trail.
-                        </div>
-                      </div>
+                    </div>
+                  </div>
                     </Card.Body>
                   </Card>
 
@@ -5854,42 +5859,42 @@ const MakePkgBookingPageV2 = () => {
               unlock, instead of at the bottom of the scrollable list. */}
           <div className="myop-v2-modal-footer__block">
             <Card className="mb-1 shadow-sm rounded-3" style={{ borderLeft: "4px solid #6366f1" }}>
-              <Card.Body>
-                <Form.Check
-                  type="checkbox"
-                  id="myop-policy-modal-terms"
-                  className="mb-2"
-                  checked={acceptedTerms}
-                  onChange={(e) => setAcceptedTerms(e.target.checked)}
-                  label={
-                    <span>
-                      I have read and accept the{" "}
-                      <span className="fw-semibold">Terms &amp; Conditions</span>{" "}
-                      for all services in this booking.
-                    </span>
-                  }
-                />
-                <Form.Check
-                  type="checkbox"
-                  id="myop-policy-modal-cancellation"
-                  checked={acceptedCancellations}
-                  onChange={(e) => setAcceptedCancellations(e.target.checked)}
-                  label={
-                    <span>
-                      I have read and accept the{" "}
-                      <span className="fw-semibold">Cancellation Policies</span>{" "}
-                      for all services in this booking.
-                    </span>
-                  }
-                />
+                  <Card.Body>
+                    <Form.Check
+                      type="checkbox"
+                      id="myop-policy-modal-terms"
+                      className="mb-2"
+                      checked={acceptedTerms}
+                      onChange={(e) => setAcceptedTerms(e.target.checked)}
+                      label={
+                        <span>
+                          I have read and accept the{" "}
+                          <span className="fw-semibold">Terms &amp; Conditions</span>{" "}
+                          for all services in this booking.
+                        </span>
+                      }
+                    />
+                    <Form.Check
+                      type="checkbox"
+                      id="myop-policy-modal-cancellation"
+                      checked={acceptedCancellations}
+                      onChange={(e) => setAcceptedCancellations(e.target.checked)}
+                      label={
+                        <span>
+                          I have read and accept the{" "}
+                          <span className="fw-semibold">Cancellation Policies</span>{" "}
+                          for all services in this booking.
+                        </span>
+                      }
+                    />
                 {(!acceptedTerms || !acceptedCancellations) && (
                   <div className="text-muted small mt-2">
                     <FaInfoCircle className="me-1" />
                     Tick both boxes to enable <span className="fw-semibold">Continue to Order Summary</span>.
                   </div>
                 )}
-              </Card.Body>
-            </Card>
+                  </Card.Body>
+                </Card>
           </div>
           <Button
             variant="outline-secondary"

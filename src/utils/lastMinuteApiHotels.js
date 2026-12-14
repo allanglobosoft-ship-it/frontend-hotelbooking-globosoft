@@ -1,4 +1,5 @@
 import axiosInstance from "../components/AxiosInstance";
+import { isSupplierLogin } from "./supplierBookingAccess";
 
 /**
  * Supplier-API hotels for the Last Minute flow (/new-booking/last-minute-booking).
@@ -80,7 +81,7 @@ export async function fetchApiHotelsEnabled() {
  * @param {string}        ctx.checkIn   "YYYY-MM-DD"
  * @param {string}        ctx.checkOut  "YYYY-MM-DD"
  * @param {Array}         ctx.rooms     the page's rooms[] state
- * @param {number|string} ctx.agentId
+ * @param {number|string|null} ctx.agentId  a Supplier login has none
  */
 export function buildApiSearchPayload(ctx) {
   const rooms = Array.isArray(ctx.rooms) && ctx.rooms.length ? ctx.rooms : [{ adults: 1, children: 0 }];
@@ -100,7 +101,7 @@ export function buildApiSearchPayload(ctx) {
       childAges: room.childAges?.length ? room.childAges : [0],
       adultAges: room.adultAges?.length ? room.adultAges : [25],
     })),
-    agentId: ctx.agentId || 1,
+    agentId: ctx.agentId || (isSupplierLogin() ? null : 1),
   };
 }
 
@@ -188,13 +189,13 @@ export function isApiHotel(hotel) {
  * results that are already on screen, so errors are logged and retried until
  * the window closes.
  *
- * @param {object}   payload           from buildApiSearchPayload()
- * @param {function} onPartial         (rows, searchId) => void
+ * @param {object}   payload              from buildApiSearchPayload()
+ * @param {function} onPartial            (rows, searchId) => void
  * @param {object}   opts
  * @param {number}   opts.intervalMs      phase-1 poll cadence (default 2000)
  * @param {number}   opts.timeoutMs       phase-1 length (default 30000 — the
  *                                        same window /new-booking/hotel uses)
- * @param {number}   opts.initialDelay wait before first poll (default 2000)
+ * @param {number}   opts.initialDelay    wait before first poll (default 2000)
  * @param {number}   opts.lateIntervalMs  phase-2 check cadence (default 4000)
  * @param {number}   opts.lateWindowMs    phase-2 length (default 220000, the search deadline)
  * @param {function} opts.isCancelled     () => boolean; true stops polling
@@ -285,7 +286,7 @@ export async function searchApiHotels(payload, onPartial, opts = {}) {
     // ── Phase 1: full list every intervalMs ──
     await sleep(initialDelay);
     while (!isCancelled()) {
-        try {
+      try {
         const res = await fetchResults(MAX_API_HOTELS);
         if (isCancelled()) break;
         absorb(res.data);
@@ -356,6 +357,7 @@ const API_TYPE_TO_API_ID = {
   ATHARVA: 3,
   GRN: 20,
   GOGLOBAL: 21,
+  ATHARVA_V2: 22,
 };
 
 /**
@@ -387,6 +389,7 @@ export const CHANNEL_OPTIONS = [
   { value: "darina", label: "Darina" },
   { value: "grn", label: "GRN" },
   { value: "goglobal", label: "GoGlobal" },
+  { value: "atharva_v2", label: "Atharva-V2" },
 ];
 
 /**

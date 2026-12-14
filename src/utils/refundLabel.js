@@ -116,19 +116,53 @@ export const refundFilterOfPolicy = (policy) => {
 };
 
 /**
- * The terms after an IWTX or X3 price check. The check returns only a flag, so
- * the search's terms stand unless the flag now says non-refundable.
+ * The terms after an IWTX or X3 price check. The check returns its own terms
+ * (`liveTerms`), which the booking is made under, so they win. When it sends no
+ * cancellation rule there is only its flag: the search's terms stand unless the
+ * flag now says non-refundable.
  */
-export const repricedTerms = (flag, terms) =>
-  isFlaggedNonRefundable(flag)
-    ? {
-        label: REFUND_NON_REFUNDABLE,
-        labelText: LABEL_TEXT[REFUND_NON_REFUNDABLE],
-        cutoff: null,
-        chargeNowPercent: 100,
-        bands: [],
-      }
-    : terms;
+export const repricedTerms = (flag, terms, liveTerms) =>
+  liveTerms?.label
+    ? liveTerms
+    : isFlaggedNonRefundable(flag)
+      ? {
+          label: REFUND_NON_REFUNDABLE,
+          labelText: LABEL_TEXT[REFUND_NON_REFUNDABLE],
+          cutoff: null,
+          chargeNowPercent: 100,
+          bands: [],
+        }
+      : terms;
+
+/**
+ * What a price check changed since the room list, for the rooms that carry the
+ * list's own figures in `searched` ({ rate, nonRefundable, refundTerms }).
+ * Null when no room carries them.
+ *   { priceChanged, before, after, termsChanged, label, cutoff }
+ * `label` is the worst room's label now and `cutoff` the earliest last free day.
+ */
+export const recheckChanges = (rooms) => {
+  const checked = (rooms || []).filter((r) => r?.searched);
+  if (checked.length === 0) return null;
+  const total = (pick) =>
+    checked.reduce((sum, r) => sum + (Number(pick(r)) || 0), 0);
+  const before = total((r) => r.searched.rate);
+  const after = total((r) => r.rate);
+  const cutoffOf = (r) => r?.refundTerms?.cutoff || null;
+  return {
+    before,
+    after,
+    priceChanged: before > 0 && Math.abs(after - before) >= 0.005,
+    termsChanged: checked.some(
+      (r) =>
+        labelOfRate(r) !== labelOfRate(r.searched) ||
+        (labelOfRate(r) !== REFUND_NON_REFUNDABLE &&
+          cutoffOf(r) !== cutoffOf(r.searched)),
+    ),
+    label: worstLabel(checked.map(labelOfRate)),
+    cutoff: checked.map(cutoffOf).filter(Boolean).sort()[0] || null,
+  };
+};
 
 /** "Cancelling now costs 50% of the booking", or "" when there is nothing to say. */
 export const chargeNowText = (rate) => {

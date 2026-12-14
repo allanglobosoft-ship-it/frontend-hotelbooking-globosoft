@@ -26,7 +26,10 @@ import {
  *
  * Every date resolved here is pulled one day earlier than the supplier's own
  * cut-off — see SUPPLIER_DEADLINE_BUFFER_DAYS — so a cancellation is actioned
- * with a day in hand. INHOUSE has the same treatment under
+ * with a day in hand. RateHawk is the exception: its deadline comes from the
+ * backend as an exact UAE time (`refundTerms.cutoffTime`, converted from
+ * RateHawk's UTC+0, no buffer) and is shown and checked to the minute — see
+ * "Exact deadlines" below. INHOUSE has the same treatment under
  * INHOUSE_DEADLINE_BUFFER_DAYS, and GRN under GRN_DEADLINE_BUFFER_DAYS in
  * components/grn/GrnPolicy.jsx, where it also keeps its own colour-coded,
  * IST-based pill rather than routing through this file.
@@ -83,6 +86,300 @@ export const parseSupplierDate = (value) => {
 
   const nat = new Date(str);
   return Number.isNaN(nat.getTime()) ? null : nat;
+};
+
+/**
+ * ── Exact deadlines (RateHawk) ──────────────────────────────────────────
+ *
+ * RateHawk sends its free-cancellation deadline to the minute in UTC+0. The
+ * backend converts it to the same instant on the UAE clock with no safety
+ * buffer (RatehawkCancellationTime.java) and hands it over as
+ * `refundTerms.cutoffTime` ("2026-12-20T04:00"). It is shown as
+ * "20 Dec 2026, 04:00 AM (UAE)" and is past from that minute on. Every other
+ * supplier's deadline is a day, free until 11:59 PM UAE.
+ *
+ * Exact times are held in a Date's local fields as UAE wall-clock values, the
+ * same convention uaeToday() uses, so they compare with uaeNow() directly. An
+ * exact deadline is never exactly midnight (the backend keeps UAE midnight as
+ * 23:59 the day before), so a Date with a time of day is an exact one and a
+ * Date at midnight is a day deadline.
+ */
+
+/** "2026-12-20T04:00[:00]" (UAE wall clock) → Date, or null without a time. */
+export const parseExactUaeTime = (value) => {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  const m = String(value || "").trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})[T\s](\d{1,2}):(\d{2})/);
+  if (!m) return null;
+  return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+};
+
+/** The UAE wall-clock time now, in a Date's local fields (like uaeToday). */
+export const uaeNow = (now = new Date()) => {
+  const parts = {};
+  new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Dubai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  })
+    .formatToParts(now)
+    .forEach((p) => {
+      parts[p.type] = p.value;
+    });
+  return new Date(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
+};
+
+/** True for a resolved deadline Date that carries a time of day (RateHawk). */
+export const isExactDeadline = (d) =>
+  d instanceof Date && !Number.isNaN(d.getTime()) && (d.getHours() !== 0 || d.getMinutes() !== 0);
+
+/** True from the minute after an exact UAE deadline. */
+export const isExactDeadlinePassed = (value) => {
+  const d = parseExactUaeTime(value);
+  return d ? uaeNow() > d : false;
+};
+
+/**
+ * Named after every exact (RateHawk) time. RateHawk's times are UTC+0 and are
+ * shown converted, so the label says which clock they are on (certification,
+ * "Cancellation policies"). Day deadlines keep DEADLINE_TIME_EOD.
+ */
+export const EXACT_TIME_ZONE_LABEL = "(UAE time, UTC+4)";
+
+/** "04:00 AM" for an exact UAE time, or null without a time. */
+const clockTime = (d) => {
+  const t = parseExactUaeTime(d);
+  if (!t) return null;
+  const h = t.getHours();
+  const hh = String(h % 12 === 0 ? 12 : h % 12).padStart(2, "0");
+  const mm = String(t.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm} ${h < 12 ? "AM" : "PM"}`;
+};
+
+/** "04:00 AM (UAE time, UTC+4)" for an exact deadline. */
+export const exactTimeLabel = (d) => {
+  const t = clockTime(d);
+  return t ? `${t} ${EXACT_TIME_ZONE_LABEL}` : DEADLINE_TIME_EOD;
+};
+
+/** A resolved deadline Date as text: exact → "20 Dec 2026, 04:00 AM (UAE)", day → "…, 11:59 PM (UAE)". */
+export const formatResolvedDeadline = (d) => {
+  if (!(d instanceof Date) || Number.isNaN(d.getTime())) return null;
+  const day = `${String(d.getDate()).padStart(2, "0")} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+  return `${day}, ${isExactDeadline(d) ? exactTimeLabel(d) : DEADLINE_TIME_EOD}`;
+};
+
+/** "1st", "2nd", "3rd", "4th" … "11th", "12th", "13th" … "21st", "22nd", "31st". */
+const ordinalDay = (n) => {
+  const lastTwo = n % 100;
+  if (lastTwo >= 11 && lastTwo <= 13) return `${n}th`;
+  switch (n % 10) {
+    case 1:
+      return `${n}st`;
+    case 2:
+      return `${n}nd`;
+    case 3:
+      return `${n}rd`;
+    default:
+      return `${n}th`;
+  }
+};
+
+/**
+ * When cancellation charges begin, for a resolved deadline Date. Used by the
+ * "Hotel Policies & Terms" popup on every hotel booking page so it reads the
+ * same deadline the page itself shows.
+ *
+ * A day deadline is free until 11:59 PM UAE on that day, so charges begin the
+ * NEXT day: deadline 8 Jun 2027 → "9th Jun 2027". An exact (RateHawk)
+ * deadline is the moment charges begin (passed from that minute), so it keeps
+ * its own day and time: "20th Dec 2026, 04:00 AM (UAE)". Null without a
+ * valid Date.
+ */
+export const chargesFromText = (deadline) => {
+  const d = chargesFromDate(deadline);
+  if (!d) return null;
+  const day = `${ordinalDay(d.getDate())} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+  return isExactDeadline(deadline) ? `${day}, ${exactTimeLabel(deadline)}` : day;
+};
+
+/**
+ * When cancellation charges begin, as a Date: the day after a day deadline
+ * (at midnight), or an exact (RateHawk) deadline itself. Null without a
+ * valid Date.
+ */
+export const chargesFromDate = (deadline) => {
+  if (!(deadline instanceof Date) || Number.isNaN(deadline.getTime())) return null;
+  const d = new Date(deadline);
+  if (!isExactDeadline(deadline)) {
+    d.setDate(d.getDate() + 1);
+    d.setHours(0, 0, 0, 0);
+  }
+  return d;
+};
+
+/** "From 9th Jun 2027, cancellation charges will be applied", or null without a deadline. */
+export const chargesFromLine = (deadline) => {
+  const when = chargesFromText(deadline);
+  return when ? `From ${when}, cancellation charges will be applied` : null;
+};
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+/**
+ * Every shape a supplier writes a day in, inside its policy text or its
+ * fromDate: Darina / ISO fromDates "2027-06-06[T00:00:00]", Atharva V2 and GRN
+ * "06 Jun 2027", the IWTX / X3 text generator "Jun 06, 2027", and the
+ * day-first forms Atharva and GoGlobal may send raw. Zero-padded shapes come
+ * before unpadded ones so "06 Jun 2027" is never read as "6 Jun 2027".
+ */
+const DAY_SHAPES = [
+  (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`,
+  (d) => `${pad2(d.getDate())} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`,
+  (d) => `${MONTHS[d.getMonth()]} ${pad2(d.getDate())}, ${d.getFullYear()}`,
+  (d) => `${pad2(d.getDate())}-${MONTHS[d.getMonth()]}-${d.getFullYear()}`,
+  (d) => `${pad2(d.getDate())}/${MONTHS[d.getMonth()]}/${d.getFullYear()}`,
+  (d) => `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${d.getFullYear()}`,
+  (d) => `${pad2(d.getDate())}-${pad2(d.getMonth() + 1)}-${d.getFullYear()}`,
+  (d) => `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`,
+  (d) => `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`,
+  (d) => `${d.getDate()}-${MONTHS[d.getMonth()]}-${d.getFullYear()}`,
+  (d) => `${d.getDate()}/${MONTHS[d.getMonth()]}/${d.getFullYear()}`,
+  (d) => `${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear()}`,
+  (d) => `${d.getDate()}-${d.getMonth() + 1}-${d.getFullYear()}`,
+];
+
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * `str` with its FIRST mention of the day `fromDay` rewritten as `toDay`, in
+ * the same shape it was written in (and upper case when it was). Null when
+ * `fromDay` is not mentioned in any known shape.
+ */
+const replaceDayInText = (str, fromDay, toDay) => {
+  const s = String(str ?? "");
+  for (const shape of DAY_SHAPES) {
+    const m = s.match(new RegExp(`(^|[^0-9])(${escapeRegExp(shape(fromDay))})(?![0-9])`, "i"));
+    if (m) {
+      const written = shape(toDay);
+      const out = /[a-z]/i.test(m[2]) && m[2] === m[2].toUpperCase() ? written.toUpperCase() : written;
+      const at = m.index + m[1].length;
+      return s.slice(0, at) + out + s.slice(at + m[2].length);
+    }
+  }
+  return null;
+};
+
+/** The policy row moved to start on `toDay`, or null when its dates can't all be rewritten. */
+const moveRowStart = (row, fromDay, toDay) => {
+  const fromDate = replaceDayInText(row.fromDate, fromDay, toDay);
+  if (fromDate == null) return null;
+  const text = row.policyText;
+  if (text == null || String(text).trim() === "") return { ...row, fromDate };
+  const policyText = replaceDayInText(text, fromDay, toDay);
+  if (policyText != null) return { ...row, fromDate, policyText };
+  // The text names a year but not this day in any known shape: rewriting only
+  // fromDate would leave the row's text and "Valid" line disagreeing.
+  if (/(^|[^0-9])(19|20)\d{2}(?![0-9])/.test(String(text))) return null;
+  return { ...row, fromDate };
+};
+
+/**
+ * Policy rows as the booking pages' "Hotel Policies & Terms" popup shows them:
+ * the first cancellation-charge band starts on the day charges begin
+ * (chargesFromDate of the page's `deadline`) instead of the supplier's own
+ * later day — "From 06 Jun 2027 to 15 Jun 2027: …" becomes "From 05 Jun 2027
+ * to 15 Jun 2027: …" under "From 5th Jun 2027, cancellation charges will be
+ * applied". Only the start day moves, in the row's text and fromDate alike;
+ * the end, the charge and later bands stay as the supplier sent them.
+ *
+ * A charge band is a row with a value above zero that is not an amendment
+ * row (Atharva lists those too). Every band starting on the earliest day
+ * moves. Rows stay as sent when the first band already starts on or before
+ * that day, when the deadline is an exact RateHawk time (no safety day, so
+ * its bands already start at the deadline), or when a row's dates can't all
+ * be rewritten.
+ */
+export const alignFirstChargeBand = (rows, deadline) => {
+  const list = Array.isArray(rows) ? rows : [];
+  if (isExactDeadline(deadline)) return list;
+  const target = chargesFromDate(deadline);
+  if (!target) return list;
+  const isCharge = (r) => Number(r?.value) > 0 && !/amendment/i.test(String(r?.policyText ?? ""));
+  const startDay = (r) => {
+    const d = parseSupplierDate(r?.fromDate);
+    if (!d || Number.isNaN(d.getTime())) return null;
+    d.setHours(0, 0, 0, 0);
+    return d;
+  };
+  let first = null;
+  list.forEach((r) => {
+    const d = isCharge(r) ? startDay(r) : null;
+    if (d && (!first || d < first)) first = d;
+  });
+  if (!first || first <= target) return list;
+  return list.map((r) => {
+    const d = isCharge(r) ? startDay(r) : null;
+    if (!d || d.getTime() !== first.getTime()) return r;
+    return moveRowStart(r, first, target) || r;
+  });
+};
+
+/** "13 Jun 2027, 04:00 AM" for an exact UAE time ("2027-06-13T04:00:00"), or null. */
+const exactDayAndTime = (value) => {
+  const d = parseExactUaeTime(value);
+  return d ? `${pad2(d.getDate())} ${MONTHS[d.getMonth()]} ${d.getFullYear()}, ${clockTime(d)}` : null;
+};
+
+/**
+ * One RateHawk cancellation row as the policy pop-ups show it. A charge row
+ * is worded again from its own fields, with the amount in the display
+ * currency (`formatPrice`, e.g. "USD 91.00") and its exact UAE times named
+ * "(UAE time, UTC+4)" — the same sentence the server writes in AED
+ * (RatehawkPolicyRows), which is what the booking saves. A free row, or a row
+ * whose times can't be read, keeps the server's words.
+ */
+export const ratehawkPolicyLine = (row, formatPrice) => {
+  const text = String(row?.policyText ?? "").trim();
+  const charge = Number(row?.value);
+  if (!(charge > 0) || typeof formatPrice !== "function") return text;
+  const from = row?.fromDate ? exactDayAndTime(row.fromDate) : null;
+  const to = row?.toDate ? exactDayAndTime(row.toDate) : null;
+  if ((row?.fromDate && !from) || (row?.toDate && !to)) return text;
+  const what = `Cancellation charge: ${formatPrice(charge)}`;
+  if (from && to) return `${what} if cancelled between ${from} and ${to} ${EXACT_TIME_ZONE_LABEL}.`;
+  if (from) return `${what} if cancelled from ${from} ${EXACT_TIME_ZONE_LABEL} onwards.`;
+  if (to) return `${what} if cancelled before ${to} ${EXACT_TIME_ZONE_LABEL}.`;
+  return `${what} if cancelled at any time after booking.`;
+};
+
+/** Passed? Exact deadlines by the minute, day deadlines by the UAE day. */
+export const isResolvedDeadlinePassed = (d) =>
+  isExactDeadline(d) ? isExactDeadlinePassed(d) : isDeadlinePassed(d);
+
+/** A saved booking's deadline is exact when it is RateHawk's and has a time (older RateHawk bookings were saved at 00:00). */
+export const isExactBookingDeadline = (apiId, deadlineDate) =>
+  String(apiId || "").trim().toUpperCase() === "RATEHAWK" && !isMidnightOrDateOnly(deadlineDate);
+
+/**
+ * The deadline DAY a package booking saves for a hotel rate. Packages judge
+ * their deadline by the day (free until 11:59 PM UAE), so a rate with an
+ * exact RateHawk time saves the day before it — the same day as before exact
+ * times existed — and can never promise more than RateHawk gives. Other rates
+ * save their cutoff unchanged.
+ */
+export const packageCutoffDay = (refundTerms) => {
+  const cutoff = refundTerms?.cutoff;
+  if (!cutoff) return null;
+  if (!refundTerms?.cutoffTime) return cutoff;
+  const d = parseSupplierDate(cutoff);
+  if (!d) return cutoff;
+  d.setDate(d.getDate() - 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 };
 
 /** One display format for every supplier: "18 Nov 2026". */
@@ -161,8 +458,12 @@ export const resolveDeadlineInfo = (rate, fallbackPolicies) => {
 
   // 0. The backend's own answer (RefundRule.java), already with its safety day.
   //    A rate the rule has judged has no other date to look for: no cutoff means
-  //    no free window.
+  //    no free window. RateHawk's comes as an exact UAE time, no buffer.
   if (rate.refundTerms?.label) {
+    const exact = rate.refundTerms.cutoff ? parseExactUaeTime(rate.refundTerms.cutoffTime) : null;
+    if (exact) {
+      return { date: exact, exact: true, source: "refund terms (exact UAE time)", raw: rate.refundTerms.cutoffTime };
+    }
     const cutoff = parseSupplierDate(rate.refundTerms.cutoff);
     return cutoff
       ? { date: cutoff, source: "refund terms", raw: rate.refundTerms.cutoff }
@@ -379,16 +680,17 @@ export const RateDeadlinePill = ({
   // A rate that had a free window and lost it says when it closed.
   const passedCutoff =
     judged && label === REFUND_NON_REFUNDABLE
-      ? parseSupplierDate(rate?.refundTerms?.cutoff)
+      ? (rate?.refundTerms?.cutoff && parseExactUaeTime(rate?.refundTerms?.cutoffTime))
+        || parseSupplierDate(rate?.refundTerms?.cutoff)
       : null;
 
   const info = passedCutoff
-    ? { date: passedCutoff, source: "refund terms", raw: rate.refundTerms.cutoff }
+    ? { date: passedCutoff, source: "refund terms", raw: rate.refundTerms.cutoffTime || rate.refundTerms.cutoff }
     : label === REFUND_NON_REFUNDABLE
-    ? null
+      ? null
       : deadlineOverride && !judged
-      ? { date: deadlineOverride, source: "hotel policy", raw: "" }
-      : resolveDeadlineInfo(rate, fallbackPolicies);
+        ? { date: deadlineOverride, source: "hotel policy", raw: "" }
+        : resolveDeadlineInfo(rate, fallbackPolicies);
 
   if (!info?.date) {
     return (
@@ -400,19 +702,22 @@ export const RateDeadlinePill = ({
 
   const { date, source, raw } = info;
   const dateText = `${date.getDate()} ${MONTHS[date.getMonth()]} ${date.getFullYear()}`;
+  // RateHawk: its exact UAE time, checked to the minute. Others: the day.
+  const exact = isExactDeadline(date);
+  const timeText = exact ? exactTimeLabel(date) : timeLabel;
 
   // Deadline day is already in the past: what the supplier called "flexible"
   // no longer buys the operator a free cancellation. Show the same red styling
   // as the no-free-cancellation case, but a distinct message so the operator
   // sees WHY (time, not the supplier's own rate choice) and the tooltip still
   // carries the original date + source for triage.
-  if (isDeadlinePassed(date)) {
+  if (exact ? isExactDeadlinePassed(date) : isDeadlinePassed(date)) {
     return (
       <span
         className="text-danger fw-semibold"
-        title={`Free-cancellation window closed on ${dateText}, ${timeLabel} — read from ${source}${raw ? `: ${raw}` : ""}`}
+        title={`Free-cancellation window closed on ${dateText}, ${timeText} — read from ${source}${raw ? `: ${raw}` : ""}`}
       >
-        Free-cancellation window has passed ({dateText})
+        Free-cancellation window has passed ({dateText}{exact ? `, ${timeText}` : ""})
       </span>
     );
   }
@@ -422,7 +727,7 @@ export const RateDeadlinePill = ({
       className="text-danger fw-semibold"
       title={`Cancel before this date/time to avoid charges — read from ${source}${raw ? `: ${raw}` : ""}`}
     >
-      Deadline Date: {dateText}, {timeLabel}
+      Deadline Date: {dateText}, {timeText}
     </span>
   );
 };

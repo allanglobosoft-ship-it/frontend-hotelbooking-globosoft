@@ -5,6 +5,11 @@ import Sidebar, { sidebarMenuCodesForRole } from "../../components/Sidebar";
 import Topbar from "../../components/TopBar";
 import BackButton from "../../components/BackButton";
 import axiosInstance from "../../components/AxiosInstance";
+import {
+  LOGIN_PAGE_CODES,
+  LOGIN_PAGE_GROUP_CODE,
+  LOGIN_PAGE_ROLE,
+} from "../../config/loginRegistrations";
 
 /**
  * SUPER_ADMIN-only screen for controlling which sidebar entries each role
@@ -19,6 +24,11 @@ import axiosInstance from "../../components/AxiosInstance";
  *
  * Sidebar consumers read:
  *   GET    /api/sidebar/hidden-menus?role={role}           → Set<String>
+ *
+ * "Login Page" is the one entry that is not a role: its switches decide which
+ * registrations the login page's "Create Account As" popup offers (see
+ * config/loginRegistrations.js). Read by the login page from
+ *   GET    /api/config/login-registrations                 → { types }
  */
 const BASE = "/api/super-admin/menu-assignment";
 
@@ -28,6 +38,7 @@ const BASE = "/api/super-admin/menu-assignment";
 // the hidden-menu list, so toggles saved for it had no effect. Keep in sync
 // with MenuAssignmentService.ASSIGNABLE_ROLES on the backend.
 const ROLES = [
+  { slug: LOGIN_PAGE_ROLE,       label: "Login Page" },
   { slug: "admin",               label: "Admin" },
   { slug: "agent",               label: "Agent" },
   { slug: "staff",               label: "Staff" },
@@ -58,7 +69,12 @@ export default function AssignMenu() {
   // Codes of the sidebar entries the selected role can actually see, read
   // from Sidebar.jsx's own menu and role rules. Entries outside this set are
   // left off the tree: hiding them for this role would change nothing.
-  const roleCodes = useMemo(() => sidebarMenuCodesForRole(role), [role]);
+  // The login page has its own short list instead of a sidebar.
+  const isLoginPage = role === LOGIN_PAGE_ROLE;
+  const roleCodes = useMemo(
+    () => (role === LOGIN_PAGE_ROLE ? LOGIN_PAGE_CODES : sidebarMenuCodesForRole(role)),
+    [role],
+  );
   const roleRows = useMemo(
     () => rows.filter((r) => roleCodes.has(r.code)),
     [rows, roleCodes],
@@ -89,7 +105,8 @@ export default function AssignMenu() {
   useEffect(() => {
     fetchRows(role);
     // Collapse everything when the role changes — fresh context per role.
-    setExpanded(new Set());
+    // The login page has a single group, so its options are shown right away.
+    setExpanded(new Set(role === LOGIN_PAGE_ROLE ? [LOGIN_PAGE_GROUP_CODE] : []));
     setQuery("");
   }, [role, fetchRows]);
 
@@ -285,6 +302,11 @@ export default function AssignMenu() {
           color: #6b7280; background: #f3f4f6;
           padding: 1px 8px; border-radius: 999px;
         }
+        .am-hidden-count {
+          margin-left: 6px; font-size: 11px; font-weight: 500;
+          color: #EC0B43; background: #FDE7ED;
+          padding: 1px 8px; border-radius: 999px;
+        }
         .am-parent-check { margin-left: auto; }
         .am-parent .form-check { margin: 0; }
         .am-parent .form-check-input { margin-top: 0; cursor: pointer; }
@@ -341,9 +363,19 @@ export default function AssignMenu() {
               <div className="flex-grow-1">
                 <div className="am-title">Assign Menu</div>
                 <div className="am-sub">
-                  Hide sidebar entries per role. Only the entries the selected role can see
-                  are listed — you can't grant a role more than the code allows. Reset
-                  returns a role to the default (inherit).
+                  {isLoginPage ? (
+                    <>
+                      Choose which registrations the login page offers under "Create Account".
+                      A registration that is switched off is also refused on its form. Reset
+                      switches all of them back on.
+                    </>
+                  ) : (
+                    <>
+                      Hide sidebar entries per role. Only the entries the selected role can see
+                      are listed — you can't grant a role more than the code allows. Reset
+                      returns a role to the default (inherit).
+                    </>
+                  )}
                 </div>
               </div>
               <div className="d-flex align-items-center gap-2">
@@ -387,7 +419,11 @@ export default function AssignMenu() {
                         key={r.slug}
                         htmlFor={`role-${r.slug}`}
                         className={`am-role-item ${isOn ? "on" : ""}`}
-                        title={`Show menu for ${r.label}`}
+                        title={
+                          r.slug === LOGIN_PAGE_ROLE
+                            ? "Show the registrations offered on the login page"
+                            : `Show menu for ${r.label}`
+                        }
                       >
                         <input
                           type="radio"
@@ -423,7 +459,9 @@ export default function AssignMenu() {
                     </div>
                   ) : roleRows.length === 0 ? (
                     <div className="am-empty">
-                      {roleLabel(role)} has no sidebar entries that can be hidden here.
+                      {isLoginPage
+                        ? "The login page options are not set up on the server yet."
+                        : `${roleLabel(role)} has no sidebar entries that can be hidden here.`}
                     </div>
                   ) : (() => {
                     // Group rows into { parent, leaves[] } tuples once per render.
@@ -504,6 +542,9 @@ export default function AssignMenu() {
                             const isOpen = expanded.has(parent.code) || !!q;
                             const parentDirty = Object.prototype.hasOwnProperty.call(dirty, parent.code);
                             const parentVisible = effectiveVisible(parent);
+                            // Sub-items switched off in this group (saved +
+                            // unsaved), same rule as the role rail's count.
+                            const hiddenLeafCount = leaves.filter((l) => !effectiveVisible(l)).length;
                             return (
                               <div key={parent.code} className={`am-group ${isOpen ? "open" : ""}`}>
                                 <div
@@ -517,6 +558,14 @@ export default function AssignMenu() {
                                   <span className="am-code">{parent.code}</span>
                                   {leaves.length > 0 && (
                                     <span className="am-leaf-count">{leaves.length}</span>
+                                  )}
+                                  {hiddenLeafCount > 0 && (
+                                    <span
+                                      className="am-hidden-count"
+                                      title={`${hiddenLeafCount} of ${leaves.length} item(s) in ${parent.label} hidden for ${roleLabel(role)}`}
+                                    >
+                                      {hiddenLeafCount} hidden
+                                    </span>
                                   )}
                                   {parent.isVisible == null && !parentDirty && (
                                     <span className="am-inherited">(inherit)</span>
@@ -540,8 +589,10 @@ export default function AssignMenu() {
                                   <div className={`am-leaves ${parentVisible ? "" : "am-leaves-muted"}`}>
                                     {!parentVisible && (
                                       <div className="am-muted-note">
-                                        The whole group is hidden for this role, so none of these
-                                        show. The ticks below apply once the group is shown again.
+                                        {isLoginPage
+                                          ? "The Create Account button is hidden on the login page, so none of these can be used. "
+                                          : "The whole group is hidden for this role, so none of these show. "}
+                                        The ticks below apply once the group is shown again.
                                       </div>
                                     )}
                                     {visibleLeaves.map((leaf) => {

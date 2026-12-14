@@ -26,6 +26,7 @@ import AuditPanel from "./AuditPanel";
 import ReviewDialog from "./ReviewDialog";
 import DedupPanel from "./DedupPanel";
 import GeoSyncPanel from "./GeoSyncPanel";
+import SupplierListPanel from "./SupplierListPanel";
 import RemainingPanel from "./RemainingPanel";
 import RemainingList from "./RemainingList";
 
@@ -37,6 +38,7 @@ const VIEWS = [
   { key: "countries", label: "Countries", icon: "fa-globe" },
   { key: "duplicates", label: "Duplicates", icon: "fa-layer-group" },
   { key: "geosync", label: "Global Country & City Synchronization", icon: "fa-sync-alt" },
+  { key: "supplierlists", label: "Supplier countries & cities", icon: "fa-cloud-download-alt" },
   { key: "audit", label: "Audit log", icon: "fa-history" },
 ];
 
@@ -401,6 +403,7 @@ export default function AutomatedCityMappingPage() {
                 )}
                 {view === "duplicates" && <DedupPanel active providers={providers} onChanged={reloadAll} />}
                 {view === "geosync" && <GeoSyncPanel active onChanged={reloadAll} />}
+                {view === "supplierlists" && <SupplierListPanel active onChanged={reloadAll} />}
                 {view === "audit" && <AuditPanel active reloadKey={reloadKey} providers={providers} />}
               </div>
             </section>

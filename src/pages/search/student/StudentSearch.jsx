@@ -34,6 +34,7 @@ import "../../../styles/HotelSearch.css";
 import DashboardRedirections from "../../../components/DashboardRedirections";
 import { isAgentLogin } from "../../../utils/supplierDisplay";
 import { getCurrentActiveRole } from "../../../utils/authSession";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 
 // ─────────────────────────────────────────────
 // Counter — same +/- counter as HotelSearch.jsx.
@@ -225,6 +226,10 @@ export default function StudentSearch() {
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
 
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
+
   // Logged-in agent's name — for agent logins the booking is done by the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
   // this name is shown instead. Empty for admin/staff.
@@ -304,8 +309,8 @@ export default function StudentSearch() {
     { value: 1, label: "1 Star" },
   ];
 
-  // ── Display currency (rates are AED; converts for display). Defaults to
-  // the agent's configured currency; the chosen {code, factor} rides the
+  // ── Display currency (rates are AED; converts for display). Admins default
+  // to AED, agent logins to their configured currency; the chosen {code, factor} rides the
   // navigate state to the room list / booking page / create payload. ───────
   const [currencyOptions, setCurrencyOptions] = useState([]);
   const [selectedCurrency, setSelectedCurrency] = useState(null);
@@ -392,6 +397,11 @@ export default function StudentSearch() {
 
   const currencyAgentId = isAgentRole ? selfAgentId : agent;
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!currencyAgentId || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -407,7 +417,7 @@ export default function StudentSearch() {
     return () => {
       cancelled = true;
     };
-  }, [currencyAgentId, currencyOptions]);
+  }, [currencyAgentId, currencyOptions, isAgentRole]);
 
   const aedBaseRate = useMemo(() => {
     const aed = currencyOptions.find((o) => o.code === "AED");
@@ -539,7 +549,7 @@ export default function StudentSearch() {
         /* silent */
       }
     })();
-    (async () => {
+    if (!isSupplier) (async () => {
       try {
         const { data } = await axiosInstance.get("/api/agent?activeOnly=true");
         const list = Array.isArray(data) ? data : data?.content || [];
@@ -584,7 +594,7 @@ export default function StudentSearch() {
     if (!selectedNationality) e.nationality = "Required";
     if (!checkIn) e.checkIn = "Required";
     if (!checkOut) e.checkOut = "Required";
-    if (!isAgentRole && !agent) e.agent = "Required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Required";
     setErrors(e);
     return Object.keys(e).length === 0;
   };
@@ -616,7 +626,7 @@ export default function StudentSearch() {
       // filter and returns the agent's contracted hotels instead of nothing.
       const effectiveAgentId = isAgentRole ? selfAgentId : agent;
       const payload = {
-        agentId: Number(effectiveAgentId),
+        agentId: isSupplier ? null : Number(effectiveAgentId),
         checkIn,
         checkOut,
         destinationCityId: selectedDestination.value,
@@ -845,7 +855,7 @@ export default function StudentSearch() {
                   HotelSearch's pattern. */}
               <Row className="g-4">
                 {/* 1. Agent */}
-                {!isAgentRole && (
+                {!isAgentRole && !isSupplier && (
                   <Col lg={4} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">

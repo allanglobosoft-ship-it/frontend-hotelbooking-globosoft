@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Alert, Badge, Button, Form, Spinner, Table } from "react-bootstrap";
 import axiosInstance from "../../../components/AxiosInstance";
 import { fmtDateTime, fmtNumber } from "./automapFormat";
+import HotelPhoneFillPanel from "./HotelPhoneFillPanel";
 
 const STEPS = [
   {
@@ -34,7 +35,7 @@ const STEPS = [
   },
   {
     title: "Use in search",
-    text: "Linked hotels appear once in search at the cheapest rate. The room page then follows the Room Mapping setting above.",
+    text: "While \"Mapped hotels as one hotel in search\" is on, linked hotels appear once in search at the cheapest rate and the room page then follows the Room Mapping setting above. While it is off, each supplier's hotel appears on its own with only its own rooms.",
   },
   {
     title: "Not mapped",
@@ -170,6 +171,8 @@ export default function MappingRulesTab({ active }) {
           )}
         </div>
       </div>
+
+      <HotelPhoneFillPanel active={active} />
 
       <div className="ahm-panel p-3">
         <h6 className="fw-bold">How a hotel gets mapped</h6>

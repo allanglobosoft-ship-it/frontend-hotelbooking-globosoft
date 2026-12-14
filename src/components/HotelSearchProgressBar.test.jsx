@@ -57,6 +57,20 @@ describe("HotelSearchProgressBar", () => {
     expect(percent()).toBe("43%");
   });
 
+  it("leaves out the suppliers-answered line when counts are hidden", () => {
+    show({
+      pollStatus: "IN_PROGRESS",
+      progress: { total: 5, answered: 4, failed: 0, complete: false, suppliers: [] },
+      hotelsSoFar: 1033,
+      showCounts: false,
+    });
+
+    expect(bar()).not.toBeNull();
+    expect(percent()).toBe("80%");
+    expect(host.querySelector('[data-testid="hotel-search-progress-text"]')).toBeNull();
+    expect(host.textContent).not.toMatch(/suppliers answered|hotels so far/);
+  });
+
   it("moves as more suppliers answer", () => {
     show({
       pollStatus: "IN_PROGRESS",

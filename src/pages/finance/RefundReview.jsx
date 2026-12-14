@@ -15,6 +15,7 @@ import Topbar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
 import { toast } from "react-hot-toast";
 import { FaSyncAlt } from "react-icons/fa";
+import CancellationCharges from "./CancellationCharges";
 
 /**
  * Finance → Refund Review (owner decision 9, CX-17), ported from the October
@@ -40,6 +41,12 @@ import { FaSyncAlt } from "react-icons/fa";
  * agent's credit when resolved: one "booking cancelled" line on the agent's
  * statement. "Keep (no refund)" closes either kind without moving money.
  *
+ * The "Cancellation Charges" button next to "Resolved" opens the screen
+ * that changes a cancelled hotel booking's cancellation charge after a
+ * negotiated refund (CancellationCharges.jsx). It loads its own list from
+ * /api/finance/cancellation-charges; the refund review list is not fetched
+ * while it is open.
+ *
  * Backend (staff only):
  *   GET  /api/refund-review?status=PENDING|RESOLVED|ALL
  *   POST /api/refund-review/{id}/resolve  { action: "REFUND"|"KEEP", amount, note }
@@ -49,9 +56,13 @@ const isCardRefund = (item) => item?.kind === "CARD_REFUND";
 
 const hasValue = (v) => v !== null && v !== undefined && v !== "";
 
+// Not a review status: shows the Cancellation Charges screen instead.
+const CHARGES_TAB = "CANCELLATION_CHARGES";
+
 const STATUS_TABS = [
   { value: "PENDING", label: "Pending" },
   { value: "RESOLVED", label: "Resolved" },
+  { value: CHARGES_TAB, label: "Cancellation Charges" },
   { value: "ALL", label: "All" },
 ];
 
@@ -133,8 +144,11 @@ export default function RefundReview() {
     }
   }, []);
 
+  const showCharges = status === CHARGES_TAB;
+
   useEffect(() => {
-    load(status);
+    // The Cancellation Charges screen loads its own list.
+    if (status !== CHARGES_TAB) load(status);
   }, [status, load]);
 
   const openResolve = (item) => {
@@ -265,151 +279,160 @@ export default function RefundReview() {
                     </Button>
                   ))}
                 </ButtonGroup>
-                <Button
-                  size="sm"
-                  variant="outline-secondary"
-                  onClick={() => load(status)}
-                  disabled={loading}
-                >
-                  <FaSyncAlt className="me-1" /> Refresh
-                </Button>
+                {/* Cancellation Charges has its own Refresh. */}
+                {!showCharges && (
+                  <Button
+                    size="sm"
+                    variant="outline-secondary"
+                    onClick={() => load(status)}
+                    disabled={loading}
+                  >
+                    <FaSyncAlt className="me-1" /> Refresh
+                  </Button>
+                )}
               </div>
             </Card.Header>
             <Card.Body>
-              <p className="text-muted small mb-3">
-                Cancelled bookings whose refund Finance makes by hand, such
-                as hotel bookings paid by card through CC Avenue. Finance
-                resolves each within 2 working days (UAE weekend Sat–Sun).
-              </p>
-
-              {loadError && <Alert variant="danger">{loadError}</Alert>}
-
-              {loading ? (
-                <div className="text-center py-5">
-                  <Spinner animation="border" size="sm" className="me-2" />
-                  Loading…
-                </div>
-              ) : items.length === 0 ? (
-                <div className="text-center text-muted py-5">
-                  {status === "PENDING"
-                    ? "Nothing waiting for review."
-                    : "No reviews to show."}
-                </div>
+              {showCharges ? (
+                <CancellationCharges />
               ) : (
-                <div className="table-responsive">
-                  <Table hover size="sm" className="align-middle mb-0">
-                    <thead className="table-light">
-                      <tr>
-                        <th>Booking</th>
-                        <th>Module</th>
-                        <th>Agent</th>
-                        <th>Service</th>
-                        <th className="text-end">Charged</th>
-                        <th>Reason</th>
-                        <th>Flagged</th>
-                        <th>Age</th>
-                        <th>Due by</th>
-                        <th>Status</th>
-                        <th />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {items.map((item) => (
-                        <tr
-                          key={item.id}
-                          className={
-                            item.overdue && item.status !== "RESOLVED"
-                              ? "table-danger"
-                              : undefined
-                          }
-                        >
-                          <td className="text-nowrap fw-semibold">
-                            {item.bookingCode || item.bookingId || "—"}
-                            {isCardRefund(item) && (
-                              <div>
-                                <Badge bg="info" text="dark" pill>
-                                  Card refund
-                                </Badge>
-                              </div>
-                            )}
-                          </td>
-                          <td className="text-nowrap">
-                            {item.moduleLabel || item.module || "—"}
-                          </td>
-                          <td>
-                            {item.agentName ||
-                              (item.agentId ? `Agent ${item.agentId}` : "—")}
-                          </td>
-                          <td>{item.serviceName || "—"}</td>
-                          <td className="text-end text-nowrap">
-                            {money(item.charged)}
-                            {isCardRefund(item) && (
-                              <div className="small text-muted">
-                                {hasValue(item.refundAmount)
-                                  ? `refund ${money(item.refundAmount)}`
-                                  : "refund: Finance decides"}
-                              </div>
-                            )}
-                          </td>
-                          <td style={{ minWidth: 220 }} className="small">
-                            {isCardRefund(item) && (
-                              <div className="mb-1">
-                                Paid by card via{" "}
-                                {item.paymentChannel || "CC Avenue"}
-                                {item.paymentOrderId
-                                  ? ` — order ${item.paymentOrderId}`
-                                  : ""}
-                              </div>
-                            )}
-                            {item.reason || "—"}
-                            {item.status === "RESOLVED" &&
-                              item.resolutionNote && (
-                                <div className="text-muted mt-1">
-                                  Note: {item.resolutionNote}
-                                </div>
-                              )}
-                          </td>
-                          <td className="text-nowrap small">
-                            {formatDateTime(item.flaggedAt)}
-                          </td>
-                          <td className="text-nowrap small">
-                            {workingDaysLabel(item.workingDaysOpen)}
-                          </td>
-                          <td className="text-nowrap small">
-                            {formatDate(item.dueBy)}
-                            {item.overdue && item.status !== "RESOLVED" && (
-                              <Badge bg="danger" pill className="ms-1">
-                                Overdue
-                              </Badge>
-                            )}
-                          </td>
-                          <td className="text-nowrap">
-                            {statusBadge(item)}
-                            {item.status === "RESOLVED" && item.resolvedBy && (
-                              <div className="text-muted small">
-                                by {item.resolvedBy}
-                                {item.resolvedAt
-                                  ? `, ${formatDateTime(item.resolvedAt)}`
-                                  : ""}
-                              </div>
-                            )}
-                          </td>
-                          <td className="text-nowrap">
-                            {item.status !== "RESOLVED" && (
-                              <Button
-                                size="sm"
-                                variant="primary"
-                                onClick={() => openResolve(item)}
-                              >
-                                Resolve
-                              </Button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </Table>
-                </div>
+                <>
+                  <p className="text-muted small mb-3">
+                    Cancelled bookings whose refund Finance makes by hand, such
+                    as hotel bookings paid by card through CC Avenue. Finance
+                    resolves each within 2 working days (UAE weekend Sat–Sun).
+                  </p>
+
+                  {loadError && <Alert variant="danger">{loadError}</Alert>}
+
+                  {loading ? (
+                    <div className="text-center py-5">
+                      <Spinner animation="border" size="sm" className="me-2" />
+                      Loading…
+                    </div>
+                  ) : items.length === 0 ? (
+                    <div className="text-center text-muted py-5">
+                      {status === "PENDING"
+                        ? "Nothing waiting for review."
+                        : "No reviews to show."}
+                    </div>
+                  ) : (
+                    <div className="table-responsive">
+                      <Table hover size="sm" className="align-middle mb-0">
+                        <thead className="table-light">
+                          <tr>
+                            <th>Booking</th>
+                            <th>Module</th>
+                            <th>Agent</th>
+                            <th>Service</th>
+                            <th className="text-end">Charged</th>
+                            <th>Reason</th>
+                            <th>Flagged</th>
+                            <th>Age</th>
+                            <th>Due by</th>
+                            <th>Status</th>
+                            <th />
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {items.map((item) => (
+                            <tr
+                              key={item.id}
+                              className={
+                                item.overdue && item.status !== "RESOLVED"
+                                  ? "table-danger"
+                                  : undefined
+                              }
+                            >
+                              <td className="text-nowrap fw-semibold">
+                                {item.bookingCode || item.bookingId || "—"}
+                                {isCardRefund(item) && (
+                                  <div>
+                                    <Badge bg="info" text="dark" pill>
+                                      Card refund
+                                    </Badge>
+                                  </div>
+                                )}
+                              </td>
+                              <td className="text-nowrap">
+                                {item.moduleLabel || item.module || "—"}
+                              </td>
+                              <td>
+                                {item.agentName ||
+                                  (item.agentId ? `Agent ${item.agentId}` : "—")}
+                              </td>
+                              <td>{item.serviceName || "—"}</td>
+                              <td className="text-end text-nowrap">
+                                {money(item.charged)}
+                                {isCardRefund(item) && (
+                                  <div className="small text-muted">
+                                    {hasValue(item.refundAmount)
+                                      ? `refund ${money(item.refundAmount)}`
+                                      : "refund: Finance decides"}
+                                  </div>
+                                )}
+                              </td>
+                              <td style={{ minWidth: 220 }} className="small">
+                                {isCardRefund(item) && (
+                                  <div className="mb-1">
+                                    Paid by card via{" "}
+                                    {item.paymentChannel || "CC Avenue"}
+                                    {item.paymentOrderId
+                                      ? ` — order ${item.paymentOrderId}`
+                                      : ""}
+                                  </div>
+                                )}
+                                {item.reason || "—"}
+                                {item.status === "RESOLVED" &&
+                                  item.resolutionNote && (
+                                    <div className="text-muted mt-1">
+                                      Note: {item.resolutionNote}
+                                    </div>
+                                  )}
+                              </td>
+                              <td className="text-nowrap small">
+                                {formatDateTime(item.flaggedAt)}
+                              </td>
+                              <td className="text-nowrap small">
+                                {workingDaysLabel(item.workingDaysOpen)}
+                              </td>
+                              <td className="text-nowrap small">
+                                {formatDate(item.dueBy)}
+                                {item.overdue && item.status !== "RESOLVED" && (
+                                  <Badge bg="danger" pill className="ms-1">
+                                    Overdue
+                                  </Badge>
+                                )}
+                              </td>
+                              <td className="text-nowrap">
+                                {statusBadge(item)}
+                                {item.status === "RESOLVED" && item.resolvedBy && (
+                                  <div className="text-muted small">
+                                    by {item.resolvedBy}
+                                    {item.resolvedAt
+                                      ? `, ${formatDateTime(item.resolvedAt)}`
+                                      : ""}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="text-nowrap">
+                                {item.status !== "RESOLVED" && (
+                                  <Button
+                                    size="sm"
+                                    variant="primary"
+                                    onClick={() => openResolve(item)}
+                                  >
+                                    Resolve
+                                  </Button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </Table>
+                    </div>
+                  )}
+                </>
               )}
             </Card.Body>
           </Card>

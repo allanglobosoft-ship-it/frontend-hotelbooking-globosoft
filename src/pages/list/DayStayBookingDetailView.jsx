@@ -51,18 +51,31 @@ import {
 } from "react-icons/fa";
 import { toast } from "react-hot-toast";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import {
   REFUND_FLEXIBLE,
   REFUND_NON_REFUNDABLE,
   refundLabelText,
+  uaeToday,
 } from "../../utils/refundLabel";
+import {
+  DEADLINE_TIME_EOD,
+  isDeadlinePassed,
+  parseExactUaeTime,
+  parseSupplierDate,
+  uaeNow,
+} from "../../utils/rateDeadline";
 // Source of the pg-option-* classes used by the Select Payment Gateway
 // modal below — same import BookingDetailedView.jsx uses so the day-stay
 // detail picker renders identically to the hotel detail picker.
 import "../../styles/HotelBookingPage.css";
 import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
 
 // Online-payment gateways — mirrors BookingDetailedView (hotel). CCAvenue
 // is the only real gateway wired; the dummy /payment/:gateway path is kept
@@ -341,6 +354,9 @@ export default function DayStayBookingDetailView() {
   const [showCancel, setShowCancel] = useState(false);
   const [cancelReason, setCancelReason] = useState("");
   const [cancelling, setCancelling] = useState(false);
+  // Past the cancellation deadline the operator must tick this to cancel.
+  const [acceptCancellationCharges, setAcceptCancellationCharges] =
+    useState(false);
 
   // ── Action-button modal / handler state (mirror LongStayBookingDetailView) ──
   // Reconfirm (Confirm / Reject popup)
@@ -490,15 +506,14 @@ export default function DayStayBookingDetailView() {
   // ── Cancel ─────────────────────────────────────────────────────────
   const openCancel = () => {
     setCancelReason("");
+    setAcceptCancellationCharges(false);
     setShowCancel(true);
   };
 
   const submitCancel = async () => {
     if (!bookingId) return;
-    // Cancellation reason is mandatory — same as the hotel / last-minute
-    // detail view: the modal marks the field with an asterisk + invalid
-    // state and disables the confirm button while it is empty.
-    // Belt-and-braces guard here so a stray submit can't sneak past.
+    // Cancellation reason is mandatory, as on the Hotel page. The button is
+    // already disabled without one; this guards any other way to submit.
     const trimmed = (cancelReason || "").trim();
     if (!trimmed) {
       toast.error("Please enter a cancellation reason.");
@@ -518,11 +533,16 @@ export default function DayStayBookingDetailView() {
           // fallback also failed; the BE treats null as "no capture" and the
           // "Booking Cancelled" history row renders "-".
           bookingLocation: operatorLocation,
+          // Only true once the deadline warning was shown and accepted; the
+          // server refuses a cancel past the deadline without it.
+          acceptCancellationCharges:
+            isPastCancellationDeadline && acceptCancellationCharges,
         },
       );
       toast.success("Booking cancelled");
       setShowCancel(false);
       setCancelReason("");
+      setAcceptCancellationCharges(false);
       await fetchDetail();
     } catch (err) {
       toast.error(err?.response?.data?.message || "Cancellation failed");
@@ -589,31 +609,65 @@ export default function DayStayBookingDetailView() {
       normalizedStatus === "") &&
     !selected?.onRequestConfirmed;
 
-  // For a cancelled booking the doc variant (final vs proforma) and whether
-  // Agent Reference / Confirmation No. can be added are governed by the
-  // status the booking held BEFORE cancellation.
-  const priorStatus = String(selected?.cancelledFromStatus || "")
-    .replace(/\s+/g, "")
-    .toUpperCase();
-  const cancelledShowsFinalDocs =
-    priorStatus === "RECONFIRMED" || priorStatus === "COMPLETED";
+  // For a cancelled booking, whether Agent Reference / Confirmation No. can be
+  // added is governed by the status the booking held BEFORE cancellation. A Day Stay has no
+  // cancelledFromStatus: its cancel leaves the confirmation status and the
+  // reconfirm stamp as they were, so those still say it.
+  const priorStatus =
+    selected?.reconfirmation === true || selected?.reconfirmedAt
+      ? "RECONFIRMED"
+      : normalizedStatus;
+  // Cancelled footer Proforma hidden (2026-12-01)
+  // const cancelledShowsFinalDocs =
+  //   priorStatus === "RECONFIRMED" || priorStatus === "COMPLETED";
   const cancelledFromConfirmedOrLater =
     priorStatus === "CONFIRMED" ||
     priorStatus === "RECONFIRMED" ||
     priorStatus === "COMPLETED";
 
-  // Cancel button gate: cancellation isn't allowed once the stay has
-  // started. Falls back to false (allow cancel) if the date is missing or
-  // unparseable.
+  // Confirm / Reconfirm gate: not allowed from the stay date on. Judged on the
+  // UAE date, not this computer's. Falls back to false (allow) if the date is
+  // missing or unparseable.
   const isPastCheckIn = (() => {
-    const raw = selected?.checkInDate;
-    if (!raw) return false;
-    const checkIn = new Date(
-      String(raw).includes("T") ? raw : `${raw}T00:00:00`,
-    );
-    if (isNaN(checkIn.getTime())) return false;
-    return new Date().getTime() > checkIn.getTime();
+    const checkIn = parseSupplierDate(selected?.checkInDate);
+    return checkIn ? uaeToday() >= checkIn : false;
   })();
+
+  // Sent by a server that refunds by the cancellation deadline. An older server
+  // refunds in full on the stay date too, so without it Cancel stays locked
+  // from that date, as it was.
+  const serverRefundsByDeadline = selected?.refundIfCancelledNow != null;
+
+  // Cancel gate: a stay can be cancelled until its check-in time (UAE), today's
+  // stay included. Falls back to false (allow cancel) if the date is missing.
+  const isCancelClosed = (() => {
+    const day = parseSupplierDate(selected?.checkInDate);
+    if (!day) return false;
+    if (!serverRefundsByDeadline) return isPastCheckIn;
+    const start =
+      parseExactUaeTime(
+        `${String(selected.checkInDate).slice(0, 10)}T${String(selected?.checkInTime || "").slice(0, 5)}`,
+      ) || day;
+    return uaeNow() >= start;
+  })();
+
+  // A booking whose rooms are all non-refundable has no free-cancellation
+  // deadline to follow (same test as the server's followsDeadline).
+  const followsDeadline = !(
+    (selected?.rooms || []).length > 0 &&
+    selected.rooms.every((r) => r?.nonRefundable === true)
+  );
+  // The deadline date is free until 11:59 PM UAE, the same day the server
+  // checks. After it, and on the stay date, the booking can still be cancelled
+  // until check-in, without a refund, once that is accepted.
+  const isPastCancellationDeadline =
+    followsDeadline &&
+    (isDeadlinePassed(selected?.deadlineDate) || isPastCheckIn);
+  // What the server would refund now. Judged again here, so a page left open
+  // past the deadline doesn't still promise the refund it loaded.
+  const refundIfCancelledNow = isPastCancellationDeadline
+    ? 0
+    : Number(selected?.refundIfCancelledNow) || 0;
 
   // Display status — chains the lifecycle stages the booking has actually
   // been through so the badge reads like a history breadcrumb. Uses the
@@ -677,6 +731,8 @@ export default function DayStayBookingDetailView() {
   // button when credit is fine, and (b) the post-payment resume effect
   // after the operator pays through the gateway picker.
   const runReconfirm = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!bookingId) return;
     try {
       setConfirmingBooking(true);
@@ -732,6 +788,8 @@ export default function DayStayBookingDetailView() {
   // Missing agentId/amount or a credit-check API error fail OPEN to the
   // legacy direct reconfirm so the operator is never trapped.
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     const isVoucherLaterBooking =
       (selected?.bookingConfirmation || "") === "Book Now & Voucher later";
     const isOnRequestReconfirmStep = isOnRequestRoom && !isOnRequestPending;
@@ -809,22 +867,17 @@ export default function DayStayBookingDetailView() {
     navigate(location.pathname, { replace: true, state: {} });
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
       try {
         setConfirmingBooking(true);
         // Re-verify server-side before finalizing — never trust the
         // redirect's own query string alone.
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${orderIdPathSegment(ccavenueOrderId)}`,
+        // Waits out a "verifying" return (bank said paid, CC Avenue's
+        // status API not yet) instead of showing "Payment was not completed".
+        const outcome = await confirmCCAvenuePayment(
+          ccavenueOrderId,
+          ccavenueStatus,
         );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+        if (outcome !== CCAVENUE_OUTCOME.PAID) {
           return;
         }
         await axiosInstance.post(
@@ -945,7 +998,7 @@ export default function DayStayBookingDetailView() {
   const saveConfirmationNo = async () => {
     const value = (confirmationNoInput || "").trim();
     if (!value) {
-      setConfirmationNoError("Confirmation Number is required");
+      setConfirmationNoError("Hotel Confirmation Number is required");
       return;
     }
     setConfirmationNoError("");
@@ -1279,13 +1332,19 @@ export default function DayStayBookingDetailView() {
     setResendMailEmailError("");
     try {
       setResendingMail(true);
-      await axiosInstance.post(
+      const response = await axiosInstance.post(
         `/api/day-stay-booking/${bookingId}/resend-mail`,
         null,
         { params: { email } },
       );
-      toast.success("Mail resent to agent successfully!");
-      setShowResendMailModal(false);
+      if (response.data && response.data.success !== false) {
+        toast.success(
+          response.data?.message || "Mail resent to agent successfully!",
+        );
+        setShowResendMailModal(false);
+      } else {
+        toast.error(response.data?.message || "Failed to resend mail.");
+      }
     } catch (error) {
       toast.error(
         error.response?.data?.message ||
@@ -1319,7 +1378,7 @@ export default function DayStayBookingDetailView() {
                 onClick={() => navigate(-1)}
               >
                 ← Back
-              </button>
+              </button> 
               <span
                 style={{
                   marginLeft: "12px",
@@ -1462,11 +1521,46 @@ export default function DayStayBookingDetailView() {
                         <InfoRow
                           label="Deadline Date"
                           value={
-                            selected.deadlineDate ? (
+                            // Day Stay non-refundable deadline like Hotel
+                            // (2026-12-04): a non-refundable booking shows
+                            // its deadline date in red with no badge, as the
+                            // Hotel detail view does, instead of the text
+                            // "Non Refundable — no free cancellation".
+                            // Old: !followsDeadline ? ("Non Refundable — no free cancellation") : ...
+                            !followsDeadline ? (
+                              selected.deadlineDate ? (
+                                <span
+                                  style={{ color: "#dc2626", fontWeight: 600 }}
+                                >
+                                  {`${String(selected.deadlineDate).slice(0, 10)} ${DEADLINE_TIME_EOD}`}
+                                </span>
+                              ) : (
+                                "-"
+                              )
+                            ) : selected.deadlineDate ? (
                               <span
                                 style={{ color: "#dc2626", fontWeight: 600 }}
                               >
-                                {`${String(selected.deadlineDate).slice(0, 10)} 11:59 PM (UAE)`}
+                                {`${String(selected.deadlineDate).slice(0, 10)} ${DEADLINE_TIME_EOD}`}
+                                {/* Same badges as the Day Stay booking page.
+                                    A cancelled booking has nothing left to
+                                    cancel, so it shows the date alone. */}
+                                {!isCancelledStatus &&
+                                  (isPastCancellationDeadline ? (
+                                    <span
+                                      className="badge bg-danger ms-2"
+                                      style={{ fontSize: "0.7rem" }}
+                                    >
+                                      Passed
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="badge bg-success ms-2"
+                                      style={{ fontSize: "0.7rem" }}
+                                    >
+                                      Refundable until this date
+                                    </span>
+                                  ))}
                               </span>
                             ) : (
                               "-"
@@ -1925,263 +2019,315 @@ export default function DayStayBookingDetailView() {
                 </div>
 
                 {/* ── Action Buttons ──────────────────────────────────
-                    Mirrors BookingDetailedView's layout: live bookings get
-                    the CONFIRM/RECONFIRM split (driven by isOnRequestPending),
-                    Proforma vs final docs (driven by showsFinalDocs), and
-                    Agent Reference / Confirmation No. guards. Cancelled
-                    bookings drop CANCEL and CONFIRM/RECONFIRM but keep
-                    every applicable read-only / docs action. */}
-                <div
-                  style={{
-                    marginBottom: "10px",
-                    display: "flex",
-                    gap: "8px",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <button
-                    style={BTN_PRIMARY}
-                    onClick={() => {
-                      setSelectedAddItemType(ADD_NEW_ITEM_TYPES[0].key);
-                      setShowAddItemModal(true);
+                    Two rows, exactly like BookingDetailedView. A cancelled
+                    booking gets its own row, copied from the Hotel page: no
+                    ADD NEW ITEM / CANCEL / RECONFIRM, and the Invoice alone.
+                    Live bookings get the CONFIRM/RECONFIRM split (driven by
+                    isOnRequestPending) and Proforma vs final docs (driven by
+                    showsFinalDocs). */}
+                {isCancelled && (
+                  <div
+                    style={{
+                      marginBottom: "10px",
+                      display: "flex",
+                      gap: "8px",
+                      flexWrap: "wrap",
                     }}
                   >
-                    ADD NEW ITEM
-                  </button>
-
-                  {!isCancelled && (
+                    {/* Invoice only, for every cancelled Day Stay, like the
+                        Hotel page's cancelled footer. */}
                     <button
-                      style={{
-                        ...BTN_DANGER,
-                        opacity: isPastCheckIn ? 0.55 : 1,
-                        cursor: isPastCheckIn ? "not-allowed" : "pointer",
-                      }}
-                      onClick={openCancel}
-                      disabled={isPastCheckIn}
-                      title={
-                        isPastCheckIn
-                          ? "Cancellation is not allowed after the check-in date."
-                          : "Cancel Booking"
+                      style={BTN_INFO}
+                      disabled={generatingPdfType === "INVOICE"}
+                      onClick={() =>
+                        handleDocument("INVOICE", "Invoice")
                       }
                     >
-                      CANCEL
+                      {generatingPdfType === "INVOICE"
+                        ? "GENERATING..."
+                        : "INVOICE"}
                     </button>
-                  )}
+                    {/* Cancelled footer Proforma hidden (2026-12-01): these used to show
+                        when the booking was not ReConfirmed before cancellation
+                        (cancelledShowsFinalDocs false).
+                      <>
+                        <button
+                          style={BTN_INFO}
+                          disabled={generatingPdfType === "PROFORMA_VOUCHER"}
+                          onClick={() =>
+                            handleDocument(
+                              "PROFORMA_VOUCHER",
+                              "Proforma Voucher",
+                            )
+                          }
+                        >
+                          {generatingPdfType === "PROFORMA_VOUCHER"
+                            ? "GENERATING..."
+                            : "PROFORMA VOUCHER"}
+                        </button>
+                        <button
+                          style={BTN_INFO}
+                          disabled={generatingPdfType === "PROFORMA_INVOICE"}
+                          onClick={() =>
+                            handleDocument(
+                              "PROFORMA_INVOICE",
+                              "Proforma Invoice",
+                            )
+                          }
+                        >
+                          {generatingPdfType === "PROFORMA_INVOICE"
+                            ? "GENERATING..."
+                            : "PROFORMA INVOICE"}
+                        </button>
+                      </>
+                    */}
 
-                  {!showsFinalDocs &&
-                    !isCancelledStatus &&
-                    !(isOnRequestPending && !canConfirmOnRequest) && (
-                      <button
-                        style={{
-                          ...(isOnRequestPending ? BTN_SUCCESS : BTN_TEAL),
-                          opacity: isPastCheckIn ? 0.55 : 1,
-                          cursor: isPastCheckIn ? "not-allowed" : "pointer",
-                        }}
-                        onClick={openConfirmModal}
-                        disabled={isPastCheckIn}
-                        title={
-                          isPastCheckIn
-                            ? (isOnRequestPending
-                                ? "Confirmation is not allowed after the check-in date."
-                                : "Reconfirmation is not allowed after the check-in date.")
-                            : undefined
+                    <button
+                      style={BTN_SKY}
+                      onClick={() => {
+                        if (!cancelledFromConfirmedOrLater) {
+                          toast.error(
+                            "Agent Reference can only be added once the booking is Confirmed or ReConfirmed.",
+                          );
+                          return;
                         }
+                        openConfirmStatusModal();
+                      }}
+                    >
+                      ADD AGENT REFERENCE
+                    </button>
+
+                    {!isAgentRole && (
+                      <button
+                        style={BTN_INDIGO}
+                        onClick={() => {
+                          if (!cancelledFromConfirmedOrLater) {
+                            toast.error(
+                              "Hotel Confirmation Number can only be added once the booking is Confirmed or ReConfirmed.",
+                            );
+                            return;
+                          }
+                          openConfirmationNoModal();
+                        }}
                       >
-                        {/* An On-Request booking hasn't been confirmed yet,
-                            so the first action is CONFIRM. Once confirmed
-                            it behaves like a normal Confirmed booking →
-                            RECONFIRM. Agents don't get to see this action
-                            for On Request bookings — only admin / super-
-                            admin do; see canConfirmOnRequest above. */}
-                        {isOnRequestPending ? "CONFIRM" : "RECONFIRM"}
+                        CONFIRMATION NO.
                       </button>
                     )}
 
-                  {/* Proforma Voucher / Invoice — pre-finalised state, and
-                      not available while On-Request is still pending. */}
-                  {!isCancelled && !showsFinalDocs && !isOnRequestPending && (
-                    <>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingPdfType === "PROFORMA_VOUCHER"}
-                        onClick={() => handleDocument("PROFORMA_VOUCHER", "Proforma Voucher")}
-                      >
-                        {generatingPdfType === "PROFORMA_VOUCHER" ? "GENERATING..." : "PROFORMA VOUCHER"}
-                      </button>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingPdfType === "PROFORMA_INVOICE"}
-                        onClick={() => handleDocument("PROFORMA_INVOICE", "Proforma Invoice")}
-                      >
-                        {generatingPdfType === "PROFORMA_INVOICE" ? "GENERATING..." : "PROFORMA INVOICE"}
-                      </button>
-                    </>
-                  )}
-
-                  {/* Final Voucher / Invoice — finalised state. */}
-                  {!isCancelled && showsFinalDocs && (
-                    <>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingPdfType === "VOUCHER"}
-                        onClick={() => handleDocument("VOUCHER", "Voucher")}
-                      >
-                        {generatingPdfType === "VOUCHER" ? "GENERATING..." : "VOUCHER"}
-                      </button>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingPdfType === "INVOICE"}
-                        onClick={() => handleDocument("INVOICE", "Invoice")}
-                      >
-                        {generatingPdfType === "INVOICE" ? "GENERATING..." : "INVOICE"}
-                      </button>
-                    </>
-                  )}
-
-                  {/* Cancelled booking docs: pick the final or proforma pair
-                      based on the pre-cancellation status. */}
-                  {isCancelled && cancelledShowsFinalDocs && (
-                    <>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingPdfType === "VOUCHER"}
-                        onClick={() => handleDocument("VOUCHER", "Voucher")}
-                      >
-                        {generatingPdfType === "VOUCHER" ? "GENERATING..." : "VOUCHER"}
-                      </button>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingPdfType === "INVOICE"}
-                        onClick={() => handleDocument("INVOICE", "Invoice")}
-                      >
-                        {generatingPdfType === "INVOICE" ? "GENERATING..." : "INVOICE"}
-                      </button>
-                    </>
-                  )}
-                  {isCancelled && !cancelledShowsFinalDocs && (
-                    <>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingPdfType === "PROFORMA_VOUCHER"}
-                        onClick={() => handleDocument("PROFORMA_VOUCHER", "Proforma Voucher")}
-                      >
-                        {generatingPdfType === "PROFORMA_VOUCHER" ? "GENERATING..." : "PROFORMA VOUCHER"}
-                      </button>
-                      <button
-                        style={BTN_INFO}
-                        disabled={generatingPdfType === "PROFORMA_INVOICE"}
-                        onClick={() => handleDocument("PROFORMA_INVOICE", "Proforma Invoice")}
-                      >
-                        {generatingPdfType === "PROFORMA_INVOICE" ? "GENERATING..." : "PROFORMA INVOICE"}
-                      </button>
-                    </>
-                  )}
-
-                  {/* Add Agent Reference — guarded both for live (must be
-                      Confirmed or later, not On-Request) and cancelled
-                      (must have been Confirmed-or-later before cancel). */}
-                  {!isCancelled && (
                     <button
-                      style={BTN_SKY}
-                      onClick={() => {
-                        if (!isConfirmedOrLater || isOnRequestPending) {
-                          toast.error(
-                            "Agent Reference can only be added once the booking is Confirmed or ReConfirmed."
-                          );
-                          return;
-                        }
-                        openConfirmStatusModal();
-                      }}
+                      style={BTN_ORANGE}
+                      onClick={openResendMailModal}
+                      disabled={resendingMail || resendMailPreparing}
                     >
-                      ADD AGENT REFERENCE
+                      {resendingMail
+                        ? "SENDING..."
+                        : resendMailPreparing
+                        ? "LOADING..."
+                        : "RESEND MAIL TO AGENT"}
                     </button>
-                  )}
-                  {isCancelled && (
-                    <button
-                      style={BTN_SKY}
-                      onClick={() => {
-                        if (!cancelledFromConfirmedOrLater) {
-                          toast.error(
-                            "Agent Reference can only be added on bookings that were Confirmed before cancellation."
-                          );
-                          return;
-                        }
-                        openConfirmStatusModal();
-                      }}
-                    >
-                      ADD AGENT REFERENCE
-                    </button>
-                  )}
 
-                  {/* Confirmation No. — hidden from agents; same guard
-                      pattern as Agent Reference. */}
-                  {!isCancelled && !isAgentRole && (
-                    <button
-                      style={BTN_INDIGO}
-                      onClick={() => {
-                        if (!isConfirmedOrLater || isOnRequestPending) {
-                          toast.error(
-                            "Confirmation Number can only be added once the booking is Confirmed or ReConfirmed."
-                          );
-                          return;
-                        }
-                        openConfirmationNoModal();
-                      }}
-                    >
-                      CONFIRMATION NO.
-                    </button>
-                  )}
-                  {isCancelled && !isAgentRole && (
-                    <button
-                      style={BTN_INDIGO}
-                      onClick={() => {
-                        if (!cancelledFromConfirmedOrLater) {
-                          toast.error(
-                            "Confirmation Number can only be added on bookings that were Confirmed before cancellation."
-                          );
-                          return;
-                        }
-                        openConfirmationNoModal();
-                      }}
-                    >
-                      CONFIRMATION NO.
-                    </button>
-                  )}
+                    {!isAgentRole && (
+                      <button style={BTN_ACCENT} onClick={openRemarkModal}>
+                        BOOKING REMARK
+                      </button>
+                    )}
 
-                  <button
-                    style={BTN_ORANGE}
-                    onClick={openResendMailModal}
-                    disabled={resendingMail || resendMailPreparing}
+                    {!isAgentRole && (
+                      <button
+                        style={BTN_NEUTRAL}
+                        onClick={openNotesModal}
+                      >
+                        NOTES
+                      </button>
+                    )}
+
+                    <button
+                      style={BTN_HISTORY}
+                      onClick={() => setShowHistoryModal(true)}
+                    >
+                      HISTORY
+                    </button>
+                  </div>
+                )}
+                {!isCancelled && (
+                  <div
+                    style={{
+                      marginBottom: "10px",
+                      display: "flex",
+                      gap: "8px",
+                      flexWrap: "wrap",
+                    }}
                   >
-                    {resendingMail
-                      ? "SENDING..."
-                      : resendMailPreparing
-                      ? "LOADING..."
-                      : "RESEND MAIL TO AGENT"}
-                  </button>
-
-                  {!isAgentRole && (
-                    <button style={BTN_ACCENT} onClick={openRemarkModal}>
-                      BOOKING REMARK
-                    </button>
-                  )}
-
-                  {!isAgentRole && (
                     <button
-                      style={BTN_NEUTRAL}
-                      onClick={openNotesModal}
+                      style={BTN_PRIMARY}
+                      onClick={() => {
+                        setSelectedAddItemType(ADD_NEW_ITEM_TYPES[0].key);
+                        setShowAddItemModal(true);
+                      }}
                     >
-                      NOTES
+                      ADD NEW ITEM
                     </button>
-                  )}
 
-                  <button
-                    style={BTN_HISTORY}
-                    onClick={() => setShowHistoryModal(true)}
-                  >
-                    HISTORY
-                  </button>
-                </div>
+                    {!isCancelled && (
+                      <button
+                        style={{
+                          ...BTN_DANGER,
+                          opacity: isCancelClosed ? 0.55 : 1,
+                          cursor: isCancelClosed ? "not-allowed" : "pointer",
+                        }}
+                        onClick={openCancel}
+                        disabled={isCancelClosed}
+                        title={
+                          isCancelClosed
+                            ? "Cancellation is not allowed after the check-in time."
+                            : "Cancel Booking"
+                        }
+                      >
+                        CANCEL
+                      </button>
+                    )}
+
+                    {!showsFinalDocs &&
+                      !isCancelledStatus &&
+                      !(isOnRequestPending && !canConfirmOnRequest) && (
+                        <button
+                          style={{
+                            ...(isOnRequestPending ? BTN_SUCCESS : BTN_TEAL),
+                            opacity: isPastCheckIn ? 0.55 : 1,
+                            cursor: isPastCheckIn ? "not-allowed" : "pointer",
+                          }}
+                          onClick={openConfirmModal}
+                          disabled={isPastCheckIn}
+                          title={
+                            isPastCheckIn
+                              ? (isOnRequestPending
+                                  ? "Confirmation is not allowed after the check-in date."
+                                  : "Reconfirmation is not allowed after the check-in date.")
+                              : undefined
+                          }
+                        >
+                          {/* An On-Request booking hasn't been confirmed yet,
+                              so the first action is CONFIRM. Once confirmed
+                              it behaves like a normal Confirmed booking →
+                              RECONFIRM. Agents don't get to see this action
+                              for On Request bookings — only admin / super-
+                              admin do; see canConfirmOnRequest above. */}
+                          {isOnRequestPending ? "CONFIRM" : "RECONFIRM"}
+                        </button>
+                      )}
+
+                    {/* Proforma Voucher / Invoice — pre-finalised state, and
+                        not available while On-Request is still pending. */}
+                    {!isCancelled && !showsFinalDocs && !isOnRequestPending && (
+                      <>
+                        <button
+                          style={BTN_INFO}
+                          disabled={generatingPdfType === "PROFORMA_VOUCHER"}
+                          onClick={() => handleDocument("PROFORMA_VOUCHER", "Proforma Voucher")}
+                        >
+                          {generatingPdfType === "PROFORMA_VOUCHER" ? "GENERATING..." : "PROFORMA VOUCHER"}
+                        </button>
+                        <button
+                          style={BTN_INFO}
+                          disabled={generatingPdfType === "PROFORMA_INVOICE"}
+                          onClick={() => handleDocument("PROFORMA_INVOICE", "Proforma Invoice")}
+                        >
+                          {generatingPdfType === "PROFORMA_INVOICE" ? "GENERATING..." : "PROFORMA INVOICE"}
+                        </button>
+                      </>
+                    )}
+
+                    {/* Final Voucher / Invoice — finalised state. */}
+                    {!isCancelled && showsFinalDocs && (
+                      <>
+                        <button
+                          style={BTN_INFO}
+                          disabled={generatingPdfType === "VOUCHER"}
+                          onClick={() => handleDocument("VOUCHER", "Voucher")}
+                        >
+                          {generatingPdfType === "VOUCHER" ? "GENERATING..." : "VOUCHER"}
+                        </button>
+                        <button
+                          style={BTN_INFO}
+                          disabled={generatingPdfType === "INVOICE"}
+                          onClick={() => handleDocument("INVOICE", "Invoice")}
+                        >
+                          {generatingPdfType === "INVOICE" ? "GENERATING..." : "INVOICE"}
+                        </button>
+                      </>
+                    )}
+
+                    {/* Add Agent Reference — must be Confirmed or later, not
+                        On-Request. */}
+                    {!isCancelled && (
+                      <button
+                        style={BTN_SKY}
+                        onClick={() => {
+                          if (!isConfirmedOrLater || isOnRequestPending) {
+                            toast.error(
+                              "Agent Reference can only be added once the booking is Confirmed or ReConfirmed."
+                            );
+                            return;
+                          }
+                          openConfirmStatusModal();
+                        }}
+                      >
+                        ADD AGENT REFERENCE
+                      </button>
+                    )}
+                    {/* Confirmation No. — hidden from agents; same guard
+                        pattern as Agent Reference. */}
+                    {!isCancelled && !isAgentRole && (
+                      <button
+                        style={BTN_INDIGO}
+                        onClick={() => {
+                          if (!isConfirmedOrLater || isOnRequestPending) {
+                            toast.error(
+                              "Hotel Confirmation Number can only be added once the booking is Confirmed or ReConfirmed."
+                            );
+                            return;
+                          }
+                          openConfirmationNoModal();
+                        }}
+                      >
+                        CONFIRMATION NO.
+                      </button>
+                    )}
+                    <button
+                      style={BTN_ORANGE}
+                      onClick={openResendMailModal}
+                      disabled={resendingMail || resendMailPreparing}
+                    >
+                      {resendingMail
+                        ? "SENDING..."
+                        : resendMailPreparing
+                        ? "LOADING..."
+                        : "RESEND MAIL TO AGENT"}
+                    </button>
+
+                    {!isAgentRole && (
+                      <button style={BTN_ACCENT} onClick={openRemarkModal}>
+                        BOOKING REMARK
+                      </button>
+                    )}
+
+                    {!isAgentRole && (
+                      <button
+                        style={BTN_NEUTRAL}
+                        onClick={openNotesModal}
+                      >
+                        NOTES
+                      </button>
+                    )}
+
+                    <button
+                      style={BTN_HISTORY}
+                      onClick={() => setShowHistoryModal(true)}
+                    >
+                      HISTORY
+                    </button>
+                  </div>
+                )}
 
                 {/* ── Booking Date footer ───────────────────────────── */}
                 <div
@@ -2193,9 +2339,7 @@ export default function DayStayBookingDetailView() {
                   }}
                 >
                   Booking Date :{" "}
-                  {selected.bookingDate
-                    ? formatDateTime(selected.bookingDate)
-                    : "-"}
+                  {formatDateTime(selected.bookingDate || selected.createdAt)}
                 </div>
 
                 {/* ── Reconfirm Booking Modal ───────────────────────── */}
@@ -2695,7 +2839,7 @@ export default function DayStayBookingDetailView() {
                     }}
                   >
                     <Modal.Title className="fw-bold">
-                      Confirmation Number
+                      Hotel Confirmation Number
                     </Modal.Title>
                   </Modal.Header>
                   <Modal.Body style={{ padding: "1.5rem" }}>
@@ -2712,7 +2856,7 @@ export default function DayStayBookingDetailView() {
                     </div>
                     <Form.Group controlId="confirmationNoInput">
                       <Form.Label className="fw-semibold mb-1">
-                        Confirmation Number{" "}
+                        Hotel Confirmation Number{" "}
                         <span className="text-danger">*</span>
                       </Form.Label>
                       <Form.Control
@@ -2943,23 +3087,76 @@ export default function DayStayBookingDetailView() {
                 AED {Number(selected.totalAmount).toFixed(2)}
               </strong>
               .
+              {serverRefundsByDeadline && (
+                <div className="mt-1">
+                  {refundIfCancelledNow > 0 ? (
+                    <>
+                      <strong>AED {refundIfCancelledNow.toFixed(2)}</strong>{" "}
+                      will be refunded to the agent&apos;s credit.
+                    </>
+                  ) : (
+                    "No amount will be refunded."
+                  )}
+                </div>
+              )}
               <div className="fw-semibold mt-1">
                 Do you still want to cancel it?
               </div>
             </div>
           )}
-          <Form.Group controlId="dayStayCancellationReason" className="text-start">
+          {/* Past the cancellation deadline the booking can still be
+              cancelled, but the operator has to accept that first. */}
+          {isPastCancellationDeadline && (
+            <div
+              className="mb-3"
+              style={{
+                border: "1px solid #f5c2c7",
+                backgroundColor: "#fff5f5",
+                color: "#842029",
+                borderRadius: "4px",
+                padding: "10px 12px",
+                fontSize: "0.9rem",
+              }}
+            >
+              <div className="fw-semibold mb-1">
+                <FaExclamationCircle className="me-2" />
+                The free-cancellation deadline has passed
+              </div>
+              <div className="mb-2">
+                {`It ended on ${formatDate(selected.deadlineDate)}, ${DEADLINE_TIME_EOD}. You can still cancel this booking before check-in, but ${
+                  serverRefundsByDeadline
+                    ? "the booking amount will not be refunded."
+                    : "cancellation charges may apply."
+                }`}
+              </div>
+              <Form.Check
+                type="checkbox"
+                id="dayStayAcceptCancellationCharges"
+                checked={acceptCancellationCharges}
+                disabled={cancelling}
+                onChange={(e) => setAcceptCancellationCharges(e.target.checked)}
+                label={
+                  <span className="fw-semibold">
+                    {serverRefundsByDeadline
+                      ? "I understand that the booking amount will not be refunded."
+                      : "I understand that cancellation charges may apply."}
+                  </span>
+                }
+              />
+            </div>
+          )}
+          <Form.Group controlId="dayStayCancellationReason">
             <Form.Label className="fw-semibold">
-              Cancellation Reason <span className="text-danger">*</span>
+              Reason <span className="text-danger">*</span>
             </Form.Label>
             <Form.Control
               as="textarea"
-              rows={3}
+              rows={2}
               placeholder="Add a reason for cancellation"
               value={cancelReason}
               onChange={(e) => setCancelReason(e.target.value)}
               disabled={cancelling}
-              isInvalid={!(cancelReason || "").trim()}
+              isInvalid={!cancelReason.trim()}
               required
             />
             <Form.Control.Feedback type="invalid">
@@ -2982,7 +3179,11 @@ export default function DayStayBookingDetailView() {
           </Button>
           <Button
             variant="danger"
-            disabled={cancelling || !(cancelReason || "").trim()}
+            disabled={
+              cancelling ||
+              !cancelReason.trim() ||
+              (isPastCancellationDeadline && !acceptCancellationCharges)
+            }
             onClick={submitCancel}
           >
             {cancelling ? (

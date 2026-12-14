@@ -31,6 +31,7 @@ import AgentSelect from "../../../components/AgentSelect";
 import axiosInstance from "../../../components/AxiosInstance";
 import { logAgentSearch } from "../../../utils/agentSearchLog";
 import { isAgentLogin } from "../../../utils/supplierDisplay";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 import { toast } from "react-hot-toast";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
@@ -249,6 +250,9 @@ export const CabSearch = () => {
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
   // Agent-side logins (main agent, sub-agent, sub-user) never see supplier names.
   const hideSupplierNames = isAgentLogin();
+  // A Supplier login has no agent: the pickers are hidden and the search
+  // runs without one, never with an agent another login left in storage.
+  const isSupplier = isSupplierLogin();
 
   // Try to use state from previous page if available
   const searchCriteria = location.state || {};
@@ -408,7 +412,7 @@ export const CabSearch = () => {
   };
 
   useEffect(() => {
-    loadAgents();
+    if (!isSupplier) loadAgents();
   }, []);
 
   // Load currencies once on mount. The endpoint is paginated; we ask for a
@@ -619,11 +623,12 @@ export const CabSearch = () => {
     if (!term || term.trim().length < 2) return [];
     try {
       const params = new URLSearchParams({ search: term, limit: "20" });
-      const resolvedAgentId =
-        (agent && String(agent)) ||
-        sessionStorage.getItem("makeYourOwnPackageAgentId") ||
-        localStorage.getItem("makeYourOwnPackageAgentId") ||
-        "";
+      const resolvedAgentId = isSupplier
+        ? ""
+        : (agent && String(agent)) ||
+          sessionStorage.getItem("makeYourOwnPackageAgentId") ||
+          localStorage.getItem("makeYourOwnPackageAgentId") ||
+          "";
       if (resolvedAgentId) params.set("agentId", resolvedAgentId);
       // Opt in to the Transfer Location Mapping substitution — a mapped
       // in-house record disappears from its own group and shows up as the
@@ -1069,7 +1074,7 @@ export const CabSearch = () => {
   const buildValidationErrors = () => {
     const errs = {};
 
-    if (!isAgentRole && !agent) errs.agent = "Agent is required.";
+    if (!isAgentRole && !isSupplier && !agent) errs.agent = "Agent is required.";
 
     // City no longer scopes the location dropdowns — they search every master
     // table globally — but it still travels through to the booking hand-off,
@@ -1315,11 +1320,12 @@ export const CabSearch = () => {
     setTransferResults([]);
 
     try {
-      const agentId =
-        (agent && String(agent)) ||
-        sessionStorage.getItem("makeYourOwnPackageAgentId") ||
-        localStorage.getItem("makeYourOwnPackageAgentId") ||
-        "1";
+      const agentId = isSupplier
+        ? ""
+        : (agent && String(agent)) ||
+          sessionStorage.getItem("makeYourOwnPackageAgentId") ||
+          localStorage.getItem("makeYourOwnPackageAgentId") ||
+          "1";
 
 
       const originLocation = toTransferLocation(pickupItem, "AIRPORT");
@@ -1646,12 +1652,13 @@ export const CabSearch = () => {
         // sets makeYourOwnPackageAgentId, so drop to the logged-in
         // user's own userId — that IS their agent id (the backend
         // forces the booking to the logged-in agent anyway).
-        agentId:
-          (agent && String(agent)) ||
-          sessionStorage.getItem("makeYourOwnPackageAgentId") ||
-          localStorage.getItem("makeYourOwnPackageAgentId") ||
-          (isAgentRole ? sessionStorage.getItem("userId") : "") ||
-          "",
+        agentId: isSupplier
+          ? ""
+          : (agent && String(agent)) ||
+            sessionStorage.getItem("makeYourOwnPackageAgentId") ||
+            localStorage.getItem("makeYourOwnPackageAgentId") ||
+            (isAgentRole ? sessionStorage.getItem("userId") : "") ||
+            "",
         nationality,
         destination,
         city,
@@ -1866,7 +1873,7 @@ export const CabSearch = () => {
                         traveller-identity fields sit together up top and the
                         date field gets more visual weight. */}
                     <Row className="g-3 mb-3 align-items-start">
-                      {!isAgentRole && (
+                      {!isAgentRole && !isSupplier && (
                         <Col md={4}>
                           <Form.Label className="fw-semibold">
                             Agent <span className="text-danger">*</span>
@@ -1888,7 +1895,7 @@ export const CabSearch = () => {
                           {agent && <AgentBalanceDisplay agentId={agent} />}
                         </Col>
                       )}
-                      <Col md={isAgentRole ? 6 : 4}>
+                      <Col md={isAgentRole || isSupplier ? 6 : 4}>
                         <Form.Label className="fw-semibold">
                           City <span className="text-danger">*</span>
                         </Form.Label>
@@ -1978,7 +1985,7 @@ export const CabSearch = () => {
                           sees the traveller-identity fields grouped with
                           Agent + City up top. Shares the same state as the
                           rest of the form. */}
-                      <Col md={isAgentRole ? 6 : 4}>
+                      <Col md={isAgentRole || isSupplier ? 6 : 4}>
                         <Form.Label className="fw-semibold">
                           Nationality
                         </Form.Label>
@@ -2190,15 +2197,15 @@ export const CabSearch = () => {
                             24-hour, so the arrivalTime payload is unchanged. */}
                         <div className="cab-time-field">
                           <FaClock className="cab-time-icon" />
-                        <TimeApplyPicker
-                          value={arrivalTime}
-                          isInvalid={!!validationErrors.arrivalTime}
-                          onApply={(v) => {
-                            setArrivalTime(v);
-                            if (v) clearError("arrivalTime");
-                          }}
+                          <TimeApplyPicker
+                            value={arrivalTime}
+                            isInvalid={!!validationErrors.arrivalTime}
+                            onApply={(v) => {
+                              setArrivalTime(v);
+                              if (v) clearError("arrivalTime");
+                            }}
                             placeholder="Select time"
-                        />
+                          />
                         </div>
                         {validationErrors.arrivalTime && (
                           <div className="invalid-feedback d-block">
@@ -2211,9 +2218,9 @@ export const CabSearch = () => {
                     <Row className="g-3 mb-3 align-items-end">
                       <Col lg={10} md={8}>
                         <div className="d-flex justify-content-between align-items-center">
-                        <Form.Label className="fw-semibold">
-                          Drop-off <span className="text-danger">*</span>
-                        </Form.Label>
+                          <Form.Label className="fw-semibold">
+                            Drop-off <span className="text-danger">*</span>
+                          </Form.Label>
                           <Button
                             type="button"
                             variant="link"
@@ -2291,20 +2298,20 @@ export const CabSearch = () => {
                           for a short note rather than removed, keeping the
                           Drop-off field the same width as Pickup above. */}
                       <Col lg={2} md={4}>
-                          <Form.Label className="fw-semibold">
+                        <Form.Label className="fw-semibold">
                           {dropoffKind === "AIRPORT" ? "Flight Departure" : "Departure Time"}
-                      {dropoffKind !== "HOTEL" && (
+                          {dropoffKind !== "HOTEL" && (
                             <>
                               {" "}
-                            <span className="text-danger">*</span>
+                              <span className="text-danger">*</span>
                             </>
                           )}
                         </Form.Label>
                         {dropoffKind === "HOTEL" ? (
                           <div
                             className="form-control d-flex align-items-center bg-light text-muted small"
-                          style={{ height: "46px" }}
-                        >
+                            style={{ height: "46px" }}
+                          >
                             Not needed for hotels
                           </div>
                         ) : (
@@ -2676,7 +2683,7 @@ export const CabSearch = () => {
                           </div>
                         )}
                       </Col>
-                      {!isAgentRole && (
+                      {!isAgentRole && !isSupplier && (
                       <Col md={4}>
                         <Form.Label className="fw-semibold">
                           Agent <span className="text-danger">*</span>
@@ -3400,13 +3407,13 @@ export const CabSearch = () => {
                               do not get it. Nothing selects a channel for them,
                               so their results are never narrowed by it. */}
                           {!hideSupplierNames && (
-                          <Card className="border-0 shadow-sm rounded-3 mb-3">
-                            <Card.Header className="bg-white border-bottom fw-semibold d-flex justify-content-between align-items-center">
+                            <Card className="border-0 shadow-sm rounded-3 mb-3">
+                              <Card.Header className="bg-white border-bottom fw-semibold d-flex justify-content-between align-items-center">
                                 {/* <span className="text-primary">Suppliers</span> */}
                                 <span className="text-primary">Channel</span>
-                              <span className="text-muted small">▾</span>
-                            </Card.Header>
-                            <Card.Body className="p-3">
+                                <span className="text-muted small">▾</span>
+                              </Card.Header>
+                              <Card.Body className="p-3">
                                 {/* filter-checkbox-list (HotelSearch.css) gives
                                     the same checkbox rows as the hotel page's
                                     Channel filter; badge styling matches too. */}
@@ -3458,9 +3465,9 @@ export const CabSearch = () => {
                                     );
                                   })}
                                 </div>
-                            </Card.Body>
-                          </Card>
-                              )}
+                              </Card.Body>
+                            </Card>
+                          )}
 
                           <Card className="border-0 shadow-sm rounded-3 mb-3">
                             <Card.Header className="bg-white border-bottom fw-semibold d-flex justify-content-between align-items-center">
@@ -4066,12 +4073,12 @@ export const CabSearch = () => {
                           </span>
                         </div>
                         {!hideSupplierNames && (
-                        <div className="ctm-info-row">
-                          <span className="ctm-info-label">Supplier</span>
-                          <span className="ctm-info-value">
-                            {supplier || "—"}
-                          </span>
-                        </div>
+                          <div className="ctm-info-row">
+                            <span className="ctm-info-label">Supplier</span>
+                            <span className="ctm-info-value">
+                              {supplier || "—"}
+                            </span>
+                          </div>
                         )}
                         <div className="ctm-info-row">
                           <span className="ctm-info-label">Availability</span>

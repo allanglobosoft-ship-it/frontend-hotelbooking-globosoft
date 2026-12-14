@@ -47,11 +47,16 @@ import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
 import toast from "react-hot-toast";
 import RoomCountSummary from "../../components/RoomCountSummary";
+import { getPaginationItems } from "../../utils/paginationItems";
 import "../../styles/HotelBookingListModern.css";
 import DashboardRedirections from "../../components/DashboardRedirections";
 import { getCurrentActiveRole } from "../../utils/authSession";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
+// Page size asked of the API while a filter is on, so the filter runs over
+// every booking instead of one server page — same value HotelBookingList
+// uses for its search mode.
+const SEARCH_ALL_PAGE_SIZE = 10000;
 
 // Shared status badge palette (same as LongStay/GovEmployee). Extra entries
 // cover the student Notification statuses that don't appear there.
@@ -251,6 +256,7 @@ export default function StudentBookingList() {
   const [bookingType, setBookingType] = useState("all");
   const [selectedMonth, setSelectedMonth] = useState("");
   const [selectedYear, setSelectedYear] = useState("");
+  const [checkInDateFilter, setCheckInDateFilter] = useState("");
 
   const [role, setRole] = useState(
     (sessionStorage.getItem("currentActiveRole") || "").toLowerCase()
@@ -272,10 +278,26 @@ export default function StudentBookingList() {
     }
   }, []);
 
+  // Booking Type, Check-in Date, Month / Year and search are applied in the
+  // browser. While
+  // any of them is on, ask the API for every booking (one big page) and page
+  // the filtered rows here; otherwise the filter would only see the 10 rows
+  // of the current server page while the page buttons still counted every
+  // booking (e.g. "Jul" → 4 rows but 2 pages, and July bookings on server
+  // page 2 missing). With no filter the API pages as before.
+  const clientFilterActive =
+    bookingType !== "all" ||
+    !!checkInDateFilter ||
+    !!selectedMonth ||
+    !!selectedYear ||
+    !!search.trim();
+  const serverPage = clientFilterActive ? 0 : page;
+  const serverSize = clientFilterActive ? SEARCH_ALL_PAGE_SIZE : size;
+
   const fetchPage = async () => {
     setLoading(true);
     try {
-      const params = new URLSearchParams({ page, size });
+      const params = new URLSearchParams({ page: serverPage, size: serverSize });
       if (agentId) params.append("agentId", agentId);
       const { data } = await axiosInstance.get(
         `/api/student-booking/list?${params.toString()}`
@@ -291,7 +313,7 @@ export default function StudentBookingList() {
   };
   useEffect(() => {
     fetchPage(); /* eslint-disable-next-line */
-  }, [page, size, agentId]);
+  }, [serverPage, serverSize, agentId]);
 
   // Displayed status — same configurations as
   // /booking-details/hotel-booking-list:
@@ -333,7 +355,7 @@ export default function StudentBookingList() {
         kind: "cancelled",
         history: b?.cancelled && raw ? raw + " / Cancelled" : raw || "Cancelled",
       };
-    }
+      }
     if (normalized === "rejected") return { label: "Rejected", kind: "cancelled" };
     if (isOnRequestRoom && !b?.onRequestConfirmed && normalized === "confirmed") {
       return { label: "On Request", kind: "onrequest" };
@@ -397,6 +419,16 @@ export default function StudentBookingList() {
       });
     }
 
+    // Check-in Date picker — exact-day match on the booking's checkInDate
+    // (the picker gives YYYY-MM-DD). Mirrors HotelBookingList / DayStay:
+    // rows without a check-in date are hidden while a date is picked. Works
+    // together with the Time Period (book date) and Booking Type filters.
+    if (checkInDateFilter) {
+      list = list.filter(
+        (b) => String(b.checkInDate || "").slice(0, 10) === checkInDateFilter,
+      );
+    }
+
     if (selectedMonth || selectedYear) {
       list = list.filter((b) => {
         if (!b.bookingDate) return false;
@@ -436,19 +468,25 @@ export default function StudentBookingList() {
     }
 
     return list;
-  }, [rows, bookingType, selectedMonth, selectedYear, search]);
+  }, [rows, bookingType, checkInDateFilter, selectedMonth, selectedYear, search]);
 
-  const clientFilterActive =
-    bookingType !== "all" || !!selectedMonth || !!selectedYear || !!search.trim();
-  const currentPage = page + 1; // 1-based for display
-  const safeTotalPages = Math.max(1, totalPages || 1);
+  // Filter on: every booking was loaded, so the page count, the rows shown and
+  // the "Showing X to Y of Z" line all come from the filtered set. Filter off:
+  // the API already returned just this page, and its totals are used.
+  const safeTotalPages = clientFilterActive
+    ? Math.max(1, Math.ceil(filtered.length / size))
+    : Math.max(1, totalPages || 1);
+  // Typing in the search box doesn't reset the page, so keep it in range.
+  const pageIndex = Math.min(page, safeTotalPages - 1);
+  const currentPage = pageIndex + 1; // 1-based for display
+  const pageRows = clientFilterActive
+    ? filtered.slice(pageIndex * size, pageIndex * size + size)
+    : filtered;
   const totalEntries = clientFilterActive
     ? filtered.length
     : backendTotal || filtered.length;
-  const displayStart = filtered.length === 0 ? 0 : page * size + 1;
-  const displayEnd = clientFilterActive
-    ? filtered.length
-    : page * size + filtered.length;
+  const displayStart = pageRows.length === 0 ? 0 : pageIndex * size + 1;
+  const displayEnd = pageIndex * size + pageRows.length;
 
   const handlePageChange = (oneBased) => setPage(Math.max(0, oneBased - 1));
   const handlePageSizeChange = (n) => {
@@ -627,14 +665,18 @@ export default function StudentBookingList() {
               <Col xs={12}>
                 <Card className="shadow-sm border-0 w-100" style={{ borderRadius: "8px" }}>
                   <Card.Body className="p-3">
-                    <h6
-                      className="mb-2 fw-bold text-dark"
-                      style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
-                    >
-                      Booking Type
-                    </h6>
-                    <Row className="g-2">
+                    {/* Each filter carries its own label inside its column
+                        and the row bottom-aligns, so the Booking Type
+                        select, the Check-in Date picker and Clear sit on
+                        one line (same layout as DayStay / HotelBookingList). */}
+                    <Row className="g-2 align-items-end">
                       <Col xs={12} md={6} lg={4} xl={3}>
+                        <h6
+                          className="mb-2 fw-bold text-dark"
+                          style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
+                        >
+                          Booking Type
+                        </h6>
                         <Form.Select
                           value={bookingType}
                           onChange={(e) => {
@@ -651,6 +693,44 @@ export default function StudentBookingList() {
                             </option>
                           ))}
                         </Form.Select>
+                      </Col>
+                      <Col xs={12} md={6} lg={4} xl={3}>
+                        <h6
+                          className="mb-2 fw-bold text-dark"
+                          style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
+                        >
+                          Check-in Date
+                        </h6>
+                        <div className="d-flex gap-2">
+                          <Form.Control
+                            type="date"
+                            value={checkInDateFilter}
+                            onChange={(e) => {
+                              setCheckInDateFilter(e.target.value);
+                              setPage(0);
+                            }}
+                            size="sm"
+                            aria-label="Check-in date filter"
+                            style={{ fontSize: "0.85rem", height: "46px" }}
+                          />
+                          <Button
+                            variant="outline-secondary"
+                            size="sm"
+                            onClick={() => {
+                              setCheckInDateFilter("");
+                              setSearch("");
+                              setBookingType("all");
+                              setSelectedMonth("");
+                              setSelectedYear("");
+                              setPage(0);
+                            }}
+                            disabled={!checkInDateFilter && !search && bookingType === "all" && !selectedMonth && !selectedYear}
+                            aria-label="Clear check-in date filter"
+                            style={{ fontSize: "0.85rem", height: "46px", whiteSpace: "nowrap" }}
+                          >
+                            Clear
+                          </Button>
+                        </div>
                       </Col>
                     </Row>
                   </Card.Body>
@@ -716,7 +796,7 @@ export default function StudentBookingList() {
                         </tr>
                       </thead>
                       <tbody>
-                        {filtered.length === 0 ? (
+                        {pageRows.length === 0 ? (
                           <tr>
                             <td
                               colSpan={colSpan}
@@ -730,7 +810,7 @@ export default function StudentBookingList() {
                             </td>
                           </tr>
                         ) : (
-                          filtered.map((b, i) => {
+                          pageRows.map((b, i) => {
                             const names = getGuestNames(b);
                             const first = names[0] || "-";
                             const extra = Math.max(0, names.length - 1);
@@ -759,7 +839,7 @@ export default function StudentBookingList() {
                                     width: COLUMN_WIDTHS.sn,
                                   }}
                                 >
-                                  {page * size + i + 1}
+                                  {pageIndex * size + i + 1}
                                 </td>
                                 {role === "admin" && (
                                   <td style={{ ...baseCellStyle, width: COLUMN_WIDTHS.agentName }}>
@@ -973,7 +1053,7 @@ export default function StudentBookingList() {
             </Card>
 
             {/* Pagination */}
-            {!loading && filtered.length > 0 && (
+            {!loading && pageRows.length > 0 && (
               <Card className="shadow-sm border-0 mt-3" style={{ borderRadius: "8px" }}>
                 <Card.Body className="py-3">
                   <div className="d-flex justify-content-between align-items-center flex-wrap gap-3 hbl-pagination-bar">
@@ -999,7 +1079,7 @@ export default function StudentBookingList() {
                         ))}
                       </Form.Select>
                     </div>
-                    {totalPages > 1 && (
+                    {safeTotalPages > 1 && (
                       <Pagination className="mb-0">
                         <Pagination.Prev
                           disabled={currentPage === 1}
@@ -1009,16 +1089,21 @@ export default function StudentBookingList() {
                             opacity: currentPage === 1 ? 0.5 : 1,
                           }}
                         />
-                        {Array.from({ length: safeTotalPages }, (_, i) => i + 1).map((pageNumber) => (
-                          <Pagination.Item
-                            key={pageNumber}
-                            active={currentPage === pageNumber}
-                            onClick={() => handlePageChange(pageNumber)}
-                            style={{ cursor: "pointer", minWidth: "38px", textAlign: "center" }}
-                          >
-                            {pageNumber}
-                          </Pagination.Item>
-                        ))}
+                        {/* First 3 … current ±1 … last 3 — shared helper. */}
+                        {getPaginationItems(safeTotalPages, currentPage).map((item) =>
+                          typeof item === "number" ? (
+                            <Pagination.Item
+                              key={item}
+                              active={currentPage === item}
+                              onClick={() => handlePageChange(item)}
+                              style={{ cursor: "pointer", minWidth: "38px", textAlign: "center" }}
+                            >
+                              {item}
+                            </Pagination.Item>
+                          ) : (
+                            <Pagination.Ellipsis key={item} disabled />
+                          ),
+                        )}
                         <Pagination.Next
                           disabled={currentPage === safeTotalPages}
                           onClick={() =>

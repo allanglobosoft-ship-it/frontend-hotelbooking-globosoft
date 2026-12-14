@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { Card, Form, Row, Col, Button, Spinner } from "react-bootstrap";
 import Select from "react-select";
 import axiosInstance from "../../../components/AxiosInstance";
 import AgentBalanceDisplay from "../../../components/AgentBalanceDisplay";
+import { blockSupplierBooking, isSupplierLogin } from "../../../utils/supplierBookingAccess";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import AdvertisementCarousel from "../../../components/AdvertisementCarousel";
@@ -20,6 +21,8 @@ import OfflineActivity from "./OfflineActivity";
 import OfflineCab from "./OfflineCab";
 import OfflineVisa from "./OfflineVisa";
 import OfflineMiscellaneous from "./OfflineMiscellaneous";
+import { uaeNowInputValue } from "../../../utils/dateUtils";
+import useOperatorLocation from "../../../hooks/useOperatorLocation";
 
 // ─────────────────────────────────────────────
 // Guest Selector Components
@@ -54,12 +57,46 @@ function GuestCounter({ label, sub, value, min, max, onChange }) {
   );
 }
 
+// Same as the hotel search page: children are Age 0–17 (adults 18+), the age
+// dropdown runs 0–17 and a new child starts at 5.
+const CHILD_MAX_AGE = 17;
+const DEFAULT_CHILD_AGE = 5;
+
 function RoomGuestSelector({ value, onChange }) {
-  const addRoom = () => onChange([...value, { adults: 1, children: 0, childAges: [] }]);
+  const addRoom = () => onChange([...value, { adults: 1, children: 0, childAges: [], childNames: [] }]);
   const removeRoom = (i) => onChange(value.filter((_, idx) => idx !== i));
   const updateRoom = (i, field, val) => {
     const next = [...value];
     next[i] = { ...next[i], [field]: val };
+    onChange(next);
+  };
+  // Children count changed: one age and one (optional) name per child,
+  // keeping what was already entered (`??`, so a chosen age 0 stays 0) —
+  // ages as on the hotel search page.
+  const setChildren = (i, children) => {
+    const next = [...value];
+    const ages = next[i].childAges || [];
+    const names = next[i].childNames || [];
+    next[i] = {
+      ...next[i],
+      children,
+      childAges: Array.from({ length: children }, (_, j) => ages[j] ?? DEFAULT_CHILD_AGE),
+      childNames: Array.from({ length: children }, (_, j) => names[j] ?? ""),
+    };
+    onChange(next);
+  };
+  const setChildAge = (i, childIdx, age) => {
+    const next = [...value];
+    const ages = [...(next[i].childAges || [])];
+    ages[childIdx] = age;
+    next[i] = { ...next[i], childAges: ages };
+    onChange(next);
+  };
+  const setChildName = (i, childIdx, name) => {
+    const next = [...value];
+    const names = [...(next[i].childNames || [])];
+    names[childIdx] = name;
+    next[i] = { ...next[i], childNames: names };
     onChange(next);
   };
 
@@ -77,7 +114,7 @@ function RoomGuestSelector({ value, onChange }) {
           </div>
           <GuestCounter
             label="Adults"
-            sub="Age 12+"
+            sub="Age 18+"
             value={room.adults}
             min={1}
             max={10}
@@ -85,12 +122,51 @@ function RoomGuestSelector({ value, onChange }) {
           />
           <GuestCounter
             label="Children"
-            sub="Age 0-11"
+            sub="Age 0–17"
             value={room.children}
             min={0}
             max={6}
-            onChange={(v) => updateRoom(i, "children", v)}
+            onChange={(v) => setChildren(i, v)}
           />
+          {/* One block per child: name (optional) beside the age, like the
+              hotel search page's age picker with the name in front of it. */}
+          {room.children > 0 && (
+            <div className="rgs-child-ages">
+              <span className="rgs-child-ages-label">Children — name &amp; age</span>
+              <div className="rgs-child-ages-row">
+                {Array.from({ length: room.children }).map((_, idx) => (
+                  <div key={idx} className="rgs-child-age-select">
+                    <label className="rgs-child-age-label">Child {idx + 1}</label>
+                    <div className="offline-child-row">
+                      <Form.Control
+                        size="sm"
+                        type="text"
+                        maxLength={100}
+                        value={room.childNames?.[idx] ?? ""}
+                        onChange={(e) => setChildName(i, idx, e.target.value)}
+                        placeholder="Name (optional)"
+                        className="offline-child-name"
+                        aria-label={`Room ${i + 1}, child ${idx + 1} name`}
+                      />
+                      <Form.Select
+                        size="sm"
+                        value={room.childAges?.[idx] ?? DEFAULT_CHILD_AGE}
+                        onChange={(e) => setChildAge(i, idx, parseInt(e.target.value, 10))}
+                        className="rgs-age-dropdown"
+                        aria-label={`Room ${i + 1}, child ${idx + 1} age`}
+                      >
+                        {Array.from({ length: CHILD_MAX_AGE + 1 }).map((__, age) => (
+                          <option key={age} value={age}>
+                            {age} {age === 1 ? "yr" : "yrs"}
+                          </option>
+                        ))}
+                      </Form.Select>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       ))}
       <Button variant="outline-primary" size="sm" onClick={addRoom}>+ Add Another Room</Button>
@@ -113,6 +189,52 @@ const portalSelectStyles = {
   }),
 };
 
+// Supplier-type tabs. A line-table row's supplierType is "HOTEL", "ACTIVITY",
+// "CAB", "VISA" or "Miscellaneous" — tabForEntry maps it to its tab.
+const SUPPLIER_TABS = ["Hotel", "Activity", "Cab", "Visa", "Miscellaneous"];
+const tabForEntry = (entry) =>
+  SUPPLIER_TABS.find(
+    (tab) => tab.toLowerCase() === String(entry?.supplierType || "").toLowerCase()
+  ) || null;
+
+// Money in the line table and the totals box. Line amounts come from the
+// server with 2 decimals; they are added up as whole cents so the totals are
+// exact (adding the decimals directly can drift: 0.1 + 0.2 = 0.30000000000000004).
+const toCents = (value) => {
+  const n = parseFloat(value);
+  return Number.isFinite(n) ? Math.round(n * 100) : 0;
+};
+const centsToText = (cents) => (cents / 100).toFixed(2);
+// "132865.2" → "132865.20"; blank stays blank.
+const formatMoney = (value) =>
+  Number.isFinite(parseFloat(value)) ? centsToText(toCents(value)) : "";
+
+// The working behind a line's Sub Total, shown under it — the server's
+// formula (OfflineLineAmounts): selling price × quantity, and × nights for a
+// hotel (a stay with no nights counts as 1). Blank when a figure is missing.
+const subTotalWorking = (entry) => {
+  // An activity with its own child price (Travellers picker):
+  // "300.00 × 2 adults + 150.00 × 1 child".
+  const kids = parseInt(entry.activityChildren, 10) || 0;
+  if (tabForEntry(entry) === "Activity" && kids > 0 && formatMoney(entry.childSellingPrice)) {
+    const adults = parseInt(entry.activityAdults, 10) || 0;
+    const parts = [];
+    if (adults > 0 && formatMoney(entry.adultSellingPrice)) {
+      parts.push(`${formatMoney(entry.adultSellingPrice)} × ${adults} adult${adults === 1 ? "" : "s"}`);
+    }
+    parts.push(`${formatMoney(entry.childSellingPrice)} × ${kids} child${kids === 1 ? "" : "ren"}`);
+    return parts.join(" + ");
+  }
+  const price = formatMoney(entry.sellingPrice);
+  const qty = parseFloat(entry.quantity);
+  if (!price || !Number.isFinite(qty)) return "";
+  if (tabForEntry(entry) === "Hotel") {
+    const nights = Math.max(1, parseInt(entry.noOfNights, 10) || 1);
+    return `${price} × ${qty} room${qty === 1 ? "" : "s"} × ${nights} night${nights === 1 ? "" : "s"}`;
+  }
+  return `${price} × ${qty}`;
+};
+
 const OfflineSearch = () => {
   // Agent logins book under themselves — the backend forces the booking to
   // the logged-in agent, so the manual Agent picker is hidden and the
@@ -126,6 +248,10 @@ const OfflineSearch = () => {
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the entry is
+  // kept without one, instead of falling back to agent 1.
+  const isSupplier = isSupplierLogin();
 
   const [formData, setFormData] = useState({
     agentId: null,
@@ -144,12 +270,23 @@ const OfflineSearch = () => {
   const [isLoadingAgents, setIsLoadingAgents] = useState(false);
   const [isLoadingEmployees, setIsLoadingEmployees] = useState(false);
   const [isLoadingCurrencies, setIsLoadingCurrencies] = useState(false);
+  // "Booking Done On Behalf Of Agent Staff" (optional), as on the hotel
+  // search page: the sub-users of the booking's agent. Empty until an agent
+  // is known; the dropdown is hidden while the agent has no sub-users.
+  const [agentStaffOptions, setAgentStaffOptions] = useState([]);
+  const [selectedAgentStaff, setSelectedAgentStaff] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [commonOrderNote, setCommonOrderNote] = useState("");
+  // Submit makes the booking On Request; staff must confirm it before this
+  // deadline (UAE time) or it is cancelled automatically.
+  const [cancellationDeadline, setCancellationDeadline] = useState("");
+  const [deadlineError, setDeadlineError] = useState("");
   const navigate = useNavigate();
+  // Booking History "Location" of the Submit, as hotel bookings record it.
+  const operatorLocation = useOperatorLocation();
 
   // Guest state
-  const [rooms, setRooms] = useState([{ adults: 1, children: 0, childAges: [] }]);
+  const [rooms, setRooms] = useState([{ adults: 1, children: 0, childAges: [], childNames: [] }]);
   const [roomsOpen, setRoomsOpen] = useState(false);
   const [errors, setErrors] = useState({});
 
@@ -248,21 +385,66 @@ const OfflineSearch = () => {
   };
 
   useEffect(() => {
-    fetchAgents();
+    if (!isSupplier) fetchAgents();
     fetchEmployees();
     fetchCurrencies();
     fetchNextInvoiceNumber();
   }, []);
 
   // ─────────────────────────────────────────────
+  // API: Fetch the agent's staff (sub-users)
+  // ─────────────────────────────────────────────
+  // Admin / staff: the sub-users of the agent picked in Search Agent.
+  // Agent logins (no picker): their own sub-users — /my-sub-users is scoped
+  // to the logged-in agent by the backend. A change of agent drops the
+  // picked staff, since staff belong to one agent.
+  const pickedAgentId = formData.agentId?.value || null;
+  useEffect(() => {
+    setSelectedAgentStaff(null);
+    if (!isAgentRole && !pickedAgentId) {
+      setAgentStaffOptions([]);
+      return;
+    }
+    let cancelled = false;
+    const url = isAgentRole
+      ? "/api/sub-user/my-sub-users"
+      : `/api/sub-user/by-agent/${pickedAgentId}`;
+    axiosInstance
+      .get(url)
+      .then((res) => {
+        if (!cancelled) setAgentStaffOptions(Array.isArray(res?.data) ? res.data : []);
+      })
+      .catch(() => {
+        if (!cancelled) setAgentStaffOptions([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAgentRole, pickedAgentId]);
+
+  // react-select options, built once per fetched list (same labels as the
+  // hotel search page).
+  const agentStaffSelectOptions = useMemo(
+    () =>
+      agentStaffOptions.map((s) => ({
+        value: s.id,
+        label:
+          s.agentName ||
+          [s.firstName, s.lastName].filter(Boolean).join(" ").trim() ||
+          `Sub-user #${s.id}`,
+      })),
+    [agentStaffOptions],
+  );
+
+  // ─────────────────────────────────────────────
   // Validation & Helpers
   // ─────────────────────────────────────────────
   const validateForm = () => {
     const newErrors = {};
-    if (!isAgentRole && !formData.agentId) newErrors.agentId = "Agent is required";
-    if (!formData.refNo.trim()) newErrors.refNo = "REF No is required";
-    if (!formData.customerName.trim()) newErrors.customerName = "Customer Name is required";
-    if (!formData.contactNo.trim()) newErrors.contactNo = "Contact No is required";
+    if (!isAgentRole && !isSupplier && !formData.agentId) newErrors.agentId = "Agent is required";
+    if (!formData.refNo.trim()) newErrors.refNo = "Agent Reference No is required";
+    if (!formData.customerName.trim()) newErrors.customerName = "Passenger Name is required";
+    // Passenger Contact No is optional (sent as "" when left blank).
     if (!formData.bookingDoneBy) newErrors.bookingDoneBy = "Booking Done By is required";
     if (!formData.currency) newErrors.currency = "Currency is required";
     return newErrors;
@@ -303,11 +485,27 @@ const OfflineSearch = () => {
 
     const payload = {
       supplierMainBasicId: "0",
-      agentId: formData.agentId?.value || "1",
+      agentId: isSupplier ? null : formData.agentId?.value || "1",
       customerName: formData.customerName,
       trn: "",
       refNo: formData.refNo,
-      childAge: ["0"],
+      // Every child's age, room by room ([] when there are no children).
+      // This used to send a "0" placeholder whatever the guests were.
+      childAge: rooms.flatMap((r) =>
+        Array.from({ length: r.children }, (_, j) => r.childAges?.[j] ?? DEFAULT_CHILD_AGE)
+      ),
+      // Each child's name, in the same order as childAge ("" when not typed).
+      childNames: rooms.flatMap((r) =>
+        Array.from({ length: r.children }, (_, j) => String(r.childNames?.[j] ?? "").trim())
+      ),
+      // The rooms as set here, so the Booking Details page can show the
+      // room count and each room's guests (only the totals were saved before).
+      rooms: rooms.map((r) => ({
+        adults: r.adults,
+        children: r.children,
+        childAges: Array.from({ length: r.children }, (_, j) => r.childAges?.[j] ?? DEFAULT_CHILD_AGE),
+        childNames: Array.from({ length: r.children }, (_, j) => String(r.childNames?.[j] ?? "").trim()),
+      })),
       adult: String(rooms.reduce((acc, r) => acc + r.adults, 0)),
       child: String(rooms.reduce((acc, r) => acc + r.children, 0)),
       invoiceNumber: formData.invoiceNo,
@@ -315,6 +513,10 @@ const OfflineSearch = () => {
       contactNo: formData.contactNo,
       employeeId: formData.bookingDoneBy?.value || "1",
       currency: formData.currency?.label?.split(" - ")[0] || "AED",
+      // Booking Done On Behalf Of Agent Staff — the picked sub-user's id, or
+      // null when none was picked. The backend checks it belongs to the
+      // booking's agent and stores its name.
+      agentStaffId: selectedAgentStaff?.value ?? null,
     };
 
     try {
@@ -361,26 +563,39 @@ const OfflineSearch = () => {
     fetchSupplierEntries();
   };
 
-  // Edit button in the line table (Miscellaneous rows only): the row is
-  // loaded into the Miscellaneous form, which saves it back under its own
-  // miscellaneousId instead of adding a new line.
-  const [editingMiscEntry, setEditingMiscEntry] = useState(null);
+  // Edit button in the line table: the row's supplier tab opens with the
+  // line loaded into its form, which saves it back under the line's own id
+  // instead of adding a new line. Miscellaneous fills from the table row;
+  // Hotel / Activity / Cab / Visa load the saved line from the server
+  // (GET /api/v1/offline-booking/line/{id}), as the row doesn't hold every field.
+  const [editingEntry, setEditingEntry] = useState(null);
 
   // A new basic booking (Modify Search → ADD) starts with no line being edited.
   useEffect(() => {
-    setEditingMiscEntry(null);
+    setEditingEntry(null);
   }, [mainBasicId]);
 
-  const handleEditMiscEntry = (entry) => {
-    setActiveSupplier("Miscellaneous");
-    setEditingMiscEntry(entry);
+  const canEditEntry = (entry) => {
+    const tab = tabForEntry(entry);
+    if (!tab) return false;
+    // Miscellaneous saves under the row's miscellaneousId; a backend that
+    // doesn't send it gets no button, so a save can't add a duplicate line.
+    if (tab === "Miscellaneous") return Boolean(entry.miscellaneousId);
+    return true;
+  };
+
+  const handleEditEntry = (entry) => {
+    const tab = tabForEntry(entry);
+    if (!tab) return;
+    setActiveSupplier(tab);
+    setEditingEntry(entry);
     if (resultsRef.current) {
       resultsRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   };
 
-  const handleMiscSaved = () => {
-    setEditingMiscEntry(null);
+  const handleEntrySaved = () => {
+    setEditingEntry(null);
     handleAddEntry();
   };
 
@@ -405,7 +620,7 @@ const OfflineSearch = () => {
     try {
       await axiosInstance.delete(`/api/v1/offline-booking/line/${entry.id}`);
       toast.success("Item deleted");
-      if (editingMiscEntry && editingMiscEntry.id === entry.id) setEditingMiscEntry(null);
+      if (editingEntry && editingEntry.id === entry.id) setEditingEntry(null);
       await fetchSupplierEntries();
     } catch (error) {
       console.error("Error deleting offline booking line:", error);
@@ -415,7 +630,14 @@ const OfflineSearch = () => {
     }
   };
 
+  // Totals box + final submit: quantity and the exact sum of the line sub
+  // totals (grand total = sub total; there is nothing on top of the lines).
+  const totalQuantity = supplierEntries.reduce((sum, entry) => sum + (parseFloat(entry.quantity) || 0), 0);
+  const subTotalText = centsToText(supplierEntries.reduce((sum, entry) => sum + toCents(entry.subTotal), 0));
+
   const handleFinalSubmit = async () => {
+    // Supplier logins stop here: the booking is never submitted.
+    if (blockSupplierBooking()) return;
     if (!mainBasicId) {
       toast.error("Please add basic details first");
       return;
@@ -424,39 +646,54 @@ const OfflineSearch = () => {
       toast.error("Please add at least one supplier entry");
       return;
     }
+    // Same-format strings ("yyyy-MM-ddTHH:mm") compare in time order.
+    if (!cancellationDeadline) {
+      setDeadlineError("Cancellation deadline is required");
+      return;
+    }
+    if (cancellationDeadline <= uaeNowInputValue()) {
+      setDeadlineError("Cancellation deadline must be later than the current UAE time");
+      return;
+    }
 
     try {
       setIsSubmitting(true);
-      
-      const totalQty = supplierEntries.reduce((sum, entry) => sum + (parseFloat(entry.quantity) || 0), 0);
-      const subTot = supplierEntries.reduce((sum, entry) => sum + (parseFloat(entry.subTotal) || 0), 0);
 
       const payload = {
-        totalQuantity: String(totalQty),
-        subTotal: String(subTot),
-        grandTotal: String(subTot), // Assuming grandTotal is same as subTotal for now
+        totalQuantity: String(totalQuantity),
+        subTotal: subTotalText,
+        grandTotal: subTotalText, // Assuming grandTotal is same as subTotal for now
         commonOrderNote: commonOrderNote,
-        invoiceNumber: savedInvoiceNo
+        invoiceNumber: savedInvoiceNo,
+        cancellationDeadline,
+        // Booking History: where it was submitted from (the server adds the IP).
+        bookingLocation: operatorLocation,
       };
 
       const response = await axiosInstance.post(`/api/v1/offline-booking/final-submit`, payload);
       if (response.status === 200) {
-        toast.success("Booking submitted successfully");
+        toast.success("Booking submitted — it is On Request until it is confirmed");
         navigate("/booking-details/offline-booking-list");
       }
     } catch (error) {
       console.error("Error final submitting:", error);
-      toast.error("Failed to submit booking");
+      const message = error.response?.data?.message;
+      if (message && /deadline/i.test(message)) setDeadlineError(message);
+      toast.error(message || "Failed to submit booking");
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const renderSupplierForm = () => {
-    const commonProps = { 
-      mainBasicId, 
-      invoiceNo: savedInvoiceNo, 
-      onAdd: handleAddEntry 
+    const commonProps = {
+      mainBasicId,
+      invoiceNo: savedInvoiceNo,
+      onAdd: handleEntrySaved,
+      // Only the open tab's form renders; it gets the line being edited
+      // when that line belongs to its tab.
+      editingEntry: editingEntry && tabForEntry(editingEntry) === activeSupplier ? editingEntry : null,
+      onCancelEdit: () => setEditingEntry(null),
     };
     switch (activeSupplier) {
       case "Hotel":
@@ -468,14 +705,7 @@ const OfflineSearch = () => {
       case "Visa":
         return <OfflineVisa {...commonProps} />;
       case "Miscellaneous":
-        return (
-          <OfflineMiscellaneous
-            {...commonProps}
-            onAdd={handleMiscSaved}
-            editingEntry={editingMiscEntry}
-            onCancelEdit={() => setEditingMiscEntry(null)}
-          />
-        );
+        return <OfflineMiscellaneous {...commonProps} />;
       default:
         return null;
     }
@@ -615,7 +845,7 @@ const OfflineSearch = () => {
                   {/* <h6 className="fw-bold text-primary mb-3">Search Criteria</h6> */}
                   <Row className="g-4">
                     {/* Search Agent */}
-                    {!isAgentRole && (
+                    {!isAgentRole && !isSupplier && (
                     <Col lg={3}>
                       <Form.Group>
                         <Form.Label className="form-label-modern">Search Agent <span className="text-danger">*</span></Form.Label>
@@ -642,17 +872,17 @@ const OfflineSearch = () => {
                     </Col>
                     )}
 
-                    {/* REF NO */}
+                    {/* Agent Reference No (saved as refNo) */}
                     <Col lg={3}>
                       <Form.Group>
-                        <Form.Label className="form-label-modern">REF NO <span className="text-danger">*</span></Form.Label>
+                        <Form.Label className="form-label-modern">Agent Reference No <span className="text-danger">*</span></Form.Label>
                         <Form.Control
                           type="text"
                           className={`form-control-premium ${errors.refNo ? "is-invalid" : ""}`}
                           name="refNo"
                           value={formData.refNo}
                           onChange={handleInputChange}
-                          placeholder="REF NO"
+                          placeholder="Agent Reference No"
                         />
                         {errors.refNo && <div className="text-danger small mt-1">{errors.refNo}</div>}
                       </Form.Group>
@@ -678,17 +908,17 @@ const OfflineSearch = () => {
                     </Form.Group>
                   </Col>
 
-                  {/* Customer Name */}
+                  {/* Passenger Name (lead guest) */}
                   <Col lg={3} md={6}>
                     <Form.Group>
-                      <Form.Label className="form-label-modern">Customer Name <span className="text-danger">*</span></Form.Label>
+                      <Form.Label className="form-label-modern">Passenger Name <span className="text-danger">*</span></Form.Label>
                       <Form.Control
                         type="text"
                         className={`form-control-premium ${errors.customerName ? "is-invalid" : ""}`}
                         name="customerName"
                         value={formData.customerName}
                         onChange={handleInputChange}
-                        placeholder="Customer Name"
+                        placeholder="Passenger Name"
                       />
                       {errors.customerName && <div className="text-danger small mt-1">{errors.customerName}</div>}
                     </Form.Group>
@@ -722,19 +952,18 @@ const OfflineSearch = () => {
                     </Form.Group>
                   </Col>
 
-                  {/* Contact No */}
+                  {/* Passenger Contact No (optional) */}
                   <Col lg={3} md={6}>
                     <Form.Group>
-                      <Form.Label className="form-label-modern">Contact No <span className="text-danger">*</span></Form.Label>
+                      <Form.Label className="form-label-modern">Passenger Contact No</Form.Label>
                       <Form.Control
                         type="text"
-                        className={`form-control-premium ${errors.contactNo ? "is-invalid" : ""}`}
+                        className="form-control-premium"
                         name="contactNo"
                         value={formData.contactNo}
                         onChange={handleInputChange}
-                        placeholder="Contact Number"
+                        placeholder="Passenger Contact Number"
                       />
-                      {errors.contactNo && <div className="text-danger small mt-1">{errors.contactNo}</div>}
                     </Form.Group>
                   </Col>
 
@@ -777,6 +1006,32 @@ const OfflineSearch = () => {
                       {errors.currency && <div className="text-danger small mt-1">{errors.currency}</div>}
                     </Form.Group>
                   </Col>
+
+                  {/* Booking Done On Behalf Of Agent Staff (optional) — copied
+                      from the hotel search page, labelled "Contact Person"
+                      here. Hidden while the agent has no sub-users. */}
+                  {agentStaffOptions.length > 0 && (
+                    <Col lg={3} md={6}>
+                      <Form.Group>
+                        <Form.Label className="form-label-modern">
+                          Contact Person{" "}
+                          <span className="text-muted small">(Optional)</span>
+                        </Form.Label>
+                        <Select
+                          className="react-select-premium"
+                          classNamePrefix="react-select"
+                          options={agentStaffSelectOptions}
+                          value={selectedAgentStaff}
+                          onChange={(opt) => setSelectedAgentStaff(opt)}
+                          placeholder="Select agent staff"
+                          isSearchable
+                          isClearable
+                          menuPortalTarget={document.body}
+                          styles={portalSelectStyles}
+                        />
+                      </Form.Group>
+                    </Col>
+                  )}
                 </Row>
 
                 <div className="d-flex justify-content-center pt-0">
@@ -808,15 +1063,15 @@ const OfflineSearch = () => {
                         <div className="supplier-sidebar">
                           <h6 className="supplier-sidebar-title">SUPPLIER TYPES</h6>
                           <div className="supplier-nav-list">
-                            {["Hotel", "Activity", "Cab", "Visa", "Miscellaneous"].map((type) => (
+                            {SUPPLIER_TABS.map((type) => (
                               <button
                                 key={type}
                                 type="button"
                                 className={`supplier-nav-item ${activeSupplier === type ? "active" : ""}`}
                                 onClick={() => {
                                   setActiveSupplier(type);
-                                  // Leaving the Miscellaneous tab drops an unsaved edit.
-                                  if (type !== "Miscellaneous") setEditingMiscEntry(null);
+                                  // Leaving the edited line's tab drops the unsaved edit.
+                                  if (editingEntry && tabForEntry(editingEntry) !== type) setEditingEntry(null);
                                 }}
                               >
                                 <span className="chevron-icon">
@@ -847,9 +1102,9 @@ const OfflineSearch = () => {
                             <th>Description</th>
                             <th>Qty</th>
                             <th>Unit Price</th>
+                            <th>Additional Markup (%)</th>
+                            <th>Additional Markup Amount</th>
                             <th>Selling Price</th>
-                            <th>Tax (%)</th>
-                            <th>Tax Amount</th>
                             <th>Sub Total</th>
                             <th>Action</th>
                           </tr>
@@ -859,29 +1114,34 @@ const OfflineSearch = () => {
                             supplierEntries.map((entry, idx) => (
                               <tr
                                 key={idx}
-                                className={editingMiscEntry && editingMiscEntry.id === entry.id ? "table-active" : ""}
+                                className={editingEntry && editingEntry.id === entry.id ? "table-active" : ""}
                               >
                                 <td>{idx + 1}</td>
                                 <td>{entry.supplierType}</td>
                                 <td>{entry.description}</td>
                                 <td>{entry.quantity}</td>
-                                <td>{entry.unitPrice}</td>
-                                <td>{entry.sellingPrice}</td>
+                                <td>{formatMoney(entry.unitPrice)}</td>
                                 <td>{entry.tax}%</td>
-                                <td>{entry.taxAmount}</td>
-                                <td>{entry.subTotal}</td>
+                                <td>{formatMoney(entry.taxAmount)}</td>
+                                <td>{formatMoney(entry.sellingPrice)}</td>
+                                <td>
+                                  {/* The line's final Sub Total, in red. */}
+                                  <span className="text-danger">{formatMoney(entry.subTotal)}</span>
+                                  {/* How the Sub Total is worked out (see subTotalWorking). */}
+                                  {subTotalWorking(entry) && (
+                                    <div className="small text-muted">{subTotalWorking(entry)}</div>
+                                  )}
+                                </td>
                                 <td className="text-nowrap">
-                                  {/* Edit: Miscellaneous lines only. Rows from a backend
-                                      that doesn't send miscellaneousId get no button, so
-                                      a save can't add a duplicate line instead of updating. */}
-                                  {entry.supplierType === "Miscellaneous" && entry.miscellaneousId ? (
+                                  {/* Edit: every supplier type (see canEditEntry). */}
+                                  {canEditEntry(entry) ? (
                                     <Button
                                       variant="link"
                                       className="p-0 me-3 text-primary"
                                       title="Edit"
                                       aria-label="Edit"
                                       disabled={deletingLineId === entry.id}
-                                      onClick={() => handleEditMiscEntry(entry)}
+                                      onClick={() => handleEditEntry(entry)}
                                     >
                                       <FaEdit />
                                     </Button>
@@ -930,6 +1190,31 @@ const OfflineSearch = () => {
                             style={{ borderRadius: "8px", border: "1px solid #ced4da" }}
                           />
                         </Form.Group>
+                        {/* The booking is On Request after Submit; staff must
+                            confirm it before this time or it is cancelled. */}
+                        <Form.Group className="mt-3" style={{ maxWidth: "320px" }}>
+                          <Form.Label className="fw-bold text-secondary">
+                            Cancellation Deadline (UAE time) <span className="text-danger">*</span>
+                          </Form.Label>
+                          <Form.Control
+                            type="datetime-local"
+                            className={deadlineError ? "is-invalid" : ""}
+                            value={cancellationDeadline}
+                            min={uaeNowInputValue()}
+                            onChange={(e) => {
+                              setCancellationDeadline(e.target.value);
+                              if (deadlineError) setDeadlineError("");
+                            }}
+                          />
+                          {deadlineError ? (
+                            <div className="text-danger small mt-1">{deadlineError}</div>
+                          ) : (
+                            <div className="text-muted small mt-1">
+                              The booking stays On Request until it is confirmed; if it is not confirmed
+                              by this time, it is cancelled automatically.
+                            </div>
+                          )}
+                        </Form.Group>
                       </Col>
                       <Col md={4}>
                         <div className="d-flex flex-column gap-3">
@@ -938,7 +1223,7 @@ const OfflineSearch = () => {
                             <Form.Control
                               type="text"
                               readOnly
-                              value={supplierEntries.reduce((sum, entry) => sum + (parseFloat(entry.quantity) || 0), 0)}
+                              value={totalQuantity}
                               className="bg-light text-center fw-bold"
                               style={{ height: "45px", borderRadius: "8px" }}
                             />
@@ -948,7 +1233,7 @@ const OfflineSearch = () => {
                             <Form.Control
                               type="text"
                               readOnly
-                              value={supplierEntries.reduce((sum, entry) => sum + (parseFloat(entry.subTotal) || 0), 0).toFixed(2)}
+                              value={subTotalText}
                               className="bg-light text-center fw-bold"
                               style={{ height: "45px", borderRadius: "8px" }}
                             />
@@ -958,7 +1243,7 @@ const OfflineSearch = () => {
                             <Form.Control
                               type="text"
                               readOnly
-                              value={supplierEntries.reduce((sum, entry) => sum + (parseFloat(entry.subTotal) || 0), 0).toFixed(2)}
+                              value={subTotalText}
                               className="bg-light text-center fw-bold"
                               style={{ height: "45px", borderRadius: "8px", border: "1px solid #dee2e6" }}
                             />

@@ -24,9 +24,10 @@ import {
   Spinner,
 } from "react-bootstrap";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking, isSupplierLogin } from "../../utils/supplierBookingAccess";
 import toast from "react-hot-toast";
 import RefundBadge from "../../components/RefundBadge";
-import { labelOfRate, refundLabelText, uaeToday } from "../../utils/refundLabel";
+import { labelOfRate, refundLabelText } from "../../utils/refundLabel";
 import { toLocalDateTime, formatDateTime } from "../../utils/dateUtils";
 import {
   GrnRefundBadge,
@@ -38,15 +39,29 @@ import {
 import QuotationPdfCard from "../../components/quotation/QuotationPdfCard";
 import {
   displayHotelName,
+  hideSupplierName,
   supplierText,
-  withoutSupplierName,
 } from "../../utils/supplierDisplay";
 import {
   RateDeadlinePill,
   resolveDeadlineDate,
   isNonRefundable,
+  isExactDeadline,
+  isResolvedDeadlinePassed,
+  formatResolvedDeadline,
+  chargesFromLine,
+  alignFirstChargeBand,
+  parseSupplierDate,
+  ratehawkPolicyLine,
+  DEADLINE_TIME_EOD,
 } from "../../utils/rateDeadline";
+import { bookingPolicyLines, describeBooking } from "../../utils/cancellationSummary";
+import CancellationSummary from "../../components/roomlist/CancellationSummary";
 import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
 import {
   SUPPLIER_BOOKING_TIMEOUT_MS,
   SUPPLIER_SEARCH_TIMEOUT_MS,
@@ -103,6 +118,20 @@ const stripPolicyHtml = (raw) => {
   return s.trim();
 };
 
+// A supplier policy row that only states the free-cancellation window — one
+// line beginning "Free cancellation until …" that charges nothing. Atharva V2
+// ("… (Indian Standard Time)."), Darina, RateHawk ("… this time.") and the
+// IWTX / X3 text generator all write one. The policy popup replaces it with
+// "From <date>, cancellation charges will be applied", taken from the same
+// deadline the room header shows, because the supplier's date is its own
+// cut-off before the one-day safety buffer and so reads a day later.
+const isFreeCancellationRow = (p) => {
+  const text = stripPolicyHtml(p?.policyText);
+  if (!/^free cancellation until\b/i.test(text) || text.includes("\n")) return false;
+  const v = p?.value;
+  return v == null || v === "" || Number(v) === 0;
+};
+
 // Suppliers that support "Hold Room and Pay Later" on this page.
 //
 // ATHARVA (3) is NOT listed: it has a real supplier-side hold endpoint
@@ -133,12 +162,18 @@ const GOGLOBAL_API_ID = 21;
 // auto-cancel uses their existing cancel adapters in SupplierCancellationDispatcher.
 const X3_API_ID = 15;
 const DARINA_API_ID = 16;
+// ATHARVA_V2 (22) — separate from ATHARVA (3). Holds work like GoGlobal: the
+// booking is vouchered at the supplier and the agent's credit is taken at
+// Reconfirm (AtharvaV2HotelBookingService via SupplierHoldRule); the deadline
+// job cancels an unconfirmed hold through its cancel adapter.
+const ATHARVA_V2_API_ID = 22;
 export const HOLD_CAPABLE_API_IDS = new Set([
   GRN_API_ID,
   IWTX_API_ID,
   GOGLOBAL_API_ID,
   X3_API_ID,
   DARINA_API_ID,
+  ATHARVA_V2_API_ID,
 ]);
 
 /**
@@ -169,6 +204,9 @@ export const HOLD_CAPABLE_API_IDS = new Set([
  * SUPPLIER_DEADLINE_BUFFER_DAYS / GRN_DEADLINE_BUFFER_DAYS buffer is already
  * baked into what resolveDeadlineDate returns — do NOT subtract it again here.
  *
+ * RateHawk: resolveDeadlineDate returns its exact UAE time (no buffer), which
+ * keeps its time of day here; every other deadline is a day, at midnight.
+ *
  * Note this also moves GRN's "Hold Room and Pay Later" gate, since
  * isHoldEligible calls this function for every supplier in HOLD_CAPABLE_API_IDS.
  * That is the intended behaviour: a hold is offered only while buffered
@@ -182,8 +220,25 @@ const deriveDeadlineDate = (selectedRates) => {
 
   if (deadlines.length === 0) return null;
   const earliest = new Date(Math.min(...deadlines.map((d) => d.getTime())));
-  earliest.setHours(0, 0, 0, 0);
+  if (!isExactDeadline(earliest)) earliest.setHours(0, 0, 0, 0);
   return earliest;
+};
+
+/** IWTX: what its cancellation wording is built from, with the deadline this page saves. */
+const iwtxBookingTerms = (bookingData, formatPrice) => {
+  const rates = bookingData?.selectedRate || [];
+  const deadline = deriveDeadlineDate(rates);
+  const checkIn = parseSupplierDate(bookingData?.payload?.checkInDate);
+  const checkOut = parseSupplierDate(bookingData?.payload?.checkOutDate);
+  return {
+    rates,
+    deadline,
+    nights: checkIn && checkOut ? Math.round((checkOut - checkIn) / 86400000) : 0,
+    checkIn: bookingData?.payload?.checkInDate,
+    formatPrice,
+    timeLabel: DEADLINE_TIME_EOD,
+    chargesLine: chargesFromLine(deadline) || "",
+  };
 };
 
 /**
@@ -241,12 +296,20 @@ const buildGrnPolicyLines = (selectedRates) => {
   });
 };
 
-/** Format a Date as the LocalDateTime string the backend payload expects. */
+/**
+ * Format a Date as the LocalDateTime string the backend payload expects: the
+ * day at 00:00, or RateHawk's exact UAE time ("2026-12-20T04:00:00").
+ */
 const toDeadlinePayloadString = (d) => {
   if (!d) return null;
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
+  if (isExactDeadline(d)) {
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${year}-${month}-${day}T${hh}:${mm}:00`;
+  }
   return `${year}-${month}-${day}T00:00:00`;
 };
 
@@ -264,10 +327,21 @@ const toDeadlinePayloadString = (d) => {
 export const isHoldEligible = (bookingData) => {
   const apiId = Number(bookingData?.payload?.apiId);
   if (!HOLD_CAPABLE_API_IDS.has(apiId)) return false;
+  return holdWindowOpen(bookingData);
+};
+
+/**
+ * Is the selected rates' free-cancellation window still open? Today in the
+ * UAE on or before the deadline day (free until 11:59 PM UAE), on a rate that
+ * is not non-refundable. The one hold rule for every supplier, ATHARVA
+ * included: once the window has closed nobody can reconfirm in time, and the
+ * deadline job cancels the hold on its next run.
+ */
+const holdWindowOpen = (bookingData) => {
   if (hasNonRefundableRate(bookingData?.selectedRate)) return false;
   const deadline = deriveDeadlineDate(bookingData?.selectedRate || []);
   if (!deadline) return false;
-  return deadline >= uaeToday();
+  return !isResolvedDeadlinePassed(deadline);
 };
 
 /** True when no selected room is "On Request". A rate with no status counts as available. */
@@ -293,11 +367,14 @@ export const showsBookingModePicker = (bookingData) =>
 
 /**
  * Offer "Hold Room and Pay Later" in the picker? Only for ATHARVA (its own
- * supplier hold) and hold-capable suppliers, never on a non-refundable rate.
+ * supplier hold) and hold-capable suppliers, and only while the free-
+ * cancellation window is open — never on a non-refundable rate. ATHARVA
+ * used to skip the window check, so a hold could be taken after the deadline
+ * and was auto-cancelled within minutes.
  */
 export const offersHoldOption = (bookingData) =>
   (bookingData?.payload?.apiId === 3 || isHoldEligible(bookingData)) &&
-  !hasNonRefundableRate(bookingData?.selectedRate);
+  holdWindowOpen(bookingData);
 
 // Where to land after a successful booking. Last Minute supplier bookings
 // (payload.lastMinuteBooking, set by LastMinuteBookingPage) are tagged
@@ -649,7 +726,7 @@ const ApiBookingPageForHotels = () => {
           bookingResponse.bookingId != 0;
         if (isSuccess) {
           toast.success(
-            withoutSupplierName(bookingResponse.message) ||
+            hideSupplierName(bookingResponse.message) ||
               "Booking created after payment.",
           );
           setShowConfirmModal(false);
@@ -663,7 +740,7 @@ const ApiBookingPageForHotels = () => {
         } else {
           const beMsg = (bookingResponse && bookingResponse.message) || null;
           toast.error(
-            withoutSupplierName(beMsg) ||
+            hideSupplierName(beMsg) ||
               "Payment succeeded but booking could not be created. Please contact support with your payment reference.",
           );
         }
@@ -672,7 +749,7 @@ const ApiBookingPageForHotels = () => {
           err?.response?.data?.message || err?.response?.data?.error || null;
         console.error("Post-payment finalize failed:", err);
         toast.error(
-          withoutSupplierName(beMsg) ||
+          hideSupplierName(beMsg) ||
             "Payment succeeded but booking could not be created. Please contact support with your payment reference.",
         );
       } finally {
@@ -682,29 +759,20 @@ const ApiBookingPageForHotels = () => {
     };
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
+      // Confirm the payment with the backend first. A "verifying" return
+      // (bank said paid, CC Avenue's status API not yet) is waited for
+      // instead of being shown as "Payment was not completed".
+      // Buttons stay disabled while the payment is being verified.
+      setIsSubmitting(true);
+      const outcome = await confirmCCAvenuePayment(
+        ccavenueOrderId,
+        ccavenueStatus,
+      );
+      if (outcome !== CCAVENUE_OUTCOME.PAID) {
+        setIsSubmitting(false);
         return;
       }
-      try {
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${orderIdPathSegment(ccavenueOrderId)}`,
-        );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
-          return;
-        }
-      } catch (err) {
-        console.error("Could not verify CC Avenue payment status:", err);
-        toast.error(
-          "Could not verify payment status. Please contact support if you were charged.",
-        );
-        return;
-      }
-        finalizeAfterCCAvenue();
+      finalizeAfterCCAvenue();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.search]);
@@ -847,15 +915,10 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
     if (requiresPan()) {
       const trimmed = (panCardNo || "").trim().toUpperCase();
       if (!trimmed) {
+        // Shown in the error toast as well: no supplier name for any login.
         errors.panCardNo = requiresAtharvaPan()
-          ? supplierText(
-              "PAN Card No is required (Indian primary guest booking with Atharva).",
-              "PAN Card No is required (Indian primary guest).",
-            )
-          : supplierText(
-              "PAN Card No is required (this GRN rate mandates PAN on the holder).",
-              "PAN Card No is required (this rate mandates PAN on the holder).",
-            );
+          ? "PAN Card No is required (Indian primary guest)."
+          : "PAN Card No is required (this rate mandates PAN on the holder).";
         hasErrors = true;
       } else if (trimmed.length !== 10) {
         errors.panCardNo = "PAN must be 10 characters.";
@@ -873,7 +936,8 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
     // registration record (not from an input on this page), so if either
     // is blank/malformed the fix is to update the agent, not the booking
     // form. Format checks are lenient — enough to catch typos.
-    if (requiresRatehawkContact()) {
+    // A Supplier login has no agent, and its booking is never sent.
+    if (requiresRatehawkContact() && !isSupplierLogin()) {
       const emailTrim = (ratehawkEmail || "").trim();
       if (!emailTrim) {
         errors.ratehawkEmail =
@@ -906,6 +970,16 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
     ) {
       errors.bookingMode =
         "Hold Room and Pay Later is not available for non-refundable rates. Please choose Book and Pay Now.";
+      hasErrors = true;
+    } else if (
+      bookingConfirmation === "Hold & Book Later" &&
+      !offersHoldOption(bookingData)
+    ) {
+      // Same for a hold picked while the window was open that has since
+      // closed (the page stayed open past the deadline day, or the Atharva
+      // late prebook moved the deadline).
+      errors.bookingMode =
+        "This rate's free-cancellation deadline has passed, so it cannot be held. Please choose Book and Pay Now.";
       hasErrors = true;
     }
 
@@ -942,10 +1016,7 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
       const uniqueHKeys = [...new Set(hKeys)];
       if (uniqueHKeys.length > 1) {
         toast.error(
-          supplierText(
-          "Atharva multi-room bookings require all rooms to be selected from the same rate group. Please go back and reselect rates that appear under the same vendor.",
-            "Multi-room bookings on this rate require all rooms to be selected from the same rate group. Please go back and reselect rates that appear under the same vendor.",
-          ),
+          "Multi-room bookings on this rate require all rooms to be selected from the same rate group. Please go back and reselect rates that appear under the same vendor.",
         );
         return false;
       }
@@ -1018,11 +1089,8 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
       const data = resp?.data;
       if (!data || data.success === false) {
         toast.error(
-          withoutSupplierName(data?.message) ||
-            supplierText(
-            "Atharva prebook failed — rate may no longer be available. Please repeat the search.",
-              "Prebook failed — rate may no longer be available. Please repeat the search.",
-            ),
+          hideSupplierName(data?.message) ||
+            "Prebook failed — rate may no longer be available. Please repeat the search.",
         );
         return false;
       }
@@ -1071,8 +1139,8 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
         err?.response?.data?.message ||
         err?.response?.data?.error ||
         err?.message ||
-        supplierText("Atharva prebook request failed", "Prebook request failed");
-      toast.error(withoutSupplierName(backendMsg));
+        "Prebook request failed";
+      toast.error(hideSupplierName(backendMsg));
       return false;
     } finally {
       // Always release the in-flight flag — whether the prebook
@@ -1214,6 +1282,13 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
         atharvaExpectedAmount: firstRate.atharvaExpectedAmount ?? null,
         atharvaWithinTimeLimit: firstRate.atharvaWithinTimeLimit ?? null,
         atharvaPackageRate: firstRate.atharvaPackageRate ?? null,
+        // ATHARVA_V2 (apiId 22): BookingKey / TokenId / agreed supplier amount
+        // from /api/hotel-booking/rate-check/22, plus the search keys for a
+        // fresh price check if the key expires. Null for every other supplier.
+        atharvaV2:
+          Number(bookingData?.payload?.apiId) === ATHARVA_V2_API_ID
+            ? firstRate.atharvaV2 || null
+            : null,
         cityId: bookingData.payload?.cityId || null,
         nationalityId: bookingData.payload?.nationalityId || null,
         hotelName: bookingData.hotelStaticData.hotelName,
@@ -1233,7 +1308,10 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
               // The backend rebuilds the same lines from GRN's own rechecked
               // data when the rate is still cached; this is the fallback.
               buildGrnPolicyLines(bookingData.selectedRate)
-            : [
+            : // IWTX: the same plain words as the popup, worded to be read
+              // later. Null for a rate without terms: its rows, as before.
+              (Number(bookingData?.payload?.apiId) === 12 &&
+                bookingPolicyLines(iwtxBookingTerms(bookingData))) || [
                 ...new Set(
                   bookingData.selectedRate.flatMap((rate) =>
                     (rate.cancellationPolicy || []).map((p) => p.policyText),
@@ -1310,6 +1388,11 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
               rate.hotelSearchCode ||
               rate.rateKey ||
               null,
+            // GRN (apiId 20): the search session this room's rate key belongs
+            // to, as the room list / recheck returned it. The booking goes
+            // out on that session, not a newer search of the same hotel.
+            // Null on other suppliers.
+            supplierSessionId: rate.supplierSessionId || null,
             // Darina free-cancellation deadline shown to the customer at
             // rate-selection time (ISO yyyy-MM-dd). BE audits this in
             // DarinaHotelBookingService so we know exactly which cut-off
@@ -1377,7 +1460,7 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
               ? "LONG_STAY"
               : bookingData?.payload?.dayStayBooking === true
                 ? "DAY_STAY"
-            : undefined,
+                : undefined,
 
         // Display-currency preference carried through from the search /
         // room-list flow. Persisted on HotelBooking.displayCurrencyCode
@@ -1409,6 +1492,8 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
 
   const confirmBooking = async () => {
     if (!pendingPayload) return;
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     // Keep the summary modal open while /api/hotel-booking/create is in
     // flight — the Confirm button already renders a spinner + "Processing…"
     // label off `isSubmitting`, but the modal used to close synchronously
@@ -1514,7 +1599,7 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
         bookingResponse?.bookingId != 0;
 
       if (bookingResponse && isSuccess) {
-        toast.success(withoutSupplierName(bookingResponse.message));
+        toast.success(hideSupplierName(bookingResponse.message));
         // Clear the cached booking payload so a browser-back or stale tab
         // can't resubmit the already-consumed Atharva tokenId / hKey /
         // per-room rateKey — those are single-use at the supplier and
@@ -1549,7 +1634,7 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
         // supplier. Show a dedicated modal (not a toast) so the operator
         // has to acknowledge before continuing, and doesn't retry blindly.
         setDuplicateMessage(
-          withoutSupplierName(bookingResponse?.message) ||
+          hideSupplierName(bookingResponse?.message) ||
             "Duplicate booking detected. This exact booking was already made. Please check your recent bookings before retrying.",
         );
         setShowDuplicateModal(true);
@@ -1561,7 +1646,7 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
           bookingResponse?.message ||
           bookingResponse?.error ||
           "Booking submission failed. Please try again.";
-        toast.error(withoutSupplierName(detail));
+        toast.error(hideSupplierName(detail));
       }
     } catch (err) {
       console.error("Error in booking confirmation:", err);
@@ -1570,7 +1655,7 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
         err?.response?.data?.error ||
         err?.message ||
         "Booking submission failed. Please try again.";
-      toast.error(withoutSupplierName(detail));
+      toast.error(hideSupplierName(detail));
     } finally {
       setIsSubmitting(false);
       setShowConfirmModal(false);
@@ -1651,7 +1736,9 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
     // the backend applies (one charge per picked rate).
     const seenKeys = new Set();
     const rows = allRows.filter((r, i) => {
-      const key = r?.atharvaRateKey || r?.rateKey || `row-${i}`;
+      // RateHawk rows have no rateKey: their book_hash (roomTypeCode) names
+      // the rate, so a rate's taxes are counted once, like GRN's charges.
+      const key = r?.atharvaRateKey || r?.rateKey || r?.roomTypeCode || `row-${i}`;
       if (seenKeys.has(key)) return false;
       seenKeys.add(key);
       return true;
@@ -1744,7 +1831,8 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
   const cancellationDeadline = deriveDeadlineDate(selectedRate);
   const isOutsideDeadline = (() => {
     if (!cancellationDeadline) return false;
-    return uaeToday() > cancellationDeadline;
+    // RateHawk: past from its exact UAE minute; others: from the next UAE day.
+    return isResolvedDeadlinePassed(cancellationDeadline);
   })();
 
   // ── Quotation PDF ─────────────────────────────────────────────────────
@@ -2769,13 +2857,13 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
                               on a non-refundable booking — see
                               offersHoldOption. */}
                           {offersHoldOption(bookingData) && (
-                          <Form.Check
-                            type="radio"
+                            <Form.Check
+                              type="radio"
                               name="bookingMode"
                               id="booking-mode-hold"
-                            label="Hold Room and Pay Later"
-                            checked={
-                              bookingConfirmation === "Hold & Book Later"
+                              label="Hold Room and Pay Later"
+                              checked={
+                                bookingConfirmation === "Hold & Book Later"
                               }
                               onChange={() => {
                                 setBookingConfirmation("Hold & Book Later");
@@ -2786,8 +2874,8 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
                                     return next;
                                   });
                                 }
-                            }}
-                          />
+                              }}
+                            />
                           )}
                           {validationErrors.bookingMode && (
                             <div className="text-danger small mt-2">
@@ -2863,6 +2951,7 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
                       grnIsBundledSelection(selectedRate) ? (
                         <GrnPolicyBlock
                           rate={selectedRate[0]}
+                          chargesFrom
                           note={
                             selectedRate.length > 1
                               ? `Bundled rate — this cancellation policy applies to all ${selectedRate.length} rooms.`
@@ -2874,12 +2963,29 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
                           <GrnPolicyBlock
                             key={i}
                             rate={slot}
+                            chargesFrom
                             title={`Room ${i + 1}${slot?.roomCategory ? ` — ${slot.roomCategory}` : ""}`}
                             note="Non-bundled rate — each room has its own cancellation policy."
                           />
                         ))
                       )
                     ) : (() => {
+                      // IWTX: the same plain words as the room list's modal,
+                      // from the terms the price check returned. A rate
+                      // without terms falls through to the rows below.
+                      const iwtxSummaries =
+                        Number(bookingData?.payload?.apiId) === 12
+                          ? describeBooking(iwtxBookingTerms(bookingData, formatPrice))
+                          : null;
+                      if (iwtxSummaries) {
+                        return iwtxSummaries.map(({ title, summary }, idx) => (
+                          <CancellationSummary
+                            key={idx}
+                            title={title}
+                            summary={summary}
+                          />
+                        ));
+                      }
                       const anyNonRefundable = selectedRate.some(
                         (r) =>
                           r.nonRefundable === true ||
@@ -2906,38 +3012,76 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
                           </div>
                         );
                       }
-                      const allPolicies = selectedRate.flatMap(
-                        (r) => r.cancellationPolicy || [],
-                      );
-                      if (!allPolicies.length) {
+                      // When cancellation charges begin — the day after the
+                      // SAME deadline the room headers show and the booking
+                      // saves (deriveDeadlineDate: earliest across rooms);
+                      // RateHawk keeps its exact UAE time. It takes the place
+                      // of the supplier's "Free cancellation until …" row,
+                      // which is dropped from every rate that has a deadline,
+                      // and that rate's first charge band is moved to start
+                      // on the same day ("From 06 Jun 2027 to …" → "From
+                      // 05 Jun 2027 to …", "Valid 6/6/2027" → "6/5/2027").
+                      const bookingDeadline = deriveDeadlineDate(selectedRate);
+                      const chargesFrom = chargesFromLine(bookingDeadline);
+                      // RateHawk rows state their exact UAE times and time
+                      // zone in their own words: no date-only "Valid" line,
+                      // charges in the display currency.
+                      const ratehawkRows = Number(bookingData?.payload?.apiId) === 14;
+                      // One RateHawk rate covers every room (one set of
+                      // terms for the whole booking): listed once.
+                      const policyRates = ratehawkRows ? selectedRate.slice(0, 1) : selectedRate;
+                      const allPolicies = policyRates.flatMap((r) => {
+                        const rows = r.cancellationPolicy || [];
+                        return chargesFrom && resolveDeadlineDate(r)
+                          ? alignFirstChargeBand(
+                              rows.filter((p) => !isFreeCancellationRow(p)),
+                              bookingDeadline,
+                            )
+                          : rows;
+                      });
+                      if (!chargesFrom && !allPolicies.length) {
                         return (
                           <div className="policy-empty">
                             No cancellation policy specified.
                           </div>
                         );
                       }
-                      return allPolicies.map((p, idx) => (
+                      return (
+                        <>
+                          {chargesFrom && (
+                            <div className="policy-item">
+                              <div className="policy-text">{chargesFrom}</div>
+                            </div>
+                          )}
+                          {allPolicies.map((p, idx) => (
                         <div key={idx} className="policy-item">
                           <div
                             className="policy-text"
                             style={{ whiteSpace: "pre-line" }}
                           >
-                            {stripPolicyHtml(p?.policyText) || "—"}
+                            {(ratehawkRows
+                              ? ratehawkPolicyLine(p, formatPrice)
+                              : stripPolicyHtml(p?.policyText)) || "—"}
                           </div>
-                          {(p?.fromDate || p?.toDate) && (
+                          {/* Read day-first like the deadline is
+                              (parseSupplierDate), so a supplier's
+                              "05/06/2027" is 5 Jun, never 6 May. */}
+                          {!ratehawkRows && (p?.fromDate || p?.toDate) && (
                             <div className="policy-meta">
                               Valid{" "}
                               {p?.fromDate
-                                ? new Date(p.fromDate).toLocaleDateString()
+                                ? (parseSupplierDate(p.fromDate) || new Date(p.fromDate)).toLocaleDateString()
                                 : "—"}
                               {" – "}
                               {p?.toDate
-                                ? new Date(p.toDate).toLocaleDateString()
+                                ? (parseSupplierDate(p.toDate) || new Date(p.toDate)).toLocaleDateString()
                                 : "—"}
                             </div>
                           )}
                         </div>
-                      ));
+                          ))}
+                        </>
+                      );
                     })()}
                   </section>
 
@@ -3310,15 +3454,9 @@ const requiresPan = () => requiresAtharvaPan() || requiresGrnPan();
                                 <strong>Cancellation Deadline:</strong>
                                 <br />
                                 <span className="text-dark">
-                                  {cancellationDeadline.toLocaleDateString(
-                                    "en-GB",
-                                    {
-                                      day: "2-digit",
-                                      month: "short",
-                                      year: "numeric",
-                                    },
-                                  )}
-                                  , 11:59 PM (UAE)
+                                  {/* "20 Dec 2026, 04:00 AM (UAE)" for RateHawk's
+                                      exact time, "…, 11:59 PM (UAE)" otherwise. */}
+                                  {formatResolvedDeadline(cancellationDeadline)}
                                 </span>
                                 {isOutsideDeadline ? (
                                   <span

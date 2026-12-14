@@ -37,6 +37,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import "../styles/RoomList.css";
 import axiosInstance from "../components/AxiosInstance";
 import { SUPPLIER_SEARCH_TIMEOUT_MS } from "../config/apiTimeouts";
+import { RATE_CHECK_TIMEOUT_MESSAGE, isRateCheckTimeout } from "../utils/rateCheckErrors";
 import AdminSupplierStrip from "../components/AdminSupplierStrip";
 import { formatFlexibleDate } from "../utils/dateUtils";
 import {
@@ -570,7 +571,7 @@ const RoomList = ({ force24Hour = false, religiousMode = false } = {}) => {
               break;
           }
 
-          const response = await axiosInstance.post(endpoint, priceCheckReq);
+          const response = await axiosInstance.post(endpoint, priceCheckReq, { timeout: SUPPLIER_SEARCH_TIMEOUT_MS });
           const hotel = response.data.hotels.hotel[0];
           const rooms = hotel.roomTypeDetails.rooms.room;
           // console.log("Accurate room details::", rooms);
@@ -596,7 +597,11 @@ const RoomList = ({ force24Hour = false, religiousMode = false } = {}) => {
         } catch (err) {
           console.error("Accurate rate fetch failed:", err);
           setLoadingRate(false);
-          alert("Unable to fetch accurate rate. Please try again.");
+          alert(
+            isRateCheckTimeout(err)
+              ? `Unable to fetch accurate rate: ${RATE_CHECK_TIMEOUT_MESSAGE}`
+              : "Unable to fetch accurate rate. Please try again.",
+          );
         }
       }, 3000);
     } else {
@@ -1200,6 +1205,10 @@ const RoomList = ({ force24Hour = false, religiousMode = false } = {}) => {
                 <Spinner animation="border" variant="primary" />
                 <p className="mt-3 mb-0 fw-bold text-primary">
                   Fetching accurate rate...
+                </p>
+                <p className="mt-2 mb-0 text-muted small">
+                  Checking the live price can take a few minutes. Please keep
+                  this page open.
                 </p>
               </Modal.Body>
             </Modal>

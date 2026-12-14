@@ -36,6 +36,7 @@ import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import DateInput from "../../../components/DateInput";
 import "../../../styles/HotelSearch.css";
 import { isAgentLogin } from "../../../utils/supplierDisplay";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 
 // ─────────────────────────────────────────────
 // Counter — inlined copy of the same widget defined in HotelSearch.jsx
@@ -261,6 +262,10 @@ export default function GovEmployeeSearch() {
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
 
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
+
   // Logged-in agent's name — for agent logins the booking is done by the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
   // this name is shown instead. Empty for admin/staff.
@@ -298,7 +303,8 @@ export default function GovEmployeeSearch() {
   const [agentBalanceLoading, setAgentBalanceLoading] = useState(false);
 
   // ── Display currency (rates are AED; this lets the operator view them in
-  // another currency). Defaults to the agent's configured currency; the
+  // another currency). Admin/staff logins open on AED; agent logins default to
+  // the agent's configured currency. The
   // chosen {code, factor} rides the navigate state to the room list / booking
   // page / create payload. Rates stay AED. ──────────────────────────────────
   const [currencyOptions, setCurrencyOptions] = useState([]);
@@ -353,6 +359,11 @@ export default function GovEmployeeSearch() {
 
   const currencyAgentId = isAgentRole ? selfAgentId : agent;
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!currencyAgentId || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -366,7 +377,7 @@ export default function GovEmployeeSearch() {
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [currencyAgentId, currencyOptions]);
+  }, [currencyAgentId, currencyOptions, isAgentRole]);
 
   const aedBaseRate = useMemo(() => {
     const aed = currencyOptions.find((o) => o.code === "AED");
@@ -592,7 +603,7 @@ export default function GovEmployeeSearch() {
       }
     })();
 
-    (async () => {
+    if (!isSupplier) (async () => {
       try {
         const { data } = await axiosInstance.get("/api/agent?activeOnly=true");
         const list = Array.isArray(data) ? data : data?.content || [];
@@ -636,7 +647,7 @@ export default function GovEmployeeSearch() {
     if (!selectedNationality) e.nationality = "Nationality is required";
     if (!checkIn) e.checkIn = "Check-in is required";
     if (!checkOut) e.checkOut = "Check-out is required";
-    if (!isAgentRole && !agent) e.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Agent is required";
     setErrors(e);
     return Object.keys(e).length === 0;
   };
@@ -902,7 +913,7 @@ export default function GovEmployeeSearch() {
                 <Row className="g-4">
                   {/* 1. Agent — hidden for agent-role logins (booking is
                        forced to the logged-in agent by the backend). */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                     <Col lg={4} md={6}>
                       <Form.Group>
                         <Form.Label className="fw-semibold text-dark">

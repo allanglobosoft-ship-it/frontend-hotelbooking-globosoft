@@ -1,4 +1,4 @@
-import { hidesTransporter, isAgentLogin, supplierText, withoutSupplierName } from "./supplierDisplay";
+import { hideSupplierName, hidesTransporter, isAgentLogin, supplierText, withoutSupplierName } from "./supplierDisplay";
 
 /** Sets up the login the way the login and role-picker pages store it. */
 function login({ roles = "", active = "" }) {
@@ -115,5 +115,31 @@ describe("withoutSupplierName", () => {
     expect(withoutSupplierName("Unable to proceed with booking.")).toBe("Unable to proceed with booking.");
     expect(withoutSupplierName(null)).toBeNull();
     expect(withoutSupplierName(undefined)).toBeUndefined();
+  });
+});
+
+describe("hideSupplierName", () => {
+  it.each([
+    ["an admin", { roles: "ADMIN" }],
+    ["a super admin", { roles: "SUPER_ADMIN" }],
+    ["staff", { roles: "STAFF" }],
+    ["a main agent", { roles: "AGENT" }],
+    ["a sub-agent", { roles: "SUB_AGENT,AGENT", active: "SUB_AGENT" }],
+    ["a sub-user", { roles: "SUB_USER,AGENT", active: "SUB_USER" }],
+    ["nobody logged in", {}],
+  ])("hides the name from %s", (_who, session) => {
+    login(session);
+    const shown = hideSupplierName(
+      "GRN rate recheck failed: GRN /api/v3/hotels/availability/abc/rates/?action=recheck returned HTTP 500",
+    );
+    expect(shown).not.toMatch(/grn/i);
+    expect(shown).toContain("Supplier rate recheck failed");
+  });
+
+  it("leaves other text and non-text alone", () => {
+    login({ roles: "ADMIN" });
+    expect(hideSupplierName("Unable to verify rate. Please try again.")).toBe("Unable to verify rate. Please try again.");
+    expect(hideSupplierName(null)).toBeNull();
+    expect(hideSupplierName(undefined)).toBeUndefined();
   });
 });

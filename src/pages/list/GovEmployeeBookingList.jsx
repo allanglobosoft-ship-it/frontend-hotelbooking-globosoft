@@ -4,15 +4,15 @@
  * Booking-list page for the government-employee flow. UI EXACTLY mirrors
  * StudentBookingList.jsx (which mirrors HotelBookingList.jsx):
  *   - Title + search (left) | Time Period card (right)
- *   - Booking Type card (full-width row)
+ *   - Booking Type + Check-in Date (with an all-filters Clear) card
  *   - Auto-layout, page-fitting table with columns:
  *       S.N · Agent Name · Customer Name · Booking Code · Reference Code ·
  *       Book Date · Booking Details · Deadline Date · Payment Mode ·
  *       Notification · Action
  *   - Card-style pagination footer
  *
- * Rows come from GET /api/gov-employee-booking/list. BookingType + Time-Period
- * filters are applied client-side over the fetched page.
+ * Rows come from GET /api/gov-employee-booking/list. BookingType, Check-in
+ * Date + Time-Period filters are applied client-side over the fetched page.
  */
 
 import React, { useEffect, useMemo, useState } from "react";
@@ -48,6 +48,10 @@ import RoomCountSummary from "../../components/RoomCountSummary";
 import "../../styles/HotelBookingListModern.css";
 import DashboardRedirections from "../../components/DashboardRedirections";
 import { getCurrentActiveRole } from "../../utils/authSession";
+// .pagination-modern — the orange rounded pager used on /new-booking/hotel and
+// the report pages. Every rule in this stylesheet is namespaced under its own
+// class names, so importing it here changes nothing else on this page.
+import "../../styles/HotelSearch.css";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 
@@ -82,10 +86,10 @@ const StatusPill = ({ meta, raw }) => {
   return (
     <span style={{ fontSize: "0.82rem", fontWeight: 600, whiteSpace: "nowrap" }}>
       {parts.map((part, i) => (
-        <React.Fragment key={i}>
-          {i > 0 && <span style={{ color: "#6c757d" }}>/</span>}
+      <React.Fragment key={i}>
+        {i > 0 && <span style={{ color: "#6c757d" }}>/</span>}
           <span style={{ color: statusSegColor(part, meta.color) }}>{part}</span>
-        </React.Fragment>
+      </React.Fragment>
       ))}
     </span>
   );
@@ -245,6 +249,9 @@ export default function GovEmployeeBookingList() {
 
   // BookingType + time-period filters (client-side over the fetched page).
   const [bookingType, setBookingType] = useState("all");
+  // Check-in Date filter — exact-day match (YYYY-MM-DD from the date input),
+  // same control as the Hotel / Long Stay / Day Stay booking lists.
+  const [checkInDateFilter, setCheckInDateFilter] = useState("");
   const [selectedMonth, setSelectedMonth] = useState("");
   const [selectedYear, setSelectedYear] = useState("");
 
@@ -329,7 +336,7 @@ export default function GovEmployeeBookingList() {
         kind: "cancelled",
         history: b?.cancelled && raw ? raw + " / Cancelled" : raw || "Cancelled",
       };
-    }
+      }
     if (normalized === "rejected") return { label: "Rejected", kind: "cancelled" };
     if (isOnRequestRoom && !b?.onRequestConfirmed && normalized === "confirmed") {
       return { label: "On Request", kind: "onrequest" };
@@ -391,6 +398,13 @@ export default function GovEmployeeBookingList() {
       });
     }
 
+    const checkInPick = (checkInDateFilter || "").trim();
+    if (checkInPick) {
+      list = list.filter(
+        (b) => String(b.checkInDate || "").split("T")[0].trim() === checkInPick,
+      );
+    }
+
     if (selectedMonth || selectedYear) {
       list = list.filter((b) => {
         if (!b.bookingDate) return false;
@@ -430,10 +444,27 @@ export default function GovEmployeeBookingList() {
     }
 
     return list;
-  }, [rows, bookingType, selectedMonth, selectedYear, search]);
+  }, [rows, bookingType, checkInDateFilter, selectedMonth, selectedYear, search]);
 
   const clientFilterActive =
-    bookingType !== "all" || !!selectedMonth || !!selectedYear || !!search.trim();
+    bookingType !== "all" ||
+    !!checkInDateFilter ||
+    !!selectedMonth ||
+    !!selectedYear ||
+    !!search.trim();
+
+  // "Clear" next to the Check-in Date filter resets every filter on the
+  // page — search, Booking Type, Check-in Date and the Time Period month /
+  // year — and returns to the first page. Enabled as soon as any one of them
+  // is set. Same behaviour as the Hotel / Long Stay / Day Stay lists.
+  const handleClearFilters = () => {
+    setSearch("");
+    setBookingType("all");
+    setCheckInDateFilter("");
+    setSelectedMonth("");
+    setSelectedYear("");
+    setPage(0);
+  };
   const currentPage = page + 1; // 1-based for display
   const safeTotalPages = Math.max(1, totalPages || 1);
   const totalEntries = clientFilterActive
@@ -449,6 +480,30 @@ export default function GovEmployeeBookingList() {
     setSize(n);
     setPage(0);
   };
+
+  // Page buttons, as on /booking-details/hotel-booking-list and the report
+  // pages: always the first 3 and last 3 pages, plus the current page and its
+  // neighbours; "…" fills each gap. A gap of a single page shows that page
+  // instead — an ellipsis there would hide nothing. 30 pages on page 1 →
+  // 1 2 3 … 28 29 30.
+  const pageNumbers = useMemo(() => {
+    const EDGE_PAGES = 3;
+    const shown = new Set();
+    for (let i = 1; i <= Math.min(EDGE_PAGES, safeTotalPages); i++) shown.add(i);
+    for (let i = Math.max(1, safeTotalPages - EDGE_PAGES + 1); i <= safeTotalPages; i++) shown.add(i);
+    for (let i = Math.max(1, currentPage - 1); i <= Math.min(safeTotalPages, currentPage + 1); i++) {
+      shown.add(i);
+    }
+    const sorted = Array.from(shown).sort((a, b) => a - b);
+    const nums = [];
+    sorted.forEach((n, idx) => {
+      const prev = sorted[idx - 1];
+      if (prev !== undefined && n - prev === 2) nums.push(prev + 1);
+      else if (prev !== undefined && n - prev > 2) nums.push(`ellipsis-${prev}`);
+      nums.push(n);
+    });
+    return nums;
+  }, [safeTotalPages, currentPage]);
 
   // +1 for the Payment Status column.
   // Includes the No. of Rooms column.
@@ -483,7 +538,7 @@ export default function GovEmployeeBookingList() {
       <span className="d-inline-flex align-items-center gap-1">
         <StatusPill meta={meta} raw={status.label} />
         {status.kind === "notconfirmed" && (
-          <FaExclamationCircle style={{ color: "#ff9800", fontSize: "15px" }} />
+            <FaExclamationCircle style={{ color: "#ff9800", fontSize: "15px" }} />
         )}
       </span>
     );
@@ -618,19 +673,20 @@ export default function GovEmployeeBookingList() {
               </Card>
             </div>
 
-            {/* Booking Type filter */}
+            {/* Booking Type + Check-in Date filters — same card as the Hotel /
+                Long Stay / Day Stay booking lists. */}
             <Row className="mb-2 g-1">
               <Col xs={12}>
                 <Card className="shadow-sm border-0 w-100" style={{ borderRadius: "8px" }}>
                   <Card.Body className="p-3">
-                    <h6
-                      className="mb-2 fw-bold text-dark"
-                      style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
-                    >
-                      Booking Type
-                    </h6>
-                    <Row className="g-2">
+                    <Row className="g-2 align-items-end">
                       <Col xs={12} md={6} lg={4} xl={3}>
+                        <h6
+                          className="mb-2 fw-bold text-dark"
+                          style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
+                        >
+                          Booking Type
+                        </h6>
                         <Form.Select
                           value={bookingType}
                           onChange={(e) => {
@@ -647,6 +703,37 @@ export default function GovEmployeeBookingList() {
                             </option>
                           ))}
                         </Form.Select>
+                      </Col>
+                      <Col xs={12} md={6} lg={4} xl={3}>
+                        <h6
+                          className="mb-2 fw-bold text-dark"
+                          style={{ fontSize: "0.85rem", letterSpacing: "0.4px" }}
+                        >
+                          Check-in Date
+                        </h6>
+                        <div className="d-flex gap-2">
+                          <Form.Control
+                            type="date"
+                            value={checkInDateFilter}
+                            onChange={(e) => {
+                              setCheckInDateFilter(e.target.value);
+                              setPage(0);
+                            }}
+                            size="sm"
+                            aria-label="Check-in date filter"
+                            style={{ fontSize: "0.85rem", height: "46px" }}
+                          />
+                          <Button
+                            variant="outline-secondary"
+                            size="sm"
+                            onClick={handleClearFilters}
+                            disabled={!clientFilterActive}
+                            aria-label="Clear all filters"
+                            style={{ fontSize: "0.85rem", height: "46px", whiteSpace: "nowrap" }}
+                          >
+                            Clear
+                          </Button>
+                        </div>
                       </Col>
                     </Row>
                   </Card.Body>
@@ -1020,38 +1107,34 @@ export default function GovEmployeeBookingList() {
                         ))}
                       </Form.Select>
                     </div>
-                    {totalPages > 1 && (
-                      <Pagination className="mb-0">
-                        <Pagination.Prev
-                          disabled={currentPage === 1}
-                          onClick={() => currentPage > 1 && handlePageChange(currentPage - 1)}
-                          style={{
-                            cursor: currentPage === 1 ? "not-allowed" : "pointer",
-                            opacity: currentPage === 1 ? 0.5 : 1,
-                          }}
-                        />
-                        {Array.from({ length: safeTotalPages }, (_, i) => i + 1).map((pageNumber) => (
+                    {/* The /new-booking/hotel pager (pagination-modern) —
+                        same as /booking-details/hotel-booking-list, shown
+                        even when everything fits on one page. */}
+                    <Pagination className="mb-0 pagination-modern">
+                      <Pagination.Prev
+                        disabled={currentPage === 1}
+                        onClick={() => currentPage > 1 && handlePageChange(currentPage - 1)}
+                      />
+                      {pageNumbers.map((n) =>
+                        typeof n === "number" ? (
                           <Pagination.Item
-                            key={pageNumber}
-                            active={currentPage === pageNumber}
-                            onClick={() => handlePageChange(pageNumber)}
-                            style={{ cursor: "pointer", minWidth: "38px", textAlign: "center" }}
+                            key={n}
+                            active={n === currentPage}
+                            onClick={() => handlePageChange(n)}
                           >
-                            {pageNumber}
+                            {n}
                           </Pagination.Item>
-                        ))}
-                        <Pagination.Next
-                          disabled={currentPage === safeTotalPages}
-                          onClick={() =>
-                            currentPage < safeTotalPages && handlePageChange(currentPage + 1)
-                          }
-                          style={{
-                            cursor: currentPage === safeTotalPages ? "not-allowed" : "pointer",
-                            opacity: currentPage === safeTotalPages ? 0.5 : 1,
-                          }}
-                        />
-                      </Pagination>
-                    )}
+                        ) : (
+                          <Pagination.Ellipsis key={n} disabled />
+                        ),
+                      )}
+                      <Pagination.Next
+                        disabled={currentPage >= safeTotalPages}
+                        onClick={() =>
+                          currentPage < safeTotalPages && handlePageChange(currentPage + 1)
+                        }
+                      />
+                    </Pagination>
                   </div>
                 </Card.Body>
               </Card>

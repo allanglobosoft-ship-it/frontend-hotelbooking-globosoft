@@ -23,7 +23,8 @@ import {
   getUserRole,
   setUserId,
 } from "../utils/authSession";
-import { displayHotelName, isAgentLogin } from "../utils/supplierDisplay";
+import { displayHotelName, isAdminLogin, isAgentLogin } from "../utils/supplierDisplay";
+import { isSupplierLogin } from "../utils/supplierBookingAccess";
 import HotelSearchProgressBar from "../components/HotelSearchProgressBar";
 import {
   incompleteSearchNotice,
@@ -33,6 +34,11 @@ import {
   roomListApiId,
   roomListHandoff,
 } from "../utils/hotelSearchResults";
+import {
+  applyLiveHotelNames,
+  listenForLiveHotelNames,
+  rememberLiveHotelName,
+} from "../utils/liveHotelNames";
 import { refundPolicyOfFilter } from "../utils/refundLabel";
 import AdvertisementCarousel from "../components/AdvertisementCarousel";
 import TimeApplyPicker from "../components/TimeApplyPicker";
@@ -47,6 +53,7 @@ import {
   resultsQueryParams,
 } from "../utils/hotelResultFilters";
 import useTwentyFourHourEligibility from "../hooks/useTwentyFourHourEligibility";
+import useHiddenMenuCodes from "../hooks/useHiddenMenuCodes";
 import { resultsCounterText } from "../utils/resultsCounter";
 import { ENABLE_MAP_PREVIEW } from "../config/featureFlags";
 import { FaSearch, FaStar, FaInfoCircle } from "react-icons/fa";
@@ -392,6 +399,45 @@ function LazyImage({ src, alt, className }) {
 
 const fullText = "Search Hotel Name...";
 
+// Deal feature label (as /api/hotel-feature-flags and the Available Deals
+// filter name it) → the New Booking sidebar code for that deal's flow in
+// Sidebar.jsx. When super_admin hides that entry for a role in Masters →
+// Assign Menu, the deal is dropped from this page too. Flash Sale and
+// Destination Sales have no menu entry, so they are never hidden.
+const DEAL_LABEL_MENU_CODE = {
+  "long stay": "nb_long_stay",
+  "24 hour check-in": "nb_24hr",
+  "last minute": "nb_last_minute",
+  "day stay": "nb_day_stay",
+  "meeting & space": "nb_meet_space",
+  "govt employee discount": "nb_gov",
+  "govt employee": "nb_gov",
+  "student discount": "nb_student",
+  "senior citizen": "nb_senior_citizen",
+  honeymoon: "nb_honeymoon",
+};
+
+const dealMenuCode = (label) =>
+  DEAL_LABEL_MENU_CODE[String(label || "").trim().toLowerCase()];
+
+// The feature-flag map with every hidden deal label removed from each
+// hotel's `features` (the same map back when nothing is hidden).
+function withoutHiddenDeals(featureFlagsMap, hiddenMenuCodes) {
+  if (!featureFlagsMap || !hiddenMenuCodes.size) return featureFlagsMap;
+  const out = {};
+  for (const [id, flags] of Object.entries(featureFlagsMap)) {
+    out[id] = Array.isArray(flags?.features)
+      ? {
+          ...flags,
+          features: flags.features.filter(
+            (f) => !hiddenMenuCodes.has(dealMenuCode(f)),
+          ),
+        }
+      : flags;
+  }
+  return out;
+}
+
 // ─────────────────────────────────────────────
 // Main Component
 // ─────────────────────────────────────────────
@@ -443,6 +489,11 @@ export default function HotelSearch({
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
 
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one, instead of falling back to agent 1.
+  const isSupplier = isSupplierLogin();
+  const defaultAgentId = isSupplier ? null : 1;
+
   // Logged-in agent's name — for agent logins the booking is "done by" the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
   // this name is shown (and sent) instead. Same source the payload's
@@ -471,6 +522,32 @@ export default function HotelSearch({
   // when there are no sub-users for the picked agent.
   const [agentStaffOptions, setAgentStaffOptions] = useState([]);
   const [selectedAgentStaff, setSelectedAgentStaff] = useState(null);
+
+  // react-select options for the two dropdowns above, built once per fetched
+  // list. If `options` is a new array on every render, react-select moves the
+  // hover highlight back to the first row, and the 100 ms typing placeholder
+  // re-renders this page constantly, so the highlight flickered.
+  const employeeSelectOptions = useMemo(
+    () =>
+      employees.map((e) => ({
+        value: e.employeeId,
+        label: `${e.firstName || ""} ${e.lastName || ""}`.trim(),
+      })),
+    [employees],
+  );
+  const agentStaffSelectOptions = useMemo(
+    () =>
+      agentStaffOptions.map((s) => ({
+        value: s.id,
+        label: (s.agentName ||
+          [s.firstName, s.lastName]
+            .filter(Boolean)
+            .join(" ")
+            .trim() ||
+          `Sub-user #${s.id}`),
+      })),
+    [agentStaffOptions],
+  );
 
   useEffect(() => {
     const fetchEmployees = async () => {
@@ -722,7 +799,7 @@ export default function HotelSearch({
   // Seeded from `force24Hour` so the dedicated 24-hour route ships in
   // 24-hour mode from first render (no flicker). The normal route keeps
   // this false and the entire 24-hour code path stays dormant.
-  const [is24HourCheckin, setIs24HourCheckin] = useState(force24Hour);
+  const [is24HourCheckin] = useState(force24Hour);
   const [checkInTime24, setCheckInTime24] = useState("14:00");
   const [checkOutTime24, setCheckOutTime24] = useState("14:00"); // +24h default
   // The check-in date and time of the last search pressed, which the 24-hour
@@ -738,8 +815,32 @@ export default function HotelSearch({
   // above the search results and the per-hotel blinking "Flash Sale" pill.
   const [featureFlagsMap, setFeatureFlagsMap] = useState({});
 
+  // Menu codes super_admin hid for this role in Masters → Assign Menu.
+  // Deals tied to a hidden New Booking entry (DEAL_LABEL_MENU_CODE) are
+  // left out of the Available Deals filter, the deal pills, the Flash Sale
+  // badge and the deals banner.
+  const hiddenMenuCodes = useHiddenMenuCodes();
+
   const [allResults, setAllResults] = useState([]);
   const [finalHotelSearchTerm, setFinalHotelSearchTerm] = useState("");
+
+  // Hotels a room page (opened from here in another tab) found renamed by the
+  // supplier: supplier + hotel code → current name. Applied to the list's cards
+  // now and to every page fetched later (fetchHotels), because this search's
+  // stored results still carry the old name (utils/liveHotelNames). The Explore
+  // on Map markers are built from the same cards. A ref, because fetchHotels
+  // also runs from older closures (the polling timer).
+  const liveHotelNamesRef = useRef(new Map());
+  useEffect(
+    () =>
+      listenForLiveHotelNames((message) => {
+        const next = rememberLiveHotelName(liveHotelNamesRef.current, message);
+        if (next === liveHotelNamesRef.current) return; // already showing it
+        liveHotelNamesRef.current = next;
+        setAllResults((cards) => applyLiveHotelNames(cards, next));
+      }),
+    [],
+  );
 
   // Fetch the caller's per-company supplier allow-list once on mount so
   // the Channel sidebar filter can show only the suppliers the caller is
@@ -811,13 +912,17 @@ export default function HotelSearch({
   const summaryBarRef = useRef(null);
   const [summaryBarHeight, setSummaryBarHeight] = useState(0);
 
-  const starOptions = [
-    { value: 5, label: "5 Stars" },
-    { value: 4, label: "4 Stars" },
-    { value: 3, label: "3 Stars" },
-    { value: 2, label: "2 Stars" },
-    { value: 1, label: "1 Star" },
-  ];
+  // Memoized for the same hover-flicker reason as employeeSelectOptions.
+  const starOptions = useMemo(
+    () => [
+      { value: 5, label: "5 Stars" },
+      { value: 4, label: "4 Stars" },
+      { value: 3, label: "3 Stars" },
+      { value: 2, label: "2 Stars" },
+      { value: 1, label: "1 Star" },
+    ],
+    [],
+  );
 
   const hotelTypeOptions = [
     { value: "hotel", label: "Hotel" },
@@ -836,6 +941,7 @@ export default function HotelSearch({
      { value: "darina", label: "Darina" },
      { value: "grn", label: "GRN" },
      { value: "goglobal", label: "GoGlobal" },
+     { value: "atharva_v2", label: "Atharva-V2" },
   ];
 
   // Channel sidebar filter — every supplier super_admin has registered
@@ -867,6 +973,18 @@ export default function HotelSearch({
     { value: "seniorCitizen",    label: "Senior Citizen" },
     { value: "destinationSales", label: "Destination Sales" },
   ];
+  const visibleDealsOptions = availableDealsOptions.filter(
+    (o) => !hiddenMenuCodes.has(dealMenuCode(o.label)),
+  );
+
+  // A ticked deal that gets hidden (Assign Menu saved meanwhile) would keep
+  // filtering with no checkbox left to untick it, so drop it.
+  useEffect(() => {
+    setAvailableDeals((prev) => {
+      const next = prev.filter((d) => !hiddenMenuCodes.has(dealMenuCode(d.label)));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [hiddenMenuCodes]);
 
   useEffect(() => {
     let index = 0;
@@ -888,7 +1006,7 @@ export default function HotelSearch({
 
   function debounce(func, wait) {
     let timeout;
-    return function executedFunction(...args) {
+    const executedFunction = (...args) => {
       const later = () => {
         clearTimeout(timeout);
         func(...args);
@@ -896,6 +1014,9 @@ export default function HotelSearch({
       clearTimeout(timeout);
       timeout = setTimeout(later, wait);
     };
+    // Drops a call still waiting to run (e.g. a name typed just before Search).
+    executedFunction.cancel = () => clearTimeout(timeout);
+    return executedFunction;
   }
 
   const debouncedCitySearch = useRef(
@@ -1003,6 +1124,17 @@ export default function HotelSearch({
     }, 500),
   ).current;
 
+  // Empties the hotel-name box AND the term the fetches send
+  // (finalHotelSearchTerm, set 500 ms after typing), and drops a pending
+  // copy. Emptying only the box left the old name in every fetch: a name
+  // search loads all hotels as one page, so after Modify Search → Search,
+  // Clear or Clear All Filters the list stayed on one page ("1 to 32 of 32").
+  const clearHotelNameSearch = () => {
+    debouncedSetFinalTerm.cancel();
+    setHotelSearchTerm("");
+    setFinalHotelSearchTerm("");
+  };
+
   useEffect(() => {
     if (checkIn && checkOut) {
       // Skip the recompute that follows our own corrective setCheckOut call
@@ -1035,6 +1167,7 @@ export default function HotelSearch({
         clearError("nights");
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [checkIn, checkOut]);
 
   const handleNightsChange = (value) => {
@@ -1124,10 +1257,17 @@ export default function HotelSearch({
     return () => { cancelled = true; };
   }, [resultHotelIdsCsv]);
 
+  // Deal flags without the deals hidden in Assign Menu. Everything on the
+  // page (filters, pills, badges, banner) reads this, not featureFlagsMap.
+  const visibleFeatureFlagsMap = useMemo(
+    () => withoutHiddenDeals(featureFlagsMap, hiddenMenuCodes),
+    [featureFlagsMap, hiddenMenuCodes],
+  );
+
   const getHotelFeatureLabels = (hotel) => {
     const id = extractHotelNumericId(hotel);
     if (!id) return [];
-    const flags = featureFlagsMap[id];
+    const flags = visibleFeatureFlagsMap[id];
     if (!flags) return [];
     return Array.isArray(flags.features) ? flags.features : [];
   };
@@ -1177,10 +1317,10 @@ export default function HotelSearch({
         ? filterHotelResults(
             allResults,
             { ...resultFilters, twentyFourHour: false },
-            { featureFlagsMap },
+            { featureFlagsMap: visibleFeatureFlagsMap },
           )
         : [],
-    [is24HourCheckin, allResults, resultFilters, featureFlagsMap],
+    [is24HourCheckin, allResults, resultFilters, visibleFeatureFlagsMap],
   );
   const twentyFourHourMap = useTwentyFourHourEligibility({
     enabled: is24HourCheckin,
@@ -1193,10 +1333,10 @@ export default function HotelSearch({
   const filteredResults = useMemo(
     () =>
       filterHotelResults(allResults, resultFilters, {
-        featureFlagsMap,
+        featureFlagsMap: visibleFeatureFlagsMap,
         twentyFourHourMap,
       }),
-    [allResults, resultFilters, featureFlagsMap, twentyFourHourMap],
+    [allResults, resultFilters, visibleFeatureFlagsMap, twentyFourHourMap],
   );
 
   // A deal filter loads the whole result set into one page (see fetchHotels),
@@ -1261,7 +1401,7 @@ export default function HotelSearch({
     const pickedAgentId = String(isAgentRole ? selfAgentId : agent);
     const pickedAgent = (Array.isArray(agents) ? agents : []).find(
       (a) => String(a?.id) === pickedAgentId,
-    );
+  );
     const agentName = isAgentRole
       ? getUserName()
       : pickedAgent
@@ -1277,6 +1417,9 @@ export default function HotelSearch({
         hotel.hotelCode ||
         hotel.id?.split("-").slice(1).join("-") ||
         "",
+      // GRN: the search session this card was priced from, so the room
+      // list refetches the same session's rates. Null for other suppliers.
+      supplierSessionId: hotel.supplierSessionId || null,
       nationality: nationalityCode,
       agentId: String(isAgentRole ? selfAgentId : agent),
       agentName,
@@ -1339,9 +1482,9 @@ export default function HotelSearch({
           meta,
           currency,
           refundPolicy: refundPolicyParam,
-        }),
+      }),
       ),
-    );
+  );
     setTimeout(() => {
       // religiousMode > force24Hour > apiId — religious is only supported
       // for the inhouse flow (apiId 1); it never touches /api-room-list.
@@ -1377,7 +1520,8 @@ export default function HotelSearch({
       getHotelFeatureLabels(h).forEach((label) => set.add(label));
     });
     return canonical.filter((l) => set.has(l));
-  }, [filteredResults, featureFlagsMap]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filteredResults, visibleFeatureFlagsMap]);
 
   const effectiveTotalPages = useMemo(
     () => Math.max(1, totalPages),
@@ -1528,7 +1672,13 @@ export default function HotelSearch({
 
   useEffect(() => {
     countryList();
-    agentList();
+    if (!isSupplier) agentList();
+    // Destination / City: load the popular-cities list as soon as the page
+    // opens (it used to wait for the first menu open), so its options are
+    // ready like the Agent and Nationality lists. Normal /new-booking/hotel
+    // route only — the 24-hour and religious routes still load on menu open.
+    if (!force24Hour && !religiousMode) loadPopularDestinations();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Maps /api/currency rows to react-select options. Only active rows with a
@@ -1590,6 +1740,7 @@ export default function HotelSearch({
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Fetch the picked agent's own sub-users so the "Booking Done On
@@ -1640,7 +1791,7 @@ export default function HotelSearch({
     if (!userName) return;
     let cancelled = false;
     axiosInstance
-      .get(`/api/personalProfile/${userName}`)
+      .get(`/api/personalProfile/${userName}`) 
       .then((res) => {
         if (cancelled) return;
         if (res?.data?.id != null) {
@@ -1654,7 +1805,7 @@ export default function HotelSearch({
   }, [isAgentRole]);
 
   // Default the display currency to the agent's configured currency (instead
-  // of AED): admins use the picked agent, agent logins their own id. Rates are
+  // of AED) for agent logins (their own id); admins stay on AED. Rates are
   // still quoted in AED — this only sets the initial dropdown selection so the
   // operator sees the agent's currency by default. Stops once the operator
   // changes the currency manually (currencyTouchedRef).
@@ -1664,6 +1815,11 @@ export default function HotelSearch({
 
   const currencyAgentId = isAgentRole ? selfAgentId : agent;
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!currencyAgentId || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -1677,7 +1833,7 @@ export default function HotelSearch({
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [currencyAgentId, currencyOptions]);
+  }, [currencyAgentId, currencyOptions, isAgentRole]);
 
   // The display code shown next to card prices — mirrors the last backend
   // response so admin-override picks and the agent's default currency both
@@ -1713,13 +1869,14 @@ export default function HotelSearch({
         : null,
       dealLabels: getHotelFeatureLabels(hotel),
     }));
-  }, [filteredResults, displayCurrencyCode, featureFlagsMap]);
+  }, [filteredResults, displayCurrencyCode, visibleFeatureFlagsMap]);
 
   useEffect(() => {
     setPageIndex(0);
     if (hasSearchResult && resultsRef.current) {
       resultsRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [starRating, hotelType, channelType, sortBy, refundPolicyParam,
       minPriceParam, maxPriceParam, availableDeals]);
 
@@ -1757,7 +1914,7 @@ export default function HotelSearch({
     // Agent logins book under themselves (backend forces the agent id and the
     // picker is hidden), so the agent is never set manually — skip this check
     // for them or the search can never pass validation.
-    if (!isAgentRole && !agent) newErrors.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) newErrors.agent = "Agent is required";
     return newErrors;
   };
 
@@ -1794,7 +1951,7 @@ export default function HotelSearch({
       // choice is sent as `displayCurrencyCode`; otherwise the backend defaults
       // to the agent's configured currency.
       const params = resultsQueryParams(resultFilters, {
-        agentId: agentId || (isAgentRole ? selfAgentId : agent) || 1,
+        agentId: agentId || (isAgentRole ? selfAgentId : agent) || defaultAgentId,
         page: wholeSet ? 0 : page,
         // The backend reads `size`, and defaults to 10 like pageSize here.
         pageSize: wholeSet ? undefined : pageSize,
@@ -1820,11 +1977,14 @@ export default function HotelSearch({
         return res.data;
       }
 
-      const mappedResults = Array.isArray(res.data.result)
-        ? res.data.result.map((hotel, index) =>
-            mapHotelRow(hotel, sid, index, res.data),
-          )
-        : [];
+      const mappedResults = applyLiveHotelNames(
+        Array.isArray(res.data.result)
+          ? res.data.result.map((hotel, index) =>
+              mapHotelRow(hotel, sid, index, res.data),
+            )
+          : [],
+        liveHotelNamesRef.current,
+      );
 
       // Envelope-level currency metadata that the RoomList / booking-page
       // handoff needs. Cached on a ref so the View Rooms click (which writes the
@@ -1904,6 +2064,8 @@ export default function HotelSearch({
       return;
     }
 
+    clearHotelNameSearch();
+
     setErrors({});
     // Start a new search generation and forget the previous searchId BEFORE
     // the reset below. The fetch-effect further down re-runs whenever
@@ -1961,7 +2123,7 @@ export default function HotelSearch({
         adultAges: room.adultAges?.length ? room.adultAges : [25],
       }));
 
-      const agentId = (isAgentRole ? selfAgentId : agent) || 1;
+      const agentId = (isAgentRole ? selfAgentId : agent) || defaultAgentId;
 
       const searchPayloadReq = {
         nationalityId,
@@ -2109,6 +2271,7 @@ export default function HotelSearch({
       .finally(() => {
         if (!quiet) setIsLoading(false);
       });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     pageIndex,
     sortBy,
@@ -2257,7 +2420,7 @@ export default function HotelSearch({
                 */}
                 <Row className={force24Hour ? "g-3" : "g-4"}>
                   {/* 1. Agent */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                   <Col lg={4} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">
@@ -2468,10 +2631,7 @@ export default function HotelSearch({
                           <span className="text-muted small">(optional)</span>
                         </Form.Label>
                         <Select
-                          options={employees.map((e) => ({
-                            value: e.employeeId,
-                            label: `${e.firstName || ""} ${e.lastName || ""}`.trim(),
-                          }))}
+                          options={employeeSelectOptions}
                           value={selectedEmployee}
                           onChange={(option) => setSelectedEmployee(option)}
                           placeholder="Select employee"
@@ -2509,15 +2669,7 @@ export default function HotelSearch({
                           <span className="text-muted small">(optional)</span>
                         </Form.Label>
                         <Select
-                          options={agentStaffOptions.map((s) => ({
-                            value: s.id,
-                            label: (s.agentName ||
-                              [s.firstName, s.lastName]
-                                .filter(Boolean)
-                                .join(" ")
-                                .trim() ||
-                              `Sub-user #${s.id}`),
-                          }))}
+                          options={agentStaffSelectOptions}
                           value={selectedAgentStaff}
                           onChange={(option) => setSelectedAgentStaff(option)}
                           placeholder="Select agent staff"
@@ -2811,6 +2963,7 @@ export default function HotelSearch({
               progress={searchProgress}
               hotelsSoFar={totalElements}
               isLoading={isLoading}
+              showCounts={isAdminLogin()}
             />
           </div>
 
@@ -3202,7 +3355,7 @@ export default function HotelSearch({
                               )}
                             </Form.Label>
                             <div className="filter-checkbox-list">
-                              {availableDealsOptions.map((item) => (
+                              {visibleDealsOptions.map((item) => (
                                 <Form.Check
                                   key={item.value}
                                   type="checkbox"
@@ -3287,7 +3440,7 @@ export default function HotelSearch({
                               setPriceSlider(null);
                               setPriceRange(null);
                               setSortBy("priceAsc");
-                              setHotelSearchTerm("");
+                              clearHotelNameSearch();
                             }}
                           >
                             Clear
@@ -3337,7 +3490,9 @@ export default function HotelSearch({
                     )}
 
                     {/* Search has finished but not every supplier answered. The
-                        supplier names here come only from an admin's reply. */}
+                        supplier names here come only from an admin's reply.
+                        Shown to Admin / Super Admin only — other logins never
+                        see how many suppliers did not answer. */}
                     {pollStatus === "TIMEOUT" ? (
                       <div className="small text-muted mb-3" role="status">
                         Could not reach the server to finish this search.
@@ -3345,6 +3500,7 @@ export default function HotelSearch({
                       </div>
                     ) : (
                       pollStatus === "COMPLETED" &&
+                      isAdminLogin() &&
                       incompleteSearchNotice(searchProgress) && (
                         <div
                           className="small text-muted mb-3"
@@ -3641,6 +3797,25 @@ export default function HotelSearch({
                                       >
                                         {/* Same text as the map's marker. */}
                                         {formatHotelPrice(hotel, displayCurrencyCode)}
+                                        {/* Taxes paid at the hotel, NOT in the price
+                                            above (RateHawk included_by_supplier=false). */}
+                                        {(hotel.payableAtHotelAmount != null ||
+                                          hotel.payableAtHotelDescription) && (
+                                          <div className="small text-muted fw-normal">
+                                            + payable at hotel
+                                            {hotel.payableAtHotelAmount != null
+                                              ? `: ${hotel.payableAtHotelCurrency ? `${hotel.payableAtHotelCurrency} ` : ""}${Number(
+                                                  hotel.payableAtHotelAmount,
+                                                ).toLocaleString(undefined, {
+                                                  minimumFractionDigits: 2,
+                                                  maximumFractionDigits: 2,
+                                                })}`
+                                              : ""}
+                                            {hotel.payableAtHotelDescription
+                                              ? ` (${hotel.payableAtHotelDescription})`
+                                              : ""}
+                                          </div>
+                                        )}
                                       </div>
 
                                       <div
@@ -3720,7 +3895,7 @@ export default function HotelSearch({
                                   setHotelType([]);
                                   setChannelType([]);
                                   setSortBy("priceAsc");
-                                  setHotelSearchTerm("");
+                                  clearHotelNameSearch();
                                   setAvailableDeals([])
                                   setRefundPolicy({ refundable: false, partial: false, nonRefundable: false });
                                 }}

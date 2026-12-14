@@ -38,6 +38,7 @@ import {
   FaUserAlt, FaPlusCircle, FaCheckCircle, FaSyncAlt, FaTimesCircle,
 } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import { formatDateTime } from "../../utils/dateUtils";
 import {
   REFUND_FLEXIBLE,
@@ -437,8 +438,14 @@ export default function LongStayBookingDetailView() {
     detail?.bookingStatus === "CANCELLED" ||
     detail?.cancelStatus === true ||
     normalizedConf === "CANCELLED";
+  // Long Stay voucher email (2026-12-02): a booking made "Voucher Now" starts
+  // with bookingStatus RECONFIRMED and no reconfirmation flag. It is already
+  // reconfirmed and charged, so it gets the final Voucher / Invoice (and the
+  // emailed Voucher), not the Proforma pair and a second RECONFIRM.
   const isReconfirmed =
-    detail?.reconfirmation === true || normalizedConf === "RECONFIRMED";
+    detail?.reconfirmation === true ||
+    normalizedConf === "RECONFIRMED" ||
+    String(detail?.bookingStatus || "").toUpperCase() === "RECONFIRMED";
   const isRejected = normalizedConf === "REJECTED";
 
   // Availability origin captured at booking time. On-Request bookings carry a
@@ -544,11 +551,9 @@ export default function LongStayBookingDetailView() {
 
   const cancelBooking = async () => {
     if (!bookingId) return;
-    // Cancellation reason is mandatory — same as the hotel / last-minute
-    // detail view: the modal marks the field with an asterisk + invalid
-    // state and disables "Yes, Cancel" while it is empty. Belt-and-braces
-    // guard here so a stray submit can't sneak past.
-    const reason = cancellationReason.trim();
+    // Cancel reason mandatory (2026-12-03): same as the Hotel page. The button
+    // is already disabled without a reason; this guards any other way to submit.
+    const reason = (cancellationReason || "").trim();
     if (!reason) {
       toast.error("Please enter a cancellation reason.");
       return;
@@ -559,7 +564,10 @@ export default function LongStayBookingDetailView() {
       // cancelled_location. May be null if the operator denied geolocation and
       // the IP-derived fallback also failed; the BE treats null as "no capture"
       // and the "Booking Cancelled" history row renders "-".
-      const params = { reason, bookingLocation: operatorLocation };
+      const params = { bookingLocation: operatorLocation };
+      // Cancel reason mandatory (2026-12-03) — was optional:
+      // if (cancellationReason.trim()) params.reason = cancellationReason.trim();
+      params.reason = reason;
       await axiosInstance.post(
         `/api/longStayBooking/${bookingId}/cancel`,
         null,
@@ -599,6 +607,8 @@ export default function LongStayBookingDetailView() {
   // "OnRequest/Confirmed" and step 2 (and every other booking) on
   // ReConfirmed, and returns the step-appropriate message.
   const runReconfirm = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!bookingId) return;
     try {
       setConfirmingBooking(true);
@@ -651,6 +661,8 @@ export default function LongStayBookingDetailView() {
   // Missing agentId/amount or a credit-check API error fall back to the
   // direct reconfirm; the server applies its own credit rules.
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (isOnRequestPending) {
       await runReconfirm();
       return;
@@ -672,12 +684,12 @@ export default function LongStayBookingDetailView() {
     try {
       setConfirmingBooking(true);
       const credit = await axiosInstance.get(
-          `/api/agent-credit-limit/check-sufficient-credit?agentId=${agentIdNum}&requiredAmount=${amount}`,
+        `/api/agent-credit-limit/check-sufficient-credit?agentId=${agentIdNum}&requiredAmount=${amount}`,
       );
       if (credit.data === false) {
         setInsufficientAmount(amount);
         setShowConfirmModal(false);
-          setShowNoPaymentPathModal(true);
+        setShowNoPaymentPathModal(true);
         return;
       }
       await runReconfirm();
@@ -1231,7 +1243,7 @@ export default function LongStayBookingDetailView() {
                           value={
                             detail.refundLabelText ||
                             refundLabelText(
-                            detail.refundable
+                              detail.refundable
                                 ? REFUND_FLEXIBLE
                                 : REFUND_NON_REFUNDABLE,
                             )
@@ -2316,6 +2328,7 @@ export default function LongStayBookingDetailView() {
                     <Button
                       variant="danger"
                       onClick={cancelBooking}
+                      // Cancel reason mandatory (2026-12-03) — was: disabled={cancellingBooking}
                       disabled={cancellingBooking || !cancellationReason.trim()}
                     >
                       {cancellingBooking ? (

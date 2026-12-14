@@ -169,11 +169,20 @@ const AyurvedaBookingList = () => {
 
   const submitCancel = async () => {
     if (!cancelBooking) return;
+    // Cancel reason mandatory (2026-12-03): same as the Hotel page. The button
+    // is already disabled without a reason; this guards any other way to submit.
+    const reason = (cancelReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     setCancelling(true);
     try {
       await axiosInstance.post(
         `${AYURVEDA_API}/bookings/${cancelBooking.id}/cancel`,
-        { reason: cancelReason || "Cancelled by user" }
+        // Cancel reason mandatory (2026-12-03) — was:
+        // { reason: cancelReason || "Cancelled by user" }
+        { reason }
       );
       toast.success("Booking cancelled");
       setCancelBooking(null);
@@ -653,14 +662,23 @@ const AyurvedaBookingList = () => {
                 Are you sure you want to cancel booking{" "}
                 <strong>{cancelBooking.bookingReference}</strong>?
               </p>
-              <Form.Group>
-                <Form.Label>Reason</Form.Label>
+              {/* Cancel reason mandatory (2026-12-03) — was: <Form.Label>Reason</Form.Label> */}
+              <Form.Group controlId="ayurvedaCancellationReason">
+                <Form.Label>
+                  Reason <span className="text-danger">*</span>
+                </Form.Label>
                 <Form.Control
                   as="textarea"
                   rows={3}
                   value={cancelReason}
                   onChange={(e) => setCancelReason(e.target.value)}
+                  disabled={cancelling}
+                  isInvalid={!cancelReason.trim()}
+                  required
                 />
+                <Form.Control.Feedback type="invalid">
+                  Cancellation reason is required.
+                </Form.Control.Feedback>
               </Form.Group>
             </>
           )}
@@ -669,7 +687,12 @@ const AyurvedaBookingList = () => {
           <Button variant="secondary" onClick={() => setCancelBooking(null)} disabled={cancelling}>
             Close
           </Button>
-          <Button variant="danger" onClick={submitCancel} disabled={cancelling}>
+          <Button
+            variant="danger"
+            onClick={submitCancel}
+            // Cancel reason mandatory (2026-12-03) — was: disabled={cancelling}
+            disabled={cancelling || !cancelReason.trim()}
+          >
             {cancelling ? <Spinner size="sm" animation="border" /> : "Confirm Cancel"}
           </Button>
         </Modal.Footer>

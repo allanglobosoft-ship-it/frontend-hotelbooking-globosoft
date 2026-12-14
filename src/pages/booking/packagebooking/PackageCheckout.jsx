@@ -22,6 +22,7 @@ import {
   FaFileInvoice,
   FaFilePdf,
   FaDownload,
+  FaBed,
 } from "react-icons/fa";
 import PaxInformation from "./tabs/PaxInformation";
 import {
@@ -47,6 +48,10 @@ import "../../../styles/RoomList.css";
 // live in this stylesheet — imported so the sidebar picks up the HBP treatment.
 import "../../../styles/HotelBookingPage.css";
 import { orderIdPathSegment } from "../../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../../utils/ccavenuePayment";
 
 // The stash channel that survives a hard refresh on this page. PackageBooking
 // writes it just before navigating here (see setCurrentStep-turned-navigate
@@ -194,20 +199,15 @@ const PackageCheckout = () => {
     navigate(location.pathname, { replace: true, state: {} });
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
       try {
         setIsFinalizingPayment(true);
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${orderIdPathSegment(ccavenueOrderId)}`,
+        // Waits out a "verifying" return (bank said paid, CC Avenue's
+        // status API not yet) instead of showing "Payment was not completed".
+        const outcome = await confirmCCAvenuePayment(
+          ccavenueOrderId,
+          ccavenueStatus,
         );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+        if (outcome !== CCAVENUE_OUTCOME.PAID) {
           return;
         }
         const res = await axiosInstance.post(
@@ -286,6 +286,10 @@ const PackageCheckout = () => {
   // bookingConfirmation → open the Terms & Conditions modal that ultimately
   // fires handleSubmitBooking.
   const paxInfoRef = useRef(null);
+  // True when the selected agent is short of credit and "Allow Payment
+  // Gateway" is off (reported by PaxInformation) — Confirm is disabled then,
+  // as HotelBookingPage disables Confirm Booking.
+  const [noPaymentPath, setNoPaymentPath] = useState(false);
 
   // Keep localStorage in sync with bookingData mutations so a refresh
   // preserves whatever the operator has typed / selected on this page.
@@ -692,9 +696,9 @@ const PackageCheckout = () => {
                       onFinish={handleFinish}
                       packageData={packageData}
                       totalPrice={totalPrice}
-                      priceBreakdown={priceBreakdown}
                       editingBookingId={editingBookingId}
                       parentBookingCode={parentBookingCode}
+                      onNoPaymentPathChange={setNoPaymentPath}
                     />
                   </div>
                 </div>
@@ -756,6 +760,14 @@ const PackageCheckout = () => {
                               <div className="pkg-checkout-selected-hotel-name">
                                 {selectedHotel.hotelName || "Selected hotel"}
                               </div>
+                              {/* Room type the hotel was picked with on the
+                                  Hotels step (from Package Rates). */}
+                              {selectedHotel.roomTypeName && (
+                                <div className="pkg-checkout-selected-hotel-meta">
+                                  <FaBed className="me-1" />
+                                  Room: {selectedHotel.roomTypeName}
+                                </div>
+                              )}
                               {selectedHotel.stateName && (
                                 <div className="pkg-checkout-selected-hotel-meta">
                                   <FaMapMarkerAlt className="me-1" />
@@ -854,26 +866,19 @@ const PackageCheckout = () => {
 
                   {/* Total Price — renders `totalPrice`, i.e. the identical
                       figure PackageBooking's sidebar showed on step 1 and the
-                      one posted on /book. Meal plan is called out underneath
-                      exactly as it is there. */}
+                      one posted on /book. The total only, never its parts: the
+                      meal plan is named underneath without its price, which is
+                      already inside the total. */}
                   <div className="price-sidebar-card">
                     <div className="price-sidebar-label">Total Price</div>
                     <div className="price-sidebar-amount">
                       {formatPackageAmount(totalPrice)}
                     </div>
                     <div className="price-sidebar-sub">AED</div>
-                    {priceBreakdown.supplierHotelSelected && (
-                      <div className="price-sidebar-mealplan">
-                        Package rate AED{" "}
-                        {formatPackageAmount(priceBreakdown.packageRate)} + Hotel
-                        AED {formatPackageAmount(priceBreakdown.supplierHotel)}
-                      </div>
-                    )}
                     {bookingData.selections?.selectedMealPlan && (
                       <div className="price-sidebar-mealplan">
-                        +{" "}
-                        {bookingData.selections.selectedMealPlan.label} meal
-                        plan · AED {formatPackageAmount(priceBreakdown.mealPlan)}
+                        Meal Plan{" "}
+                        {bookingData.selections.selectedMealPlan.label}
                       </div>
                     )}
                   </div>
@@ -999,6 +1004,12 @@ const PackageCheckout = () => {
                     type="button"
                     className="btn-nav-next sidebar-confirm-btn"
                     onClick={() => paxInfoRef.current?.triggerConfirmClick()}
+                    disabled={noPaymentPath}
+                    title={
+                      noPaymentPath
+                        ? "Booking cannot be completed — no payment method available for this agent."
+                        : undefined
+                    }
                   >
                     {editingBookingId ? "Save amendment →" : "Confirm booking →"}
                   </button>

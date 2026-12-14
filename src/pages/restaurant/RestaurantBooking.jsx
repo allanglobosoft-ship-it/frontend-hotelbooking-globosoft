@@ -18,6 +18,7 @@ import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import axiosInstance from "../../components/AxiosInstance";
 import QuotationPdfCard from "../../components/quotation/QuotationPdfCard";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import "../../styles/HotelBookingPage.css";
 // RestaurantSummary is no longer imported — we now render a lightweight
 // recap inline (no prices/rates on the booking page).
@@ -256,6 +257,8 @@ const RestaurantBooking = () => {
    *  enters the price later on the booking list. The backend sends
    *  notification emails to the hotel/restaurant and the agent on save. */
   const confirmAndSave = async () => {
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     setSaving(true);
     try {
       const payload = {

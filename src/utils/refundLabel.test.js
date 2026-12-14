@@ -5,10 +5,12 @@ import {
   chargeNowText,
   labelOfRate,
   labelOfStatus,
+  recheckChanges,
   refundFilterMatches,
   refundFilterOfPolicy,
   refundLabelText,
   refundPolicyOfFilter,
+  repricedTerms,
   statusText,
   uaeToday,
   worstLabel,
@@ -120,6 +122,72 @@ describe("chargeNowText", () => {
     expect(chargeNowText({ refundTerms: { chargeNowPercent: 100 } })).toBe("");
     expect(chargeNowText({ refundTerms: { chargeNowPercent: 0 } })).toBe("");
     expect(chargeNowText({})).toBe("");
+  });
+});
+
+describe("repricedTerms", () => {
+  const list = { label: REFUND_FLEXIBLE, cutoff: "2026-12-03" };
+
+  it("takes the price check's own terms when it sends them", () => {
+    const live = { label: REFUND_PARTIAL, cutoff: "2026-11-26", chargeNowPercent: 25 };
+    expect(repricedTerms("N", list, live)).toBe(live);
+    expect(repricedTerms("Y", list, { label: REFUND_NON_REFUNDABLE }).label).toBe(REFUND_NON_REFUNDABLE);
+  });
+
+  it("keeps the list's terms when it sends only a flag", () => {
+    expect(repricedTerms("N", list)).toBe(list);
+    expect(repricedTerms("N", list, null)).toBe(list);
+    expect(repricedTerms("Y", list).label).toBe(REFUND_NON_REFUNDABLE);
+  });
+});
+
+describe("recheckChanges", () => {
+  const room = (rate, label, cutoff, searched) => ({
+    rate,
+    refundTerms: { label, cutoff },
+    searched,
+  });
+  const was = (rate, label, cutoff) => ({ rate, refundTerms: { label, cutoff } });
+
+  it("is null for suppliers that carry no list figures", () => {
+    expect(recheckChanges([room("100", REFUND_FLEXIBLE, "2026-12-20")])).toBeNull();
+    expect(recheckChanges(null)).toBeNull();
+  });
+
+  it("sees a changed price, also when the check sends text", () => {
+    const c = recheckChanges([
+      room("4509.36", REFUND_FLEXIBLE, "2026-12-20", was(4740.36, REFUND_FLEXIBLE, "2026-12-20")),
+    ]);
+    expect(c).toMatchObject({ priceChanged: true, before: 4740.36, after: 4509.36, termsChanged: false });
+  });
+
+  it("says nothing when nothing changed", () => {
+    const c = recheckChanges([
+      room("4509.36", REFUND_FLEXIBLE, "2026-12-20", was(4509.36, REFUND_FLEXIBLE, "2026-12-20")),
+    ]);
+    expect(c).toMatchObject({ priceChanged: false, termsChanged: false });
+  });
+
+  it("sees a changed label or last free day, and reports the worst room", () => {
+    expect(
+      recheckChanges([
+        room(100, REFUND_FLEXIBLE, "2026-12-18", was(100, REFUND_FLEXIBLE, "2026-12-20")),
+      ]),
+    ).toMatchObject({ termsChanged: true, cutoff: "2026-12-18" });
+    expect(
+      recheckChanges([
+        room(100, REFUND_FLEXIBLE, "2026-12-20", was(100, REFUND_FLEXIBLE, "2026-12-20")),
+        room(100, REFUND_NON_REFUNDABLE, null, was(100, REFUND_FLEXIBLE, "2026-12-20")),
+      ]),
+    ).toMatchObject({ termsChanged: true, label: REFUND_NON_REFUNDABLE });
+  });
+
+  it("does not report a date on a rate that was non-refundable all along", () => {
+    expect(
+      recheckChanges([
+        room(100, REFUND_NON_REFUNDABLE, null, was(100, REFUND_NON_REFUNDABLE, "2026-11-01")),
+      ]),
+    ).toMatchObject({ termsChanged: false });
   });
 });
 

@@ -7,12 +7,14 @@ import {
   Form,
   Badge,
   Spinner,
+  
 } from "react-bootstrap";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import Select from "react-select";
 import axiosInstance from "../../components/AxiosInstance";
 import AgentBalanceDisplay from "../../components/AgentBalanceDisplay";
+import { isSupplierLogin, SUPPLIER_CART_ID } from "../../utils/supplierBookingAccess";
 import {
   FaSearch,
   FaGlobe,
@@ -38,6 +40,9 @@ export default function MakeUrOwnPackage() {
     { id: Date.now(), selectedDestination: null, nights: 1 }
   ]);
   const [travelDate, setTravelDate] = useState("");
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
   const [agent, setAgent] = useState("");
   const [adults, setAdults] = useState(1);
   const [children, setChildren] = useState(0);
@@ -177,7 +182,7 @@ export default function MakeUrOwnPackage() {
 
   useEffect(() => {
     countryList();
-    agentList();
+    if (!isSupplier) agentList();
   }, []);
 
   const addDestination = () => {
@@ -214,7 +219,7 @@ export default function MakeUrOwnPackage() {
       newErrors.travelDate = "Travel Date is required";
     }
 
-    if (!agent) {
+    if (!isSupplier && !agent) {
       newErrors.agent = "Agent is required";
     }
 
@@ -257,6 +262,8 @@ export default function MakeUrOwnPackage() {
     if (agent) {
       sessionStorage.setItem("makeYourOwnPackageAgentId", agent);
       localStorage.setItem("makeYourOwnPackageAgentId", agent);
+    } else if (isSupplier) {
+      sessionStorage.setItem("makeYourOwnPackageAgentId", SUPPLIER_CART_ID);
     }
 
     // Store travel date in sessionStorage for use in booking page
@@ -375,6 +382,7 @@ export default function MakeUrOwnPackage() {
                     </Form.Group>
                   </Col>
 
+                  {!isSupplier && (
                   <Col lg={3} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">
@@ -405,6 +413,7 @@ export default function MakeUrOwnPackage() {
                       <AgentBalanceDisplay agentId={agent} />
                     </Form.Group>
                   </Col>
+                  )}
 
                   <Col lg={3} md={6}>
                     <Form.Group>

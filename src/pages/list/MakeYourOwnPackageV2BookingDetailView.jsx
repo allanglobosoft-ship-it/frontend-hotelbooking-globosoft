@@ -41,9 +41,21 @@ import {
   FaPaperPlane,
   FaDownload,
   FaExclamationCircle,
+  // Package footer = Hotel (2026-12-03): History modal icons.
+  FaHistory,
+  FaPlusCircle,
+  FaCheckCircle,
+  FaSyncAlt,
+  FaTimesCircle,
+  FaUserAlt,
+  FaMapMarkerAlt,
+  FaNetworkWired,
+  FaCalendarAlt,
+  FaClock,
 } from "react-icons/fa";
 import { toast } from "react-hot-toast";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import Sidebar from "../../components/Sidebar";
 import TopBar from "../../components/TopBar";
 import { ADDON_SERVICES_CATALOG } from "../../components/AddOnServicesPanel";
@@ -82,6 +94,12 @@ const BTN_ACCENT = { ...BUTTON_STYLE, backgroundColor: "#7c3aed" }; // Booking R
 const BTN_NEUTRAL = { ...BUTTON_STYLE, backgroundColor: "#64748b" }; // View / Back / Notes
 const BTN_HISTORY = { ...BUTTON_STYLE, backgroundColor: "#334155" }; // Booking History
 
+// Package v2 detail AED (2026-12-04): prices on this page were labelled with a
+// hard-coded rupee sign ("₹ "), but the booking page (MakePkgBookingPageV2)
+// quotes and saves every price in AED. Only the label changes; no amount is
+// converted. Set back to "₹" to restore the old label.
+const PRICE_CURRENCY = "AED";
+
 const SECTION_HEADER = {
   backgroundColor: "#f0f0f0",
   padding: "7px 12px",
@@ -115,10 +133,69 @@ const card = {
   boxShadow: "0 1px 3px rgba(0,0,0,0.06)",
 };
 
+// Package footer = Hotel (2026-12-03): the footer's "Booking Date" now reads
+// like the Hotel page ("27 Nov 2026 15:13:42") instead of the browser's
+// locale format ("03/12/2026, 11:35:54"). Only the footer uses this helper.
+// Old version:
+// const formatDateTime = (dateStr) => {
+//   if (!dateStr) return "-";
+//   const d = new Date(dateStr);
+//   return isNaN(d.getTime()) ? String(dateStr) : d.toLocaleString();
+// };
 const formatDateTime = (dateStr) => {
   if (!dateStr) return "-";
   const d = new Date(dateStr);
-  return isNaN(d.getTime()) ? String(dateStr) : d.toLocaleString();
+  if (isNaN(d.getTime())) return String(dateStr);
+  const pad = (n) => String(n).padStart(2, "0");
+  const mon = d.toLocaleString("default", { month: "short" });
+  return `${pad(d.getDate())} ${mon} ${d.getFullYear()} ${pad(d.getHours())}:${pad(
+    d.getMinutes(),
+  )}:${pad(d.getSeconds())}`;
+};
+
+// Package footer = Hotel (2026-12-03): sub-booking types offered by
+// "ADD NEW ITEM", the same list as the Cab detail view. Each launches its own
+// existing create flow with ?parentBookingCode set, so the backend gives the
+// child the code "{package code}/{n}".
+const ADD_NEW_ITEM_TYPES = [
+  { key: "HOTEL", label: "Hotel Booking", route: "/new-booking/hotel" },
+  { key: "HOTEL_24HR", label: "24 Hour Check-In", route: "/new-booking/hotel-24hr" },
+  { key: "LONG_STAY", label: "Long Stay Booking", route: "/new-booking/long-stay" },
+  { key: "DAY_STAY", label: "Day Stay Check-In", route: "/new-booking/day-stay" },
+  { key: "GOV_EMPLOYEE", label: "Government Employee", route: "/new-booking/gov-employee" },
+  { key: "STUDENT", label: "Student Booking", route: "/new-booking/student" },
+  { key: "SENIOR_CITIZEN", label: "Senior Citizen Booking", route: "/new-booking/senior-citizen" },
+  { key: "PACKAGE", label: "Package Booking", route: "/new-booking/package-search" },
+];
+
+// Package footer = Hotel (2026-12-03): colour + icon per History action, and
+// date / time helpers for the History modal (ported from the Cab view).
+const HISTORY_ACTION_META = {
+  "Booking Created": { bg: "#e6f4ea", fg: "#1e7e34", icon: FaPlusCircle },
+  "Booking Confirmed": { bg: "#e7f1ff", fg: "#1d4ed8", icon: FaCheckCircle },
+  "Booking Reconfirmed": { bg: "#e0f2f1", fg: "#0d9488", icon: FaSyncAlt },
+  "Booking Cancelled": { bg: "#fdecea", fg: "#c0392b", icon: FaTimesCircle },
+};
+const HISTORY_ACTION_FALLBACK = { bg: "#f1f5f9", fg: "#475569", icon: FaHistory };
+
+const parseHistoryDate = (v) => {
+  if (!v) return null;
+  const d = new Date(String(v).replace(" ", "T"));
+  return isNaN(d.getTime()) ? null : d;
+};
+const formatHistoryDate = (v) => {
+  const d = parseHistoryDate(v);
+  if (!d) return "-";
+  return d.toLocaleDateString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  });
+};
+const formatHistoryTime = (v) => {
+  const d = parseHistoryDate(v);
+  if (!d) return "-";
+  return d.toLocaleTimeString("en-GB", { hour12: false });
 };
 
 // Per-part status colouring — same logic as the hotel detail view, so the
@@ -213,6 +290,38 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
 
   // Resend Mail to Agent
   const [resendingMail, setResendingMail] = useState(false);
+  // Package resend popup (2026-12-03): the button opens a confirmation popup
+  // and the mail goes only after "Send Mail".
+  // Package resend voucher (2026-12-03): that popup is now the same document
+  // preview popup the PROFORMA VOUCHER / VOUCHER buttons open (Globosoft
+  // voucher, email box + Send Mail, Download, Close). pdfResendMode makes its
+  // Send Mail resend the booking mail to the agent instead of mailing a link.
+  // (Replaced: the separate Hotel-style resend popup showing the old plain
+  // voucher — see package-resend-popup.patch.)
+  const [pdfResendMode, setPdfResendMode] = useState(false);
+  const [resendMailPreparing, setResendMailPreparing] = useState(false);
+
+  // Package footer = Hotel (2026-12-03): state for the footer's new actions.
+  // Which document the PDF preview shows (Voucher / Proforma Voucher /
+  // Proforma Invoice / Invoice); the History modal; the Add New Item picker.
+  const [pdfDoc, setPdfDoc] = useState({ type: "VOUCHER", label: "Voucher" });
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [showAddItemModal, setShowAddItemModal] = useState(false);
+  const [selectedAddItemType, setSelectedAddItemType] = useState(
+    ADD_NEW_ITEM_TYPES[0].key,
+  );
+
+  // Package footer = Hotel (2026-12-03): the same agent-role gate as the
+  // Hotel page — Confirmation No., Booking Remark and Notes are hidden from
+  // Agent logins there. currentActiveRole isn't set for single-role logins,
+  // so fall back to userRole. Visibility only; no API behaviour changes.
+  const activeRole = String(sessionStorage.getItem("currentActiveRole") || "")
+    .trim()
+    .toUpperCase();
+  const storedRoles = String(sessionStorage.getItem("userRole") || "").toUpperCase();
+  const isAgentRole = activeRole
+    ? activeRole === "AGENT"
+    : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
 
   const fetchDetail = async () => {
     if (!bookingId) {
@@ -242,11 +351,20 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
   // ── Cancel ─────────────────────────────────────────────────────────
   const doCancel = async () => {
     if (!bookingId) return;
+    // Cancel reason mandatory (2026-12-03): same as the Hotel page. The button
+    // is already disabled without a reason; this guards any other way to submit.
+    const reason = (cancelReason || "").trim();
+    if (!reason) {
+      toast.error("Please enter a cancellation reason.");
+      return;
+    }
     setCancelling(true);
     try {
       await axiosInstance.delete(
         `/api/makeYourOwnPackageV2/booking/${bookingId}`,
-        { params: { reason: cancelReason || "" } },
+        // Cancel reason mandatory (2026-12-03) — was optional:
+        // { params: { reason: cancelReason || "" } },
+        { params: { reason } },
       );
       toast.success("Booking cancelled");
       setShowCancel(false);
@@ -261,8 +379,14 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
   };
 
   // ── Voucher / PDF ──────────────────────────────────────────────────
-  const onVoucher = async () => {
+  // Package footer = Hotel (2026-12-03): one opener for every document the
+  // footer offers. The backend gateway already serves VOUCHER, INVOICE,
+  // PROFORMA_VOUCHER and PROFORMA_INVOICE; the page used to ask for VOUCHER
+  // only. Voucher behaviour is unchanged (onVoucher below).
+  const openDocument = async (type, label) => {
     if (!bookingId) return;
+    setPdfDoc({ type, label });
+    setPdfResendMode(false); // Package resend voucher (2026-12-03)
     setEmail("");
     setEmailError("");
     setPdfUrl("");
@@ -270,31 +394,65 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
     setLoadingPdf(true);
     try {
       const res = await axiosInstance.get(
-        `/api/make-your-own-package-v2/${bookingId}/pdf?type=VOUCHER`,
+        `/api/make-your-own-package-v2/${bookingId}/pdf?type=${type}`,
       );
       if (res.data?.status === "SUCCESS" && res.data?.pdfUrl) {
         setPdfUrl(res.data.pdfUrl);
       } else {
-        toast.error(res.data?.message || "Failed to generate voucher");
+        toast.error(res.data?.message || `Failed to generate ${label.toLowerCase()}`);
         setShowPdfModal(false);
       }
     } catch (e) {
-      console.error("voucher error", e);
-      toast.error("Failed to generate voucher");
+      console.error(`${type} error`, e);
+      toast.error(`Failed to generate ${label.toLowerCase()}`);
       setShowPdfModal(false);
     } finally {
       setLoadingPdf(false);
     }
   };
+  const onVoucher = () => openDocument("VOUCHER", "Voucher");
+  // Old version (Voucher only):
+  // const onVoucher = async () => {
+  //   if (!bookingId) return;
+  //   setEmail("");
+  //   setEmailError("");
+  //   setPdfUrl("");
+  //   setShowPdfModal(true);
+  //   setLoadingPdf(true);
+  //   try {
+  //     const res = await axiosInstance.get(
+  //       `/api/make-your-own-package-v2/${bookingId}/pdf?type=VOUCHER`,
+  //     );
+  //     if (res.data?.status === "SUCCESS" && res.data?.pdfUrl) {
+  //       setPdfUrl(res.data.pdfUrl);
+  //     } else {
+  //       toast.error(res.data?.message || "Failed to generate voucher");
+  //       setShowPdfModal(false);
+  //     }
+  //   } catch (e) {
+  //     console.error("voucher error", e);
+  //     toast.error("Failed to generate voucher");
+  //     setShowPdfModal(false);
+  //   } finally {
+  //     setLoadingPdf(false);
+  //   }
+  // };
 
   const closePdfModal = () => {
     setShowPdfModal(false);
     setPdfUrl("");
     setEmail("");
     setEmailError("");
+    setPdfResendMode(false); // Package resend voucher (2026-12-03)
   };
 
   const handleSendMail = async () => {
+    // Package resend voucher (2026-12-03): opened from RESEND MAIL TO AGENT,
+    // Send Mail resends the booking mail to the agent.
+    if (pdfResendMode) {
+      submitResendMail();
+      return;
+    }
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       setEmailError("Enter a valid email address");
       return;
@@ -308,10 +466,13 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
           email,
           pdfUrl,
           bookingId,
+          // Package email = previewed doc (2026-12-03): which document to mail.
+          docType: pdfDoc.type,
         },
       );
       if (res.data?.status === "SUCCESS") {
-        toast.success("Voucher emailed to " + email);
+        // Package email = previewed doc (2026-12-03) — was: "Voucher emailed to "
+        toast.success(`${pdfDoc.label} emailed to ${email}`);
         setEmail("");
       } else {
         toast.error(res.data?.message || "Failed to send email");
@@ -350,10 +511,76 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
     ? "Cancelled"
     : String(details?.bookingStatus || "Confirmed").trim();
 
+  // Package footer = Hotel (2026-12-03): booking events for the HISTORY
+  // modal, built from the loaded detail (no extra API call), as on the Cab
+  // page. Only events with a real timestamp are listed, never made up. The
+  // package detail carries only bookingDate today; the reconfirm / cancel
+  // rows appear by themselves if the backend later sends those times.
+  const bookingHistory = (() => {
+    if (!details) return [];
+    const events = [];
+    if (details.bookingDate) {
+      events.push({
+        action: "Booking Created",
+        at: details.bookingDate,
+        by: details.createdBy || details.agentName || "-",
+        location: details.bookingLocation,
+        ip: details.ipAddress,
+      });
+    }
+    if (details.reconfirmedDate) {
+      events.push({
+        action: "Booking Reconfirmed",
+        at: details.reconfirmedDate,
+        by: details.reconfirmedBy || "-",
+      });
+    }
+    const cancelledAt = details.cancelledAt || details.cancelledDate;
+    if (isCancelled && cancelledAt) {
+      events.push({
+        action: "Booking Cancelled",
+        at: cancelledAt,
+        by: details.cancelledBy || "-",
+      });
+    }
+    return events.sort((a, b) => {
+      const da = parseHistoryDate(a.at)?.getTime() ?? 0;
+      const db = parseHistoryDate(b.at)?.getTime() ?? 0;
+      return da - db;
+    });
+  })();
+
+  // Package footer = Hotel (2026-12-03): ADD NEW ITEM, as on the Cab page —
+  // pick a booking type, then its own create flow opens with
+  // ?parentBookingCode set to this package's code.
+  const addItemParentCode = () => details?.bookingCode || "";
+
+  const openAddItemModal = () => {
+    if (!addItemParentCode()) {
+      toast.error("Cannot add new item — booking code missing");
+      return;
+    }
+    setSelectedAddItemType(ADD_NEW_ITEM_TYPES[0].key);
+    setShowAddItemModal(true);
+  };
+
+  const submitAddItem = () => {
+    const chosen = ADD_NEW_ITEM_TYPES.find((t) => t.key === selectedAddItemType);
+    const parent = addItemParentCode();
+    if (!chosen || !parent) {
+      toast.error("Cannot add new item — booking code missing");
+      return;
+    }
+    setShowAddItemModal(false);
+    navigate(`${chosen.route}?parentBookingCode=${encodeURIComponent(parent)}`);
+  };
+
   // ── Reconfirm ──────────────────────────────────────────────────────
   const openConfirmModal = () => setShowConfirmModal(true);
 
   const confirmBooking = async () => {
+    // Supplier logins may not confirm a booking.
+    if (blockSupplierBooking()) return;
     if (!bookingId) return;
     try {
       setConfirmingBooking(true);
@@ -529,19 +756,112 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
   };
 
   // ── Resend Mail to Agent ───────────────────────────────────────────
-  const resendMailToAgent = async () => {
+  // Package resend popup (2026-12-03): the button used to send at once.
+  // Old version, kept for reference:
+  // const resendMailToAgent = async () => {
+  //   try {
+  //     setResendingMail(true);
+  //     await axiosInstance.post(
+  //       `/api/makeYourOwnPackageV2/booking/${bookingId}/resend-mail`,
+  //     );
+  //     toast.success("Mail resent to agent successfully!");
+  //   } catch (error) {
+  //     toast.error(
+  //       error.response?.data?.message ||
+  //         "Failed to resend mail to agent. Please try again.",
+  //     );
+  //   } finally {
+  //     setResendingMail(false);
+  //   }
+  // };
+
+  /**
+   * Package resend voucher (2026-12-03): RESEND MAIL TO AGENT opens the same
+   * document preview popup as the PROFORMA VOUCHER / VOUCHER buttons, showing
+   * the Globosoft voucher the mail attaches — the Proforma Voucher until the
+   * booking is reconfirmed, then the Voucher (the Hotel page's rule; a
+   * cancelled booking also uses the Voucher). Two calls fill it:
+   *   1) /make-your-own-package-v2/{id}/pdf?type=… — the voucher, in the iframe.
+   *   2) /api/agent/{agentId} — the agent's email, pre-filled and editable.
+   * The mail goes only after Send Mail (submitResendMail).
+   * (Replaced: a separate popup showing the old plain voucher from
+   * /booking/{id}/voucher — see package-resend-popup.patch.)
+   */
+  const resendDoc =
+    isCancelled || showsFinalDocs
+      ? { type: "VOUCHER", label: "Voucher" }
+      : { type: "PROFORMA_VOUCHER", label: "Proforma Voucher" };
+
+  const openResendMailModal = async () => {
+    if (!bookingId) return;
+    const doc = resendDoc;
+    setPdfDoc(doc);
+    setPdfResendMode(true);
+    setEmail("");
+    setEmailError("");
+    setPdfUrl("");
+    setShowPdfModal(true);
+    setLoadingPdf(true);
+    setResendMailPreparing(true);
     try {
+      const agentId = details?.agentId
+        ? Number(String(details.agentId).trim())
+        : null;
+      const [docRes, agentRes] = await Promise.all([
+        axiosInstance
+          .get(`/api/make-your-own-package-v2/${bookingId}/pdf?type=${doc.type}`)
+          .catch(() => null),
+        agentId
+          ? axiosInstance.get(`/api/agent/${agentId}`).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (docRes?.data?.status === "SUCCESS" && docRes.data.pdfUrl) {
+        setPdfUrl(docRes.data.pdfUrl);
+      } else {
+        toast.error(docRes?.data?.message || `Failed to generate ${doc.label.toLowerCase()}`);
+      }
+      const a = agentRes?.data || {};
+      setEmail(a.personalEmail || a.financeManagerEmail || a.gmEmail || "");
+    } finally {
+      setLoadingPdf(false);
+      setResendMailPreparing(false);
+    }
+  };
+
+  const submitResendMail = async () => {
+    const to = (email || "").trim();
+    if (!to) {
+      setEmailError("Recipient email is required");
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+      setEmailError("Enter a valid email address");
+      return;
+    }
+    setEmailError("");
+    try {
+      setSendingMail(true);
       setResendingMail(true);
-      await axiosInstance.post(
+      const response = await axiosInstance.post(
         `/api/makeYourOwnPackageV2/booking/${bookingId}/resend-mail`,
+        null,
+        { params: { email: to, docType: pdfDoc.type } },
       );
-      toast.success("Mail resent to agent successfully!");
+      if (response.data && response.data.success !== false) {
+        toast.success(
+          response.data?.message || "Mail resent to agent successfully!",
+        );
+        closePdfModal();
+      } else {
+        toast.error(response.data?.message || "Failed to resend mail.");
+      }
     } catch (error) {
       toast.error(
         error.response?.data?.message ||
           "Failed to resend mail to agent. Please try again.",
       );
     } finally {
+      setSendingMail(false);
       setResendingMail(false);
     }
   };
@@ -696,13 +1016,13 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
                         />
                         <InfoRow
                           label="Selling Price"
-                          value={`₹ ${Number(
+                          value={`${PRICE_CURRENCY} ${Number(
                             details.sellingPrice || 0,
                           ).toLocaleString()}`}
                         />
                         <InfoRow
                           label="Total Price"
-                          value={`₹ ${Number(
+                          value={`${PRICE_CURRENCY} ${Number(
                             details.totalPrice || 0,
                           ).toLocaleString()}`}
                         />
@@ -744,7 +1064,7 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
                                 {h.noOfAdults || 0}A / {h.noOfChildren || 0}C
                               </td>
                               <td>
-                                ₹ {Number(h.totalRate || 0).toLocaleString()}
+                                {PRICE_CURRENCY} {Number(h.totalRate || 0).toLocaleString()}
                               </td>
                             </tr>
                           ))}
@@ -793,7 +1113,7 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
                                 {c.noOfAdult || 0}A / {c.noOfChild || 0}C
                               </td>
                               <td>
-                                ₹ {Number(c.totalRate || 0).toLocaleString()}
+                                {PRICE_CURRENCY} {Number(c.totalRate || 0).toLocaleString()}
                               </td>
                             </tr>
                           ))}
@@ -832,7 +1152,7 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
                                 {a.noOfAdult || 0}A / {a.noOfChild || 0}C
                               </td>
                               <td>
-                                ₹ {Number(a.totalRate || 0).toLocaleString()}
+                                {PRICE_CURRENCY} {Number(a.totalRate || 0).toLocaleString()}
                               </td>
                             </tr>
                           ))}
@@ -1000,11 +1320,266 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
                   )}
 
                 {/* ── Action Buttons ──────────────────────────────────
-                    All booking-level actions live here, styled with the
-                    hotel-view BUTTON_STYLE bar. PROFORMA / FINAL doc PDFs
-                    are intentionally omitted — the v2 backend exposes only
-                    a single Voucher PDF endpoint, so the Voucher button is
-                    the only PDF action. */}
+                    Package footer = Hotel (2026-12-03): rebuilt to match the
+                    Hotel booking page footer (BookingDetailedView.jsx) — same
+                    buttons, order, colours and agent-role visibility:
+                      live:      ADD NEW ITEM · CANCEL · RECONFIRM ·
+                                 PROFORMA VOUCHER · PROFORMA INVOICE (or
+                                 VOUCHER · INVOICE once reconfirmed) ·
+                                 ADD AGENT REFERENCE · CONFIRMATION NO. ·
+                                 RESEND MAIL TO AGENT · BOOKING REMARK ·
+                                 NOTES · HISTORY
+                      cancelled: PROFORMA VOUCHER · PROFORMA INVOICE (or
+                                 INVOICE if it was reconfirmed) · ADD AGENT
+                                 REFERENCE · CONFIRMATION NO. · RESEND MAIL ·
+                                 BOOKING REMARK · NOTES · HISTORY
+                    Each button keeps this page's own handler (cancel, reconfirm,
+                    agent reference, confirmation no., resend mail, remark, notes
+                    page). The old footer is commented out below. */}
+                {isCancelled && (
+                  <div
+                    style={{
+                      marginBottom: "10px",
+                      display: "flex",
+                      gap: "8px",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    {showsFinalDocs ? (
+                      <button
+                        style={BTN_INFO}
+                        onClick={() => openDocument("INVOICE", "Invoice")}
+                      >
+                        INVOICE
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          style={BTN_INFO}
+                          onClick={() =>
+                            openDocument("PROFORMA_VOUCHER", "Proforma Voucher")
+                          }
+                        >
+                          PROFORMA VOUCHER
+                        </button>
+                        <button
+                          style={BTN_INFO}
+                          onClick={() =>
+                            openDocument("PROFORMA_INVOICE", "Proforma Invoice")
+                          }
+                        >
+                          PROFORMA INVOICE
+                        </button>
+                      </>
+                    )}
+
+                    <button
+                      style={BTN_SKY}
+                      onClick={() => {
+                        if (!isConfirmedOrLater) {
+                          toast.error(
+                            "Agent Reference can only be added once the booking is Confirmed or ReConfirmed.",
+                          );
+                          return;
+                        }
+                        openConfirmStatusModal();
+                      }}
+                    >
+                      ADD AGENT REFERENCE
+                    </button>
+
+                    {!isAgentRole && (
+                      <button
+                        style={BTN_INDIGO}
+                        onClick={() => {
+                          if (!isConfirmedOrLater) {
+                            toast.error(
+                              "Confirmation Number can only be added once the booking is Confirmed or ReConfirmed.",
+                            );
+                            return;
+                          }
+                          openConfirmationNoModal();
+                        }}
+                      >
+                        CONFIRMATION NO.
+                      </button>
+                    )}
+
+                    {/* Package resend popup (2026-12-03): opens the Hotel-style
+                        confirmation popup — was onClick={resendMailToAgent}. */}
+                    <button
+                      style={BTN_ORANGE}
+                      onClick={openResendMailModal}
+                      disabled={resendingMail || resendMailPreparing}
+                    >
+                      {resendingMail
+                        ? "SENDING..."
+                        : resendMailPreparing
+                        ? "LOADING..."
+                        : "RESEND MAIL TO AGENT"}
+                    </button>
+
+                    {!isAgentRole && (
+                      <button style={BTN_ACCENT} onClick={openRemarkModal}>
+                        BOOKING REMARK
+                      </button>
+                    )}
+
+                    {!isAgentRole && (
+                      <button
+                        style={BTN_NEUTRAL}
+                        onClick={() =>
+                          navigate(
+                            `/booking-details/make-your-own-package-v2/${bookingId}/notes`,
+                          )
+                        }
+                      >
+                        NOTES
+                      </button>
+                    )}
+
+                    <button
+                      style={BTN_HISTORY}
+                      onClick={() => setShowHistoryModal(true)}
+                    >
+                      HISTORY
+                    </button>
+                  </div>
+                )}
+                {!isCancelled && (
+                  <div
+                    style={{
+                      marginBottom: "10px",
+                      display: "flex",
+                      gap: "8px",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <button style={BTN_PRIMARY} onClick={openAddItemModal}>
+                      ADD NEW ITEM
+                    </button>
+
+                    <button
+                      style={BTN_DANGER}
+                      onClick={() => setShowCancel(true)}
+                      title="Cancel booking"
+                    >
+                      CANCEL
+                    </button>
+
+                    {!showsFinalDocs && (
+                      <button style={BTN_TEAL} onClick={openConfirmModal}>
+                        RECONFIRM
+                      </button>
+                    )}
+
+                    {!showsFinalDocs ? (
+                      <>
+                        <button
+                          style={BTN_INFO}
+                          onClick={() =>
+                            openDocument("PROFORMA_VOUCHER", "Proforma Voucher")
+                          }
+                        >
+                          PROFORMA VOUCHER
+                        </button>
+                        <button
+                          style={BTN_INFO}
+                          onClick={() =>
+                            openDocument("PROFORMA_INVOICE", "Proforma Invoice")
+                          }
+                        >
+                          PROFORMA INVOICE
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button style={BTN_INFO} onClick={onVoucher}>
+                          VOUCHER
+                        </button>
+                        <button
+                          style={BTN_INFO}
+                          onClick={() => openDocument("INVOICE", "Invoice")}
+                        >
+                          INVOICE
+                        </button>
+                      </>
+                    )}
+
+                    <button
+                      style={BTN_SKY}
+                      onClick={() => {
+                        if (!isConfirmedOrLater) {
+                          toast.error(
+                            "Agent Reference can only be added once the booking is Confirmed or ReConfirmed.",
+                          );
+                          return;
+                        }
+                        openConfirmStatusModal();
+                      }}
+                    >
+                      ADD AGENT REFERENCE
+                    </button>
+
+                    {!isAgentRole && (
+                      <button
+                        style={BTN_INDIGO}
+                        onClick={() => {
+                          if (!isConfirmedOrLater) {
+                            toast.error(
+                              "Confirmation Number can only be added once the booking is Confirmed or ReConfirmed.",
+                            );
+                            return;
+                          }
+                          openConfirmationNoModal();
+                        }}
+                      >
+                        CONFIRMATION NO.
+                      </button>
+                    )}
+
+                    {/* Package resend popup (2026-12-03): opens the Hotel-style
+                        confirmation popup — was onClick={resendMailToAgent}. */}
+                    <button
+                      style={BTN_ORANGE}
+                      onClick={openResendMailModal}
+                      disabled={resendingMail || resendMailPreparing}
+                    >
+                      {resendingMail
+                        ? "SENDING..."
+                        : resendMailPreparing
+                        ? "LOADING..."
+                        : "RESEND MAIL TO AGENT"}
+                    </button>
+
+                    {!isAgentRole && (
+                      <button style={BTN_ACCENT} onClick={openRemarkModal}>
+                        BOOKING REMARK
+                      </button>
+                    )}
+
+                    {!isAgentRole && (
+                      <button
+                        style={BTN_NEUTRAL}
+                        onClick={() =>
+                          navigate(
+                            `/booking-details/make-your-own-package-v2/${bookingId}/notes`,
+                          )
+                        }
+                      >
+                        NOTES
+                      </button>
+                    )}
+
+                    <button
+                      style={BTN_HISTORY}
+                      onClick={() => setShowHistoryModal(true)}
+                    >
+                      HISTORY
+                    </button>
+                  </div>
+                )}
+                {/* Package footer = Hotel (2026-12-03) — old footer, kept for reference:
                 <div
                   style={{
                     marginBottom: "10px",
@@ -1090,6 +1665,7 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
                     NOTES
                   </button>
                 </div>
+                */}
 
                 {/* ── Booking Date footer ───────────────────────────── */}
                 <div
@@ -1549,19 +2125,26 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
             <div className="text-muted small mb-3">
               <strong>Booking Code:</strong> {details?.bookingCode || "N/A"}
             </div>
+            {/* Cancel reason mandatory (2026-12-03) — was:
+                <span className="text-muted">(optional)</span> */}
             <Form.Group controlId="cancellationReason">
               <Form.Label className="fw-semibold">
                 Cancellation Reason{" "}
-                <span className="text-muted">(optional)</span>
+                <span className="text-danger">*</span>
               </Form.Label>
               <Form.Control
                 as="textarea"
                 rows={3}
-                placeholder="Add a reason for cancellation (optional)"
+                placeholder="Add a reason for cancellation"
                 value={cancelReason}
                 onChange={(e) => setCancelReason(e.target.value)}
                 disabled={cancelling}
+                isInvalid={!cancelReason.trim()}
+                required
               />
+              <Form.Control.Feedback type="invalid">
+                Cancellation reason is required.
+              </Form.Control.Feedback>
             </Form.Group>
           </div>
         </Modal.Body>
@@ -1578,7 +2161,12 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
           >
             No
           </Button>
-          <Button variant="danger" onClick={doCancel} disabled={cancelling}>
+          <Button
+            variant="danger"
+            onClick={doCancel}
+            // Cancel reason mandatory (2026-12-03) — was: disabled={cancelling}
+            disabled={cancelling || !cancelReason.trim()}
+          >
             {cancelling ? (
               <>
                 <Spinner animation="border" size="sm" className="me-2" />
@@ -1591,6 +2179,262 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
         </Modal.Footer>
       </Modal>
 
+      {/* ── Booking History Modal ───────────────────────────────────────
+          Package footer = Hotel (2026-12-03): read-only timeline built from
+          the loaded detail (no extra API call), ported from the Cab view.
+          Only events with a recorded timestamp are listed. */}
+      <Modal
+        show={showHistoryModal}
+        onHide={() => setShowHistoryModal(false)}
+        centered
+        size="xl"
+        scrollable
+      >
+        <Modal.Header closeButton>
+          <Modal.Title
+            style={{
+              fontSize: "1.05rem",
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+            }}
+          >
+            <FaHistory size={16} />
+            <span>
+              Booking History
+              {details?.bookingCode && (
+                <span style={{ opacity: 0.85, fontWeight: 500 }}>
+                  {` — ${details.bookingCode}`}
+                </span>
+              )}
+            </span>
+          </Modal.Title>
+        </Modal.Header>
+        <Modal.Body
+          style={{ backgroundColor: "#f8fafc", padding: "1.25rem 1.5rem" }}
+        >
+          {bookingHistory.length === 0 ? (
+            <div className="text-muted text-center py-4">
+              <FaHistory size={26} style={{ opacity: 0.25, marginBottom: 8 }} />
+              <div>No history available for this booking.</div>
+            </div>
+          ) : (
+            <div
+              style={{
+                borderRadius: 10,
+                border: "1px solid #e2e8f0",
+                boxShadow: "0 1px 3px rgba(15, 23, 42, 0.06)",
+                backgroundColor: "#fff",
+                overflow: "hidden",
+              }}
+            >
+              <table
+                style={{
+                  width: "100%",
+                  tableLayout: "fixed",
+                  borderCollapse: "collapse",
+                  fontSize: "0.82rem",
+                  marginBottom: 0,
+                }}
+              >
+                <thead>
+                  <tr style={{ backgroundColor: "#f1f5f9" }}>
+                    {[
+                      { label: "S/N", width: "5%" },
+                      { label: "Action", width: "17%" },
+                      { label: "Performed By", icon: FaUserAlt, width: "13%" },
+                      { label: "Location", icon: FaMapMarkerAlt, width: "30%" },
+                      { label: "IP Address", icon: FaNetworkWired, width: "14%" },
+                      { label: "Date", icon: FaCalendarAlt, width: "11%" },
+                      { label: "Time", icon: FaClock, width: "10%" },
+                    ].map((col) => (
+                      <th
+                        key={col.label}
+                        style={{
+                          width: col.width,
+                          padding: "10px 14px",
+                          textAlign: "left",
+                          textTransform: "uppercase",
+                          letterSpacing: "0.03em",
+                          fontSize: "0.72rem",
+                          fontWeight: 700,
+                          color: "#475569",
+                          borderBottom: "1px solid #e2e8f0",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {col.icon ? (
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                            }}
+                          >
+                            <col.icon size={11} style={{ opacity: 0.7 }} />
+                            {col.label}
+                          </span>
+                        ) : (
+                          col.label
+                        )}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {bookingHistory.map((ev, idx) => {
+                    const meta =
+                      HISTORY_ACTION_META[ev.action] || HISTORY_ACTION_FALLBACK;
+                    const ActionIcon = meta.icon;
+                    const cell = {
+                      padding: "10px 14px",
+                      borderBottom: "1px solid #eef2f6",
+                    };
+                    return (
+                      <tr
+                        key={`${ev.action}-${idx}`}
+                        style={{
+                          backgroundColor: idx % 2 === 1 ? "#f8fafc" : "#fff",
+                        }}
+                      >
+                        <td style={{ ...cell, color: "#64748b" }}>{idx + 1}</td>
+                        <td style={cell}>
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              padding: "3px 10px",
+                              borderRadius: 999,
+                              backgroundColor: meta.bg,
+                              color: meta.fg,
+                              fontWeight: 600,
+                              fontSize: "0.76rem",
+                            }}
+                          >
+                            <ActionIcon size={10} style={{ flexShrink: 0 }} />
+                            {ev.action}
+                          </span>
+                        </td>
+                        <td style={{ ...cell, wordBreak: "break-word" }}>
+                          {ev.by || "-"}
+                        </td>
+                        <td style={{ ...cell, wordBreak: "break-word" }}>
+                          {ev.location ? (
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "flex-start",
+                                gap: 6,
+                              }}
+                            >
+                              <FaMapMarkerAlt
+                                size={11}
+                                style={{
+                                  color: "#c0392b",
+                                  marginTop: 2,
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span>{ev.location}</span>
+                            </span>
+                          ) : (
+                            "-"
+                          )}
+                        </td>
+                        <td style={cell}>
+                          {ev.ip ? (
+                            <span
+                              style={{
+                                fontFamily: "'Consolas', 'Courier New', monospace",
+                                backgroundColor: "#f1f5f9",
+                                color: "#334155",
+                                padding: "2px 8px",
+                                borderRadius: 4,
+                                fontSize: "0.76rem",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {ev.ip}
+                            </span>
+                          ) : (
+                            "-"
+                          )}
+                        </td>
+                        <td style={cell}>{formatHistoryDate(ev.at)}</td>
+                        <td style={cell}>{formatHistoryTime(ev.at)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Modal.Body>
+        <Modal.Footer style={{ backgroundColor: "#fff" }}>
+          <Button
+            variant="secondary"
+            onClick={() => setShowHistoryModal(false)}
+            style={{
+              borderRadius: 6,
+              padding: "6px 20px",
+              fontWeight: 600,
+              fontSize: "0.85rem",
+            }}
+          >
+            Close
+          </Button>
+        </Modal.Footer>
+      </Modal>
+
+      {/* ── Add New Item picker ──────────────────────────────────────────
+          Package footer = Hotel (2026-12-03): lists every sub-booking type;
+          the chosen type's create flow opens with ?parentBookingCode set so
+          the backend chains the child code under this package. */}
+      <Modal
+        show={showAddItemModal}
+        onHide={() => setShowAddItemModal(false)}
+        centered
+      >
+        <Modal.Header closeButton>
+          <Modal.Title style={{ fontSize: "1.05rem" }}>Add New Item</Modal.Title>
+        </Modal.Header>
+        <Modal.Body>
+          <div style={{ marginBottom: "10px", color: "#555" }}>
+            Select a booking type to add as a sub-booking of{" "}
+            <strong>{addItemParentCode()}</strong>.
+          </div>
+          <Form>
+            {ADD_NEW_ITEM_TYPES.map((t) => (
+              <Form.Check
+                key={t.key}
+                type="radio"
+                name="addNewItemType"
+                id={`add-item-${t.key}`}
+                label={t.label}
+                value={t.key}
+                checked={selectedAddItemType === t.key}
+                onChange={() => setSelectedAddItemType(t.key)}
+                style={{ marginBottom: "6px" }}
+              />
+            ))}
+          </Form>
+        </Modal.Body>
+        <Modal.Footer>
+          <Button variant="secondary" onClick={() => setShowAddItemModal(false)}>
+            Cancel
+          </Button>
+          <Button variant="danger" onClick={submitAddItem}>
+            Continue
+          </Button>
+        </Modal.Footer>
+      </Modal>
+
+      {/* Package resend voucher (2026-12-03): the separate Hotel-style "Resend
+          Package Booking Voucher to Agent" popup (old plain voucher, Agent
+          Email field, Cancel / Send) was removed here — RESEND MAIL TO AGENT now
+          opens the preview popup below in resend mode. The old popup is in
+          package-resend-popup.patch. */}
       {/* Voucher / PDF preview modal — iframe + send-email */}
       <Modal
         show={showPdfModal}
@@ -1602,7 +2446,8 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
       >
         <Modal.Header closeButton>
           <Modal.Title style={{ fontSize: "1rem", fontWeight: 700 }}>
-            Voucher
+            {/* Package footer = Hotel (2026-12-03): names the document shown — was "Voucher". */}
+            {pdfDoc.label}
             {details?.bookingCode ? ` — ${details.bookingCode}` : ""}
           </Modal.Title>
         </Modal.Header>
@@ -1610,13 +2455,13 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
           {loadingPdf ? (
             <div className="h-100 d-flex flex-column align-items-center justify-content-center">
               <Spinner animation="border" style={{ color: "#c0392b" }} />
-              <p className="mt-2 text-muted">Generating Voucher…</p>
+              <p className="mt-2 text-muted">Generating {pdfDoc.label}…</p>
             </div>
           ) : pdfUrl ? (
             <iframe
               key={pdfUrl}
               src={`${pdfUrl}#toolbar=0`}
-              title="Voucher PDF"
+              title={`${pdfDoc.label} PDF`}
               style={{
                 width: "100%",
                 height: "100%",
@@ -1632,6 +2477,11 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
         </Modal.Body>
         <div className="p-3 border-top bg-light">
           <Row className="g-2 align-items-center">
+            {/* Package email = previewed doc (2026-12-03): the email box is
+                offered for every document again — handleSendMail now sends
+                pdfDoc.type, so the backend mails the document on screen. (It
+                was briefly Voucher-only under "Package footer = Hotel", when
+                the endpoint could only mail the Voucher.) */}
             <Col md={8}>
               <InputGroup>
                 <InputGroup.Text>
@@ -1646,6 +2496,9 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
                     if (emailError) setEmailError("");
                   }}
                   isInvalid={!!emailError}
+                  // Package resend voucher (2026-12-03): locked while the
+                  // agent's email is being filled in, so typing isn't overwritten.
+                  disabled={pdfResendMode && loadingPdf}
                 />
                 <Button
                   variant="primary"
@@ -1666,6 +2519,13 @@ export default function MakeYourOwnPackageV2BookingDetailView() {
               </InputGroup>
               {emailError && (
                 <div className="text-danger small mt-1">{emailError}</div>
+              )}
+              {/* Package resend voucher (2026-12-03): the booking mail leaves
+                  the voucher out for a cancelled booking, so say so. */}
+              {pdfResendMode && isCancelled && (
+                <div className="text-muted small mt-1">
+                  This booking is cancelled, so the mail is sent without the voucher attachment.
+                </div>
               )}
             </Col>
             <Col md={4} className="text-end">

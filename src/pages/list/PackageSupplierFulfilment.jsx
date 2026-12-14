@@ -17,6 +17,7 @@ import React, { useEffect, useState } from "react";
 import { Modal, Button, Table, Form, Spinner, Badge } from "react-bootstrap";
 import { toast } from "react-hot-toast";
 import axiosInstance from "../../components/AxiosInstance";
+import { postWithChargeConfirm } from "../../utils/packageCancelCharge";
 
 const BASE = "/api/v1/package-booking/fulfilment";
 // Supplier searches can take over a minute (GRN is slow); the backend waits up to 230 s.
@@ -265,9 +266,13 @@ export const SupplierFulfilmentModal = ({ show, onHide, bookingId, fulfilment, o
     if (!ok) return;
     setSaving(true);
     try {
-      const res = await axiosInstance.post(`${BASE}/${bookingId}/reject`, {
-        reason: rejectReason.trim(),
-      });
+      const res = await postWithChargeConfirm((accept) =>
+        axiosInstance.post(`${BASE}/${bookingId}/reject`, {
+          reason: rejectReason.trim(),
+          ...accept,
+        }),
+      );
+      if (!res) return;
       finish(res?.data?.message || "Booking rejected and cancelled.");
     } catch (error) {
       toast.error(errorMessage(error, "Could not reject the booking."));

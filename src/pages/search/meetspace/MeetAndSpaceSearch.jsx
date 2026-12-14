@@ -41,6 +41,7 @@ import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import AdvertisementCarousel from "../../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 import DateInput from "../../../components/DateInput";
 
 const SPACE_TYPES = [
@@ -100,6 +101,10 @@ export default function MeetAndSpaceSearch() {
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
 
   // ── form state ───────────────────────────────────────────────────────
   const [bookingDate, setBookingDate] = useState(today());
@@ -201,7 +206,7 @@ export default function MeetAndSpaceSearch() {
 
   // ── load agent + nationality + popular-destinations lists once ──────
   useEffect(() => {
-    axiosInstance
+    if (!isSupplier) axiosInstance
       .get("/api/agent?activeOnly=true")
       .then((res) => setAgents(Array.isArray(res.data) ? res.data : []))
       .catch(() => setAgents([]));
@@ -275,7 +280,7 @@ export default function MeetAndSpaceSearch() {
   // ── inline validation ────────────────────────────────────────────────
   const validate = () => {
     const e = {};
-    if (!isAgentRole && !agent) e.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Agent is required";
     if (!selectedNationality) e.nationality = "Nationality is required";
     if (!selectedDestination) e.destination = "Destination is required";
     if (!bookingDate) e.bookingDate = "Booking date is required";
@@ -453,7 +458,7 @@ export default function MeetAndSpaceSearch() {
               <Form onSubmit={handleSearchSubmit}>
                 <Row className="g-4">
                   {/* Agent */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                   <Col lg={3} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">

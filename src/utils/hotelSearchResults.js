@@ -55,12 +55,22 @@ export function mapHotelRow(hotel, searchId, index, reply) {
         ? ""
         : "inhouse",
     apiId: hotel.apiId || 0,
+    // GRN: the supplier search session this card's price came from. View
+    // Rooms hands it to the room list, which then shows this search's rates
+    // (and rechecks on it) instead of another search's. Null otherwise.
+    supplierSessionId: hotel.supplierSessionId || null,
     // Refund Policy filter flags: true / false / null (unknown).
     hasRefundable: hotel.hasRefundable ?? null,
     hasNonRefundable: hotel.hasNonRefundable ?? null,
     hasPartial: hotel.hasPartial ?? null,
     // How many suppliers sell this hotel (mapped hotels: best price of all).
     supplierCount: hotel.supplierCount || 1,
+    // Charges paid at the hotel, NOT in the price (RateHawk taxes with
+    // included_by_supplier=false). Shown under the price on the card, in the
+    // currency quoted; amount null + description when they could not be totalled.
+    payableAtHotelAmount: hotel.payableAtHotelAmount ?? null,
+    payableAtHotelCurrency: hotel.payableAtHotelCurrency || null,
+    payableAtHotelDescription: hotel.payableAtHotelDescription || null,
     // Surface the backend-computed promotion flag so the "Destination Sales"
     // pill and filter work.
     hasDestinationSales: !!hotel.hasDestinationSales,
@@ -85,6 +95,9 @@ const ROOM_LIST_API_IDS = {
   // Room list backend routes 21 to GoGlobalHotelRoomSearchService. Without it
   // the payload fell back to 0 and /api/hotel-rooms/search refused it.
   goglobal: 21,
+  // Room list backend routes 22 to AtharvaV2HotelRoomSearchService (separate
+  // from atharva / 3).
+  atharva_v2: 22,
 };
 
 /** The number that opens this card's room list, or 0 when there is none. */

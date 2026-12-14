@@ -33,6 +33,7 @@ import { logAgentSearch } from "../../utils/agentSearchLog";
 import HoneymoonCard from "./HoneymoonCard";
 import AdvertisementCarousel from "../../components/AdvertisementCarousel";
 import AgentCreditBalance from "../../components/AgentCreditBalance";
+import { isSupplierLogin } from "../../utils/supplierBookingAccess";
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -90,6 +91,10 @@ const HoneymoonSearch = () => {
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
 
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
+
   const [form, setForm] = useState({
     startingFrom: null,
     destination: null,
@@ -142,6 +147,7 @@ const HoneymoonSearch = () => {
   }, [hasSearched, loading, results.length]);
 
   useEffect(() => {
+    if (isSupplier) return undefined;
     let cancelled = false;
     (async () => {
       setAgentsLoading(true);
@@ -249,7 +255,7 @@ const HoneymoonSearch = () => {
     else if (form.startingDate < today()) e.startingDate = "Date cannot be in the past";
     if (!form.rooms || Number(form.rooms) < 1) e.rooms = "At least 1 room";
     if (!form.adults || Number(form.adults) < 1) e.adults = "At least 1 adult";
-    if (!isAgentRole && !form.agentId) e.agentId = "Agent is required";
+    if (!isAgentRole && !isSupplier && !form.agentId) e.agentId = "Agent is required";
     return e;
   };
 
@@ -651,7 +657,7 @@ const HoneymoonSearch = () => {
                       </Col>
                     )}
 
-                    {!isAgentRole && (
+                    {!isAgentRole && !isSupplier && (
                     <Col lg={8} md={6}>
                       <Form.Label className="fw-semibold">
                         <FaUserTie className="me-1 text-info" /> Agent *

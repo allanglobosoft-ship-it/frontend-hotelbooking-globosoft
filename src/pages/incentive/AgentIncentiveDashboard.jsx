@@ -176,6 +176,14 @@ export default function AgentIncentiveDashboard() {
     return Number(summary.rewardAmount || 0);
   }, [summary]);
 
+  // A claim pays for whole target blocks; the rest carries over.
+  const claimSplit = useMemo(() => {
+    const earned = Number(summary?.totalPointsEarned || 0);
+    const target = Number(summary?.targetPoints) || DEFAULT_TARGET_POINTS;
+    const used = Math.floor(earned / target) * target;
+    return { used, leftover: earned - used };
+  }, [summary]);
+
   const ENTRIES_PER_PAGE = 10;
   const entriesTotalPages = Math.max(1, Math.ceil(rows.length / ENTRIES_PER_PAGE));
   const entriesCurrentPage = Math.min(entriesPage, entriesTotalPages);
@@ -331,12 +339,6 @@ export default function AgentIncentiveDashboard() {
                             Every {summary.targetPoints || DEFAULT_TARGET_POINTS} points is AED{" "}
                             {Number(summary.claimAmount ?? 0)}
                           </div>
-                          {Number(summary.targetPoints) > 0 && (
-                            <div className="text-muted mt-1" style={{ fontSize: "0.7rem" }}>
-                              Every {summary.targetPoints} points is AED{" "}
-                              {Number(summary.claimAmount ?? 0)}
-                            </div>
-                          )}
                         </Card.Body>
                       </Card>
                     </div>
@@ -347,6 +349,11 @@ export default function AgentIncentiveDashboard() {
                           <div className="fs-3 fw-semibold">
                             {summary.totalPointsEarned || 0}
                           </div>
+                          {Number(summary.carriedOverPoints) > 0 && (
+                            <div className="text-muted mt-1" style={{ fontSize: "0.7rem" }}>
+                              Includes {summary.carriedOverPoints} carried over from your last claim
+                            </div>
+                          )}
                         </Card.Body>
                       </Card>
                     </div>
@@ -374,7 +381,7 @@ export default function AgentIncentiveDashboard() {
                       <Card className="h-100 border-0 shadow-sm bg-success-subtle">
                         <Card.Body className="py-2 px-3">
                           <div className="text-muted small">Claimable Amount</div>
-                          <div className="display-6 fw-semibold text-success">
+                          <div className="fs-3 fw-semibold text-success">
                             AED {summary.rewardAmount ?? 0}
                           </div>
                         </Card.Body>
@@ -398,7 +405,11 @@ export default function AgentIncentiveDashboard() {
                       disabled={!summary.eligibleToClaim}
                       onClick={openClaimModal}
                     >
-                      {summary.eligibleToClaim ? "Claim Reward" : "Claim — target not reached"}
+                      {summary.eligibleToClaim
+                        ? "Claim Reward"
+                        : (summary.totalPointsEarned || 0) >= (summary.targetPoints || DEFAULT_TARGET_POINTS)
+                        ? "Claim — no reward amount set"
+                        : "Claim — target not reached"}
                     </Button>
                   </div>
 
@@ -484,6 +495,10 @@ export default function AgentIncentiveDashboard() {
                           onClick={() =>
                             entriesCurrentPage > 1 && setEntriesPage(entriesCurrentPage - 1)
                           }
+                          style={{
+                            cursor: entriesCurrentPage === 1 ? "not-allowed" : "pointer",
+                            opacity: entriesCurrentPage === 1 ? 0.5 : 1,
+                          }}
                         />
                         {(() => {
                           const windowSize = 5;
@@ -503,6 +518,7 @@ export default function AgentIncentiveDashboard() {
                               key={pageNumber}
                               active={entriesCurrentPage === pageNumber}
                               onClick={() => setEntriesPage(pageNumber)}
+                              style={{ cursor: "pointer", minWidth: "38px", textAlign: "center" }}
                             >
                               {pageNumber}
                             </Pagination.Item>
@@ -514,6 +530,11 @@ export default function AgentIncentiveDashboard() {
                             entriesCurrentPage < entriesTotalPages &&
                             setEntriesPage(entriesCurrentPage + 1)
                           }
+                          style={{
+                            cursor:
+                              entriesCurrentPage === entriesTotalPages ? "not-allowed" : "pointer",
+                            opacity: entriesCurrentPage === entriesTotalPages ? 0.5 : 1,
+                          }}
                         />
                       </Pagination>
                     </div>
@@ -534,7 +555,7 @@ export default function AgentIncentiveDashboard() {
                   {" "}—{" "}
                   <strong>
                     {Math.floor(
-                          (summary?.totalPointsEarned || 0) /
+                      (summary?.totalPointsEarned || 0) /
                         (summary?.targetPoints || DEFAULT_TARGET_POINTS),
                     )}
                   </strong>{" "}
@@ -544,6 +565,13 @@ export default function AgentIncentiveDashboard() {
                 <div className="display-6 fw-semibold text-success mt-1">
                   AED {calculatedAmount.toFixed(2)}
                 </div>
+                {claimSplit.leftover > 0 && (
+                  <div className="small mt-1">
+                    This claim uses <strong>{claimSplit.used}</strong> points. The other{" "}
+                    <strong>{claimSplit.leftover}</strong> stay on your balance toward the next
+                    reward.
+                  </div>
+                )}
                 <div className="small text-muted">
                   This amount will be processed after admin approval.
                 </div>

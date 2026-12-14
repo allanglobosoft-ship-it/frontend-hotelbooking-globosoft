@@ -35,6 +35,7 @@ import axiosInstance from "../components/AxiosInstance";
 import Sidebar from "../components/Sidebar";
 import TopBar from "../components/TopBar";
 import AgentBalanceDisplay from "../components/AgentBalanceDisplay";
+import { isSupplierLogin } from "../utils/supplierBookingAccess";
 import RoomFilters from "../components/roomlist/RoomFilters";
 import useRoomFilters from "../hooks/useRoomFilters";
 import RefundBadge from "../components/RefundBadge";
@@ -698,7 +699,9 @@ export default function LongStayRoomList() {
   // available credit 0 (or no credit-limit row) AND Card disabled.
   // Partial-credit shortfalls are still caught by the booking page's
   // own scenario-3 gate.
+  // A Supplier login has no agent, so there is no balance to check.
   const hasNoPaymentPath =
+    !isSupplierLogin() &&
     Number(agentBalance) <= 0 && !agentCardPaymentEnabled;
 
   const totalNights = useMemo(() => {

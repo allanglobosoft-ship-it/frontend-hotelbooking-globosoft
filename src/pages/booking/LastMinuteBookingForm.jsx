@@ -24,6 +24,7 @@ import TopBar from "../../components/TopBar";
 import AgentBalanceDisplay from "../../components/AgentBalanceDisplay";
 import "../../styles/HotelBookingPage.css";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../utils/supplierBookingAccess";
 import toast from "react-hot-toast";
 import { toLocalDateTime } from "../../utils/dateUtils";
 import QuotationPdfCard from "../../components/quotation/QuotationPdfCard";
@@ -35,6 +36,11 @@ import {
   uaeToday,
 } from "../../utils/refundLabel";
 import { orderIdPathSegment } from "../../utils/urlSafety";
+import {
+  CCAVENUE_OUTCOME,
+  confirmCCAvenuePayment,
+} from "../../utils/ccavenuePayment";
+import { chargesFromLine } from "../../utils/rateDeadline";
 
 /**
  * LastMinuteBookingForm — booking creation page for the Last Minute flow.
@@ -421,6 +427,12 @@ export default function LastMinuteBookingForm() {
     if (!cancellationDeadline) return false;
     return uaeToday() > cancellationDeadline;
   })();
+  // Policy popup: "From 9th Jun 2027, cancellation charges will be applied" —
+  // the day after cancellationDeadline, shown only where the confirm modal
+  // shows that deadline (not for a non-refundable room).
+  const policyChargesFromLine = isNonRefundableRoom
+    ? null
+    : chargesFromLine(cancellationDeadline);
   // The voucher-choice flag sent to the backend: forced for the auto cases,
   // otherwise driven by the selected radio.
   const isBookAndVoucherNow = isNonRefundableRoom
@@ -559,20 +571,15 @@ export default function LastMinuteBookingForm() {
     navigate(location.pathname, { replace: true, state: {} });
 
     (async () => {
-      if (ccavenueStatus !== "success") {
-        toast.error("Payment was not completed. Please try again.");
-        return;
-      }
       try {
         setSubmitting(true);
-        const statusResponse = await axiosInstance.get(
-          `/api/payment/ccavenue/status/${orderIdPathSegment(ccavenueOrderId)}`,
+        // Waits out a "verifying" return (bank said paid, CC Avenue's
+        // status API not yet) instead of showing "Payment was not completed".
+        const outcome = await confirmCCAvenuePayment(
+          ccavenueOrderId,
+          ccavenueStatus,
         );
-        if (statusResponse.data?.status !== "SUCCESS") {
-          toast.error(
-            statusResponse.data?.statusMessage ||
-              "Payment was not successful. Please try again.",
-          );
+        if (outcome !== CCAVENUE_OUTCOME.PAID) {
           return;
         }
         const res = await axiosInstance.post(
@@ -811,6 +818,8 @@ export default function LastMinuteBookingForm() {
   // and on success redirect to the new last-minute booking list page.
   const handleConfirmFromModal = async () => {
     setError(null);
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
 
     if (!acceptedTerms || !acceptedCancellations) {
       toast.error("Please accept Terms & Conditions and Cancellation Policies to continue booking.");
@@ -1726,15 +1735,20 @@ export default function LastMinuteBookingForm() {
 
                 <section className="policy-section">
                   <h6 className="policy-section-title">Cancellation Policy</h6>
+                  {policyChargesFromLine && (
+                    <div className="policy-item">
+                      <div className="policy-text">{policyChargesFromLine}</div>
+                    </div>
+                  )}
                   {hotelCancellationPolicies.length > 0 ? (
                     hotelCancellationPolicies.map((item, idx) => (
                       <div key={`lm-cancel-${idx}`} className="policy-item">
                         <div className="policy-text">{item}</div>
                       </div>
                     ))
-                  ) : (
+                  ) : !policyChargesFromLine ? (
                     <div className="policy-empty">No cancellation policy configured for this Last Minute rate.</div>
-                  )}
+                  ) : null}
                 </section>
 
                 <section className="policy-section">

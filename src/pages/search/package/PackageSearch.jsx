@@ -19,6 +19,7 @@ import { logAgentSearch } from "../../../utils/agentSearchLog";
 import AgentBalanceDisplay from "../../../components/AgentBalanceDisplay";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import AgentSelect from "../../../components/AgentSelect";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 // Same OK / Cancel calendar+time picker used on Occupancy & Minimum Length's
 // Validity From / Validity To fields — reused here so Arrival / Departure on
 // the Package Search page render the identical popup.
@@ -42,7 +43,7 @@ import {
   FaTag,
   FaFileContract,
   FaPlaneDeparture,
-  FaExclamationTriangle,
+  FaStar,
   FaThList,
 } from "react-icons/fa";
 import { toast } from "react-hot-toast";
@@ -112,7 +113,8 @@ function RoomGuestSelector({ value, onChange }) {
               children,
               childAges: Array.from(
                 { length: children },
-                (_, j) => r.childAges[j] || 5,
+                // ?? keeps age 0 (an infant); only a new child starts at 5.
+                (_, j) => r.childAges[j] ?? 5,
               ),
             }
           : r,
@@ -205,7 +207,7 @@ function RoomGuestSelector({ value, onChange }) {
                       </label>
                       <Form.Select
                         size="sm"
-                        value={room.childAges[idx] || 5}
+                        value={room.childAges[idx] ?? 5}
                         onChange={(e) =>
                           setChildAge(i, idx, parseInt(e.target.value))
                         }
@@ -243,6 +245,10 @@ const PackageSearch = () => {
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
 
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
+
   // Logged-in agent's name — for agent logins the booking is "done by" the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
   // this name is shown instead. Empty for admin/staff.
@@ -277,9 +283,9 @@ const PackageSearch = () => {
   ]);
   // Controls the expandable Rooms & Guests selector below the trigger button.
   const [roomsOpen, setRoomsOpen] = useState(false);
-  // Flight Details filter (optional) — the traveller's arrival & departure
-  // date/time. When both are set they are sent with the search so the backend
-  // flags packages whose itinerary is longer than this travel window.
+  // Flight Details filter — the traveller's arrival & departure date/time,
+  // sent with the search. Each package is checked for its own stay (arrival +
+  // its nights), so the nights between these two never limit the list.
   const [arrivalDateTime, setArrivalDateTime] = useState("");
   const [departureDateTime, setDepartureDateTime] = useState("");
 
@@ -309,6 +315,8 @@ const PackageSearch = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [errors, setErrors] = useState({});
   const [results, setResults] = useState([]);
+  // hotelSearchKey() of the search the results on screen came from.
+  const searchedHotelKeyRef = useRef("");
   const [hasSearched, setHasSearched] = useState(false);
   // Default listing disabled — the page no longer lists every active package
   // when it opens; it opens on the "Ready to Search?" prompt. The on-open
@@ -374,6 +382,15 @@ const PackageSearch = () => {
   // Falls back to the full list if the backend didn't send matchedCategoryName.
   const [selectedMatchedCategory, setSelectedMatchedCategory] = useState(null);
   const [isDetailLoading, setIsDetailLoading] = useState(false);
+  // View modal's "Hotel Details": every hotel added to the package's rates
+  // (hotel-list and typed-in), each with its star rating, whatever the
+  // search's dates and guests. viewHotelsRequestRef drops a reply that
+  // arrives after another View click.
+  const [selectedPackageHotels, setSelectedPackageHotels] = useState([]);
+  const [isPackageHotelsLoading, setIsPackageHotelsLoading] = useState(false);
+  // Currency of the viewed package's search result, for "Final Booking Amount".
+  const [selectedPackageCurrency, setSelectedPackageCurrency] = useState("AED");
+  const viewHotelsRequestRef = useRef(0);
 
   // ─────────────────────────────────────────────
   // Helper: Debounce function
@@ -408,6 +425,22 @@ const PackageSearch = () => {
   };
 
   const addOneDayLocal = (dtLocal) => addDaysLocal(dtLocal, 1);
+
+  // Departure of a package's own stay: the searched arrival plus the package's
+  // nights, whatever nights were searched. The backend lists packages by the
+  // same stay (PackageBookingServiceImpl.packageDeparture). Falls back to the
+  // searched departure when the package has no usable number of nights.
+  const packageDepartureDateTime = (pkg) => {
+    const pkgNights = String(pkg?.duration ?? "").trim();
+    if (!arrivalDateTime || !/^[0-9]{1,3}$/.test(pkgNights)) {
+      return departureDateTime;
+    }
+    return addDaysLocal(
+      arrivalDateTime,
+      Number(pkgNights),
+      departureDateTime || arrivalDateTime,
+    );
+  };
 
   // Nights in the selected travel window — the package equivalent of the
   // Check-In → Nights → Check-Out triple on /new-booking/hotel. Derived from
@@ -689,7 +722,7 @@ const PackageSearch = () => {
   };
 
   useEffect(() => {
-    fetchAgents();
+    if (!isSupplier) fetchAgents();
     loadInitialDestinations();
     loadInitialNationalities();
     fetchEmployees();
@@ -739,7 +772,7 @@ const PackageSearch = () => {
     if (!selectedDestination) newErrors.destination = "Destination is required";
     // Agent logins book under themselves (the picker is hidden), so the agent
     // is never set manually — skip this check for them, as HotelSearch does.
-    if (!isAgentRole && !agentId) newErrors.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agentId) newErrors.agent = "Agent is required";
     // Flight Details are mandatory — both ends must be provided and the
     // departure must be strictly after the arrival.
     if (!arrivalDateTime)
@@ -779,6 +812,7 @@ const PackageSearch = () => {
     // Fresh search — drop any leftover sidebar-filter picks from the previous
     // result set so a stale checkbox can't silently hide every new package.
     clearResultFilters();
+    const searchKey = hotelSearchKey();
 
     try {
       const totalAdults = rooms.reduce((a, r) => a + (r.adults || 0), 0);
@@ -799,6 +833,8 @@ const PackageSearch = () => {
         // category (matchedCategoryId/Name) used later by the booking flow.
         adultCount: totalAdults || 1,
         childCount: totalChildren,
+        // An infant among them is free and doesn't count as a guest.
+        childAges: rooms.flatMap((r) => r.childAges || []).join(","),
       };
 
       console.log("Package search payload:", payload);
@@ -822,6 +858,7 @@ const PackageSearch = () => {
       );
 
       console.log("Package search response:", response.data);
+      searchedHotelKeyRef.current = searchKey;
       setResults(Array.isArray(response.data) ? response.data : []);
 
       if (response.data.length > 0) {
@@ -839,17 +876,33 @@ const PackageSearch = () => {
     }
   };
 
+  // The search details that decide which hotels a package has (the backend's
+  // hotelsAvailable). The searched nights are left out on purpose: the stay
+  // follows the package's own nights.
+  const hotelSearchKey = () =>
+    [
+      selectedDestination?.countryId ?? "",
+      // The nationality's market decides which of the package's rates are sold.
+      selectedNationality?.value ?? "",
+      String(arrivalDateTime || "").slice(0, 10),
+      rooms.reduce((a, r) => a + (r.adults || 0), 0),
+      rooms.reduce((a, r) => a + (r.children || 0), 0),
+      // Ages too: an infant doesn't count when the sharing type is picked.
+      rooms.flatMap((r) => r.childAges || []).join(","),
+    ].join("|");
+
   const handleBookNow = (pkg) => {
-    // Flight Details filter: this package's itinerary is longer than the
-    // selected travel window. Warn and let the user accept before booking.
-    if (pkg.exceedsTravelWindow) {
-      const proceed = window.confirm(
-        `${
-          pkg.travelWindowWarning ||
-          "This package's itinerary is longer than your selected flight window."
-        }\n\nDo you want to continue booking this package?`,
-      );
-      if (!proceed) return;
+    // No hotel in this package for the search: a booking needs one, so don't
+    // go ahead (the card's Next is disabled too).
+    if (pkg.hotelsAvailable === false) {
+      toast.error("No hotels are available in this package for your search.");
+      return;
+    }
+    // The form was changed after these results came back, so their hotels are
+    // not known for the new details.
+    if (searchedHotelKeyRef.current !== hotelSearchKey()) {
+      toast.error("The search details have changed. Please search again.");
+      return;
     }
 
     // Open the booking page in a new browser tab with a CLEAN URL:
@@ -920,7 +973,8 @@ const PackageSearch = () => {
       packageImage: pkg.packageImage || null,
       noOfNights: pkg.duration != null ? String(pkg.duration) : null,
       arrivalDateTime: arrivalDateTime || null,
-      departureDateTime: departureDateTime || null,
+      // The package's own departure, whatever nights were searched.
+      departureDateTime: packageDepartureDateTime(pkg) || null,
     };
 
     try {
@@ -980,6 +1034,31 @@ const PackageSearch = () => {
     const matched = typeof pkgOrId === "object" && pkgOrId !== null
       ? pkgOrId.matchedCategoryName || null
       : null;
+
+    // Hotel Details: every hotel added to the package's rates, loaded
+    // alongside the package view (not tied to the search's dates or guests).
+    const requestId = ++viewHotelsRequestRef.current;
+    setSelectedPackageHotels([]);
+    setSelectedPackageCurrency(
+      (typeof pkgOrId === "object" && pkgOrId !== null && pkgOrId.currencyCode) || "AED",
+    );
+    setIsPackageHotelsLoading(true);
+    axiosInstance
+      .get(`/api/v1/package-booking/package-hotels/${packageId}`)
+      .then((res) => {
+        if (requestId === viewHotelsRequestRef.current) {
+          setSelectedPackageHotels(Array.isArray(res.data) ? res.data : []);
+        }
+      })
+      .catch((error) => {
+        console.error("Error fetching package hotels:", error);
+      })
+      .finally(() => {
+        if (requestId === viewHotelsRequestRef.current) {
+          setIsPackageHotelsLoading(false);
+        }
+      });
+
     try {
       setIsDetailLoading(true);
       setSelectedPackage(null);
@@ -1286,7 +1365,7 @@ const PackageSearch = () => {
                     available credit balance (renders nothing for other
                     roles), with the "View All Packages" button below it. */}
                 <div className="d-flex flex-column align-items-end">
-                  <AgentCreditBalance />
+                <AgentCreditBalance />
                   {renderViewAllPackagesButton()}
                 </div>
               </div>
@@ -1309,7 +1388,7 @@ const PackageSearch = () => {
                 */}
                 <Row className="g-4">
                   {/* 1. Agent */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                     <Col lg={4} md={6}>
                       <Form.Group>
                         <Form.Label className="fw-semibold text-dark">
@@ -1461,8 +1540,8 @@ const PackageSearch = () => {
 
                   {/* 5. Arrival — the package flow's Check-In. Together with
                       Departure it is the Flight Details filter: the backend
-                      drops packages with no rate valid for the window and
-                      flags those whose itinerary runs longer than it. */}
+                      drops packages with no rate valid for the package's own
+                      stay (arrival + its nights). */}
                   <Col lg={3} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">
@@ -1607,12 +1686,12 @@ const PackageSearch = () => {
                 </Row>
 
                 {/* Expandable Rooms & Guests selector */}
-                {roomsOpen && (
+                  {roomsOpen && (
                   <Row className="g-3 mt-2">
                     <Col md={12}>
                       <RoomGuestSelector value={rooms} onChange={setRooms} />
                     </Col>
-                  </Row>
+                </Row>
                 )}
 
                 <div className="d-flex justify-content-center mt-5">
@@ -1676,7 +1755,7 @@ const PackageSearch = () => {
                 </div>
                 <h4 className="fw-bold text-dark mb-2">Ready to Search?</h4>
                 <p className="text-muted mx-auto" style={{ maxWidth: "500px" }}>
-                  Select an agent, destination, nationality and travel window to
+                  Select {isSupplier ? "a" : "an agent,"} destination, nationality and travel window to
                   discover available travel packages and special offers.
                 </p>
               </Card.Body>
@@ -2001,19 +2080,32 @@ const PackageSearch = () => {
                                       {pkg.packageCategory}
                                     </p>
 
-                                    {/* Flight Details filter warning — shown when
-                                        the package itinerary is longer than the
-                                        selected arrival→departure window. */}
-                                    {pkg.exceedsTravelWindow && (
+                                    {/* No hotel in this package for the search
+                                        (see handleBookNow): Next is disabled and
+                                        this says why. The per-rate reasons are
+                                        for admin/staff, who can fix the rates. */}
+                                    {pkg.hotelsAvailable === false && (
                                       <div
-                                        className="pkg-window-warning"
+                                        className="small text-muted mb-3"
                                         role="note"
                                       >
-                                        <FaExclamationTriangle
-                                          className="pkg-window-warning-icon"
-                                          aria-hidden="true"
-                                        />
-                                        <span>{pkg.travelWindowWarning}</span>
+                                        <div className="fw-semibold text-dark">
+                                          No hotels are available in this
+                                          package for the selected guests and
+                                          dates.
+                                        </div>
+                                        {!isAgentRole &&
+                                        pkg.noHotelReasons?.length > 0 ? (
+                                          <ul className="mb-0 ps-3">
+                                            {pkg.noHotelReasons.map(
+                                              (reason, idx) => (
+                                                <li key={idx}>{reason}</li>
+                                              ),
+                                            )}
+                                          </ul>
+                                        ) : (
+                                          "Please change the guests or the arrival date and search again, or choose another package."
+                                        )}
                                       </div>
                                     )}
 
@@ -2036,13 +2128,14 @@ const PackageSearch = () => {
                                           variant="primary"
                                           size="sm"
                                           className="pkg-book-btn rounded-pill fw-bold"
+                                          disabled={!isDefaultListing && pkg.hotelsAvailable === false}
                                           onClick={() =>
                                             isDefaultListing
                                               ? handleBookFromDefaultList()
                                               : handleBookNow(pkg)
                                           }
                                         >
-                                         Book
+                                         Next
                                         </Button>
                                       </div>
                                     </div>
@@ -2235,7 +2328,7 @@ const PackageSearch = () => {
                       selectedPackage.containHotel === 1 ? "active" : ""
                     }`}
                   >
-                    <FaHotel className="me-1" /> Hotel
+                    <FaHotel className="me-1" /> Hotel 
                   </span>
                   <span
                     className={`include-chip ${
@@ -2331,6 +2424,88 @@ const PackageSearch = () => {
                     </div>
                   </section>
                 )}
+
+                {/* ─── Hotel Details ─────────────────────────────── */}
+                {/* Every hotel added to this package's rates (hotel-list and
+                    typed-in with the "+" popup), with each hotel's star
+                    rating from the hotel master (its Hotel Category). */}
+                <section className="detail-section">
+                  <h6 className="section-title">
+                    <FaHotel className="me-2 text-danger" />
+                    Hotel Details
+                  </h6>
+                  {isPackageHotelsLoading ? (
+                    <div className="small text-muted">
+                      <Spinner animation="border" size="sm" className="me-2" />
+                      Loading hotels...
+                    </div>
+                  ) : selectedPackageHotels.length > 0 ? (
+                    <div className="details-grid-card">
+                      {selectedPackageHotels.map((hotel, idx) => {
+                        // "5 Star" -> 5 stars; any other category name is shown as text.
+                        const stars = parseInt(hotel.starRating, 10);
+                        return (
+                          <Row
+                            key={
+                              hotel.hotelId != null
+                                ? `id:${hotel.hotelId}:${hotel.roomTypeId ?? ""}`
+                                : `typed:${hotel.rateHotelId ?? idx}`
+                            }
+                            className={`g-3 ${idx > 0 ? "border-top pt-2 mt-2" : ""}`}
+                          >
+                            <Col md={6}>
+                              <div className="info-row">
+                                <span className="info-label">Hotel</span>
+                                <span className="info-value">{hotel.hotelName || "-"}</span>
+                              </div>
+                              <div className="info-row">
+                                <span className="info-label">Location</span>
+                                <span className="info-value">{hotel.stateName || "-"}</span>
+                              </div>
+                            </Col>
+                            <Col md={6}>
+                              <div className="info-row">
+                                <span className="info-label">Room Type</span>
+                                <span className="info-value">{hotel.roomTypeName || "-"}</span>
+                              </div>
+                              <div className="info-row">
+                                <span className="info-label">Rating</span>
+                                <span className="info-value" title={hotel.starRating || ""}>
+                                  {Number.isFinite(stars) && stars > 0 && stars <= 7
+                                    ? Array.from({ length: stars }).map((_, i) => (
+                                        <FaStar key={i} className="ms-1" style={{ color: "#f5a623" }} />
+                                      ))
+                                    : hotel.starRating || "Not rated"}
+                                </span>
+                              </div>
+                            </Col>
+                            {/* A hotel with its own Rate on Package Rates (typed in with
+                                the "+" popup, or an in-house hotel's Contract Rate):
+                                that rate is what the booking charges. */}
+                            {hotel.hotelTotalRate != null && (
+                              <Col md={12}>
+                                <div className="info-row">
+                                  <span className="info-label">Final Booking Amount</span>
+                                  <span className="info-value fw-bold">
+                                    {selectedPackageCurrency}{" "}
+                                    {Number(hotel.hotelTotalRate).toLocaleString(undefined, {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}
+                                  </span>
+                                </div>
+                              </Col>
+                            )}
+                          </Row>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="small text-muted fst-italic">
+                      No hotels added to this package yet.
+                    </div>
+                  )}
+                </section>
 
                 {/* ─── Itinerary ─────────────────────────────────── */}
                 <section className="detail-section">

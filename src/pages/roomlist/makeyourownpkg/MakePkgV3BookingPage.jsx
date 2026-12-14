@@ -24,6 +24,7 @@ import Swal from "sweetalert2";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import { blockSupplierBooking } from "../../../utils/supplierBookingAccess";
 import { escapeHtml } from "../../../utils/safeHtml";
 
 /**
@@ -175,6 +176,8 @@ const MakePkgV3BookingPage = () => {
   const submit = async () => {
     const err = validate();
     if (err) return toast.error(err);
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
 
     const payload = {
       agentId: criteria.agentId || null,

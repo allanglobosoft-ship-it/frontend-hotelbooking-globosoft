@@ -32,6 +32,7 @@ import {
 } from "../../utils/lastMinuteApiHotels";
 import "../../styles/HotelSearch.css";
 import { isAgentLogin } from "../../utils/supplierDisplay";
+import { isSupplierLogin } from "../../utils/supplierBookingAccess";
 import {
   NO_REFUND_POLICY,
   isRefundPolicyActive,
@@ -250,6 +251,11 @@ export default function LastMinuteBookingPage() {
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
 
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one, instead of falling back to agent 1.
+  const isSupplier = isSupplierLogin();
+  const defaultAgentId = isSupplier ? null : 1;
+
   // Logged-in agent's name — for agent logins the booking is done by the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
   // this name is shown instead. Empty for admin/staff.
@@ -450,12 +456,13 @@ export default function LastMinuteBookingPage() {
 
   useEffect(() => {
     loadCountries();
-    loadAgents();
+    if (!isSupplier) loadAgents();
   }, []);
 
   // ── Display currency (search rates are quoted in AED; this lets the
   // operator view them in another currency). Mirrors HotelSearch: options
-  // from /api/currency, defaults to the agent's configured currency, and the
+  // from /api/currency, admins default to AED and agent logins to their
+  // configured currency, and the
   // chosen {code, factor} rides the sessionStorage handoff to the room list /
   // booking form / create payload. Rates stay AED everywhere. ──────────────
   const [currencyOptions, setCurrencyOptions] = useState([]);
@@ -510,6 +517,11 @@ export default function LastMinuteBookingPage() {
 
   const currencyAgentId = isAgentRole ? selfAgentId : agent;
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!currencyAgentId || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -523,7 +535,7 @@ export default function LastMinuteBookingPage() {
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [currencyAgentId, currencyOptions]);
+  }, [currencyAgentId, currencyOptions, isAgentRole]);
 
   const aedBaseRate = useMemo(() => {
     const aed = currencyOptions.find((o) => o.code === "AED");
@@ -568,7 +580,7 @@ export default function LastMinuteBookingPage() {
     const e = {};
     if (!selectedDestination) e.destination = "Destination is required";
     if (!selectedNationality) e.nationality = "Nationality is required";
-    if (!isAgentRole && !agent) e.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Agent is required";
     if (!checkIn) e.checkIn = "Check-in date is required";
     if (!checkOut) e.checkOut = "Check-out date is required";
     if (checkIn && (checkIn < today || checkIn > maxCheckIn)) {
@@ -629,12 +641,12 @@ export default function LastMinuteBookingPage() {
     // picks a hotel. Shared with HotelSearch — see utils/agentSearchLog.js.
     // Runs before both searches so it gets on the wire even if they fail; it
     // never throws.
-      logAgentSearch({
-        agentId: (isAgentRole ? selfAgentId : agent) || 1,
-        agentName: loggedInAgentName,
-        destinationId: selectedDestination?.value,
-        destinationLabel: selectedDestination?.label,
-        nationalityLabel: selectedNationality?.label,
+    logAgentSearch({
+      agentId: (isAgentRole ? selfAgentId : agent) || defaultAgentId,
+      agentName: loggedInAgentName,
+      destinationId: selectedDestination?.value,
+      destinationLabel: selectedDestination?.label,
+      nationalityLabel: selectedNationality?.label,
       checkIn,
       checkOut,
       rooms,
@@ -662,7 +674,7 @@ export default function LastMinuteBookingPage() {
         checkIn,
         checkOut,
         rooms,
-        agentId: (isAgentRole ? selfAgentId : agent) || 1,
+        agentId: (isAgentRole ? selfAgentId : agent) || defaultAgentId,
       });
 
       // Merge helper: inhouse rows are keyed by numeric hotelId, API rows by
@@ -736,7 +748,7 @@ export default function LastMinuteBookingPage() {
       // the progress bar runs — keeping `searching` on until the slowest
       // supplier replied would hide every result meanwhile.
       if (isCurrent()) {
-      setSearching(false);
+        setSearching(false);
         setCompletedChannels((prev) => new Set(prev).add(LAST_MINUTE_CHANNEL));
       }
     }
@@ -860,7 +872,7 @@ export default function LastMinuteBookingPage() {
                     preserved bit-for-bit so behavior is unchanged. */}
                 <Row className="g-4">
                   {/* 1. Agent */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                   <Col lg={4} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">Agent</Form.Label>
@@ -1739,20 +1751,20 @@ function ResultsWithFilters({
                           const isLive = channelsWithResults.has(item.value);
                           return (
                             <div
-                            key={item.value}
+                              key={item.value}
                               className="d-flex align-items-center justify-content-between gap-2"
                             >
-                          <Form.Check
-                            type="checkbox"
-                            id={`lm-channel-${item.value}`}
-                            label={item.label}
-                            checked={channelType.some((c) => c.value === item.value)}
-                            onChange={(e) => {
-                              if (e.target.checked) setChannelType([...channelType, item]);
-                              else setChannelType(channelType.filter((c) => c.value !== item.value));
-                              setPageIndex(0);
-                            }}
-                          />
+                              <Form.Check
+                                type="checkbox"
+                                id={`lm-channel-${item.value}`}
+                                label={item.label}
+                                checked={channelType.some((c) => c.value === item.value)}
+                                onChange={(e) => {
+                                  if (e.target.checked) setChannelType([...channelType, item]);
+                                  else setChannelType(channelType.filter((c) => c.value !== item.value));
+                                  setPageIndex(0);
+                                }}
+                              />
                               {/* Only meaningful once there are several channels. */}
                               {apiHotelsEnabled && (
                                 <Badge
@@ -1883,13 +1895,13 @@ function ResultsWithFilters({
                 />
                 {pageNumbers.map((n) =>
                   typeof n === "number" ? (
-                  <Pagination.Item
-                    key={n}
-                    active={n === pageIndex + 1}
+                    <Pagination.Item
+                      key={n}
+                      active={n === pageIndex + 1}
                       onClick={() => goToPage(n - 1)}
-                  >
-                    {n}
-                  </Pagination.Item>
+                    >
+                      {n}
+                    </Pagination.Item>
                   ) : (
                     <Pagination.Ellipsis key={n} disabled />
                   )
@@ -1981,18 +1993,18 @@ function HotelCard({ hotel: h, onViewRooms, currencyCode = "AED", currencyFactor
                   supplier and inhouse rows alike, and like that page it is
                   hidden for every agent-side login. */}
               {!isAgentLogin() && (
-              <span
-                style={{
-                  marginLeft: "5px",
+                <span
+                  style={{
+                    marginLeft: "5px",
                     backgroundColor: "#6c757d",
-                  padding: "2px 6px",
-                  borderRadius: "10px",
-                }}
-              >
+                    padding: "2px 6px",
+                    borderRadius: "10px",
+                  }}
+                >
                   {h.source === "API"
                     ? String(h.apiType || "API").toUpperCase()
                     : "INHOUSE"}
-              </span>
+                </span>
               )}
             </div>
           </div>

@@ -34,6 +34,7 @@ import {
   isSupplierHotel,
 } from "../../utils/longStayApiHotels";
 import { isAgentLogin } from "../../utils/supplierDisplay";
+import { isSupplierLogin } from "../../utils/supplierBookingAccess";
 import PriceRangeSlider from "../../components/PriceRangeSlider";
 import useRefundFlags from "../../hooks/useRefundFlags";
 import {
@@ -337,6 +338,11 @@ export default function LongStaySearch() {
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one, instead of falling back to agent 1.
+  const isSupplier = isSupplierLogin();
+  const defaultAgentId = isSupplier ? null : 1;
 
   // Logged-in agent's name — for agent logins the booking is done by the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
@@ -819,12 +825,13 @@ export default function LongStaySearch() {
 
   useEffect(() => {
     countryList();
-    agentList();
+    if (!isSupplier) agentList();
   }, []);
 
   // ── Display currency (search rates are quoted in AED; this lets the
   // operator view them in another currency). Mirrors HotelSearch: options
-  // from /api/currency, defaults to the agent's configured currency, the
+  // from /api/currency, admins default to AED and agent logins to their
+  // configured currency, the
   // chosen {code, factor} rides the sessionStorage handoff. Rates stay AED. ──
   const [currencyOptions, setCurrencyOptions] = useState([]);
   const [selectedCurrency, setSelectedCurrency] = useState(null);
@@ -878,6 +885,11 @@ export default function LongStaySearch() {
 
   const currencyAgentId = isAgentRole ? selfAgentId : agent;
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!currencyAgentId || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -891,7 +903,7 @@ export default function LongStaySearch() {
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [currencyAgentId, currencyOptions]);
+  }, [currencyAgentId, currencyOptions, isAgentRole]);
 
   const aedBaseRate = useMemo(() => {
     const aed = currencyOptions.find((o) => o.code === "AED");
@@ -971,7 +983,7 @@ export default function LongStaySearch() {
     if (!checkIn) e.checkIn = "Check-in date is required";
     if (!checkOut) e.checkOut = "Check-out date is required";
     // Agent logins don't pick an agent — the backend uses the logged-in one.
-    if (!isAgentRole && !agent) e.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Agent is required";
     // Nights — required, numeric, and >= the long-stay floor. Backend
     // pricing service rejects anything below MIN_LONG_STAY_NIGHTS too,
     // so this just gives the operator a clean front-line message.
@@ -1004,7 +1016,7 @@ export default function LongStaySearch() {
         : `/api/long-stay-search/results/${sid}`;
 
       const params = {
-        agentId: agentId || agent || 1,
+        agentId: agentId || agent || defaultAgentId,
         page,
         size: pageSize,
         sortBy:
@@ -1223,7 +1235,7 @@ export default function LongStaySearch() {
         adultAges: room.adultAges?.length ? room.adultAges : [25],
       }));
 
-      const agentId = agent || 1;
+      const agentId = agent || defaultAgentId;
 
       const payload = {
         nationalityId,
@@ -1261,7 +1273,7 @@ export default function LongStaySearch() {
             checkIn,
             checkOut,
             rooms,
-            agentId: (isAgentRole ? selfAgentId : agent) || 1,
+            agentId: (isAgentRole ? selfAgentId : agent) || defaultAgentId,
           })
         );
       }
@@ -1346,7 +1358,7 @@ export default function LongStaySearch() {
       if (apiHotelsEnabled) {
         setHasSearchResult(true);
       } else {
-      setHasSearched(false);
+        setHasSearched(false);
       }
       setPollStatus("ERROR");
     } finally {
@@ -1485,7 +1497,7 @@ export default function LongStaySearch() {
                     preserved bit-for-bit so behavior is unchanged. */}
                 <Row className="g-4">
                   {/* 1. Agent */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                     <Col lg={4} md={6}>
                       <Form.Group>
                         <Form.Label className="fw-semibold text-dark">Agent</Form.Label>
@@ -2076,15 +2088,15 @@ export default function LongStaySearch() {
                                       className="d-flex align-items-center justify-content-between gap-2"
                                     >
                                       <Form.Check
-                                      type="checkbox"
-                                      id={`channel-${item.value}`}
-                                      label={item.label}
-                                      checked={channelType.some((c) => c.value === item.value)}
-                                      onChange={(e) => {
-                                        if (e.target.checked) setChannelType([...channelType, item]);
-                                        else setChannelType(channelType.filter((c) => c.value !== item.value));
-                                      }}
-                                    />
+                                        type="checkbox"
+                                        id={`channel-${item.value}`}
+                                        label={item.label}
+                                        checked={channelType.some((c) => c.value === item.value)}
+                                        onChange={(e) => {
+                                          if (e.target.checked) setChannelType([...channelType, item]);
+                                          else setChannelType(channelType.filter((c) => c.value !== item.value));
+                                        }}
+                                      />
                                       {/* Only meaningful once there are several channels. */}
                                       {apiHotelsEnabled && (
                                         <Badge
@@ -2247,18 +2259,18 @@ export default function LongStaySearch() {
                                           page it is hidden for every agent-side
                                           login. */}
                                       {!isAgentLogin() && (
-                                      <span
-                                        style={{
-                                          marginLeft: "5px",
-                                          backgroundColor: "#6c757d",
-                                          padding: "2px 6px",
-                                          borderRadius: "10px",
-                                        }}
-                                      >
+                                        <span
+                                          style={{
+                                            marginLeft: "5px",
+                                            backgroundColor: "#6c757d",
+                                            padding: "2px 6px",
+                                            borderRadius: "10px",
+                                          }}
+                                        >
                                           {isSupplierHotel(hotel)
                                             ? String(hotel.apiType || "API").toUpperCase()
                                             : "INHOUSE"}
-                                      </span>
+                                        </span>
                                       )}
                                     </div>
                                   </div>
@@ -2428,9 +2440,9 @@ export default function LongStaySearch() {
                                 </>
                               ) : (
                                 <>
-                              <FaSearch className="display-4 text-muted mb-3" />
+                                  <FaSearch className="display-4 text-muted mb-3" />
                                   <h5>{apiHotelsEnabled ? "No hotels found" : "No long stay contracts found"}</h5>
-                              <p>Try adjusting your filters or search criteria.</p>
+                                  <p>Try adjusting your filters or search criteria.</p>
                                 </>
                               )}
                             </Card.Body>

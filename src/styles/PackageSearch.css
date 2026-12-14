@@ -920,6 +920,15 @@
   line-height: 1;
 }
 
+/* One-third column beside Guests: these two rules keep the box its original width there. */
+.ps-guests-box .rgs-wrap {
+  padding: 0;
+}
+
+.ps-guests-box .rgs-grid {
+  grid-template-columns: 1fr;
+}
+
 /* ── Room Guest Selector — grid card layout ── */
 .rgs-wrap {
   width: 100%;

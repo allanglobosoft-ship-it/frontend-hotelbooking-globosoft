@@ -19,8 +19,18 @@ export const FINISHED_LINGER_MS = 900;
  * It only ever prints what `progressMessage` builds from counts, so an agent can
  * never see a supplier name here. Names of suppliers that failed are shown
  * separately, and only an admin's reply carries them.
+ *
+ * `showCounts` false drops the "X of Y suppliers answered · N hotels so far"
+ * line under the bar (the hotel search page passes false for every login but
+ * Admin / Super Admin); the bar and percent still show.
  */
-export default function HotelSearchProgressBar({ pollStatus, progress, hotelsSoFar, isLoading }) {
+export default function HotelSearchProgressBar({
+  pollStatus,
+  progress,
+  hotelsSoFar,
+  isLoading,
+  showCounts = true,
+}) {
   const [lingering, setLingering] = useState(false);
   const searching = pollStatus === "IN_PROGRESS" || (!!isLoading && pollStatus === "IDLE");
 
@@ -70,9 +80,11 @@ export default function HotelSearchProgressBar({ pollStatus, progress, hotelsSoF
         />
       </div>
 
-      <div className="small text-muted mt-2" data-testid="hotel-search-progress-text">
-        {progressMessage(progress, hotelsSoFar)}
-      </div>
+      {showCounts && (
+        <div className="small text-muted mt-2" data-testid="hotel-search-progress-text">
+          {progressMessage(progress, hotelsSoFar)}
+        </div>
+      )}
     </div>
   );
 }

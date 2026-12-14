@@ -24,6 +24,7 @@ import {
   FaClock,
 } from "react-icons/fa";
 import axiosInstance from "../../components/AxiosInstance";
+import { blockSupplierBooking, isSupplierLogin } from "../../utils/supplierBookingAccess";
 import Select from "react-select";
 import { toast } from "react-hot-toast";
 import Sidebar from "../../components/Sidebar";
@@ -195,8 +196,11 @@ const CabBookingPage = () => {
   const isAgentRoleOnLoad = activeRoleOnLoad
     ? activeRoleOnLoad === "AGENT"
     : storedRolesOnLoad.includes("AGENT") && !storedRolesOnLoad.includes("ADMIN");
-  const selectedAgentId =
-    searchCriteria?.agentId != null && searchCriteria.agentId !== ""
+  // A Supplier login has no agent: never one another login left in storage.
+  const isSupplier = isSupplierLogin();
+  const selectedAgentId = isSupplier
+    ? ""
+    : searchCriteria?.agentId != null && searchCriteria.agentId !== ""
       ? String(searchCriteria.agentId)
       : sessionStorage.getItem("makeYourOwnPackageAgentId") ||
         localStorage.getItem("makeYourOwnPackageAgentId") ||
@@ -878,7 +882,7 @@ const CabBookingPage = () => {
       return;
     }
 
-    if (!selectedAgentId) {
+    if (!isSupplier && !selectedAgentId) {
       toast.error("Agent is required for cab booking.");
       return;
     }
@@ -960,8 +964,8 @@ const CabBookingPage = () => {
       // same text_tablet as before. Null on in-house rows, on i'way rows
       // whose pickup isn't an airport, and on flexible-tariff offers.
       meetGreetSign: showMeetGreetSign
-          ? ((pickupDetails.greetingSign || "").trim() || null)
-          : null,
+        ? ((pickupDetails.greetingSign || "").trim() || null)
+        : null,
       noOfCabs: cab.noOfCabs || 1,
       pickupDate: formatDateToDDMMYYYY(searchCriteria.pickupDate),
       dropOffDate: formatDateToDDMMYYYY(searchCriteria.dropoffDate || searchCriteria.pickupDate),
@@ -1125,6 +1129,8 @@ const CabBookingPage = () => {
   // the Order Summary modal. Mirrors HotelBookingPage.jsx's confirmBooking.
   const submitBooking = async () => {
     if (!pendingPayload) return;
+    // Supplier logins stop here: the booking is never sent.
+    if (blockSupplierBooking()) return;
     setIsSubmitting(true);
     try {
       // An i'way booking makes several i'way calls in a row (check time,
@@ -1140,7 +1146,7 @@ const CabBookingPage = () => {
           // than implying it's fully done.
           toast.success(
             supplierText(
-            "Booking received — pending confirmation with i'way.",
+              "Booking received — pending confirmation with i'way.",
               "Booking received — pending confirmation.",
             ),
             { duration: 6000 },

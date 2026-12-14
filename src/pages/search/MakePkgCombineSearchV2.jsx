@@ -57,6 +57,7 @@ import { SUPPLIER_SEARCH_TIMEOUT_MS } from "../../config/apiTimeouts";
 import { logAgentSearch } from "../../utils/agentSearchLog";
 import { toast } from "react-hot-toast";
 import { isAgentLogin } from "../../utils/supplierDisplay";
+import { isSupplierLogin, SUPPLIER_CART_ID } from "../../utils/supplierBookingAccess";
 import RefundBadge from "../../components/RefundBadge";
 import { apiIdForApiType } from "../../utils/lastMinuteApiHotels";
 import {
@@ -661,6 +662,10 @@ const [activeAccordion, setActiveAccordion] = useState({});
       : destination?.label || ""
   );
   const [agentId, setAgentId] = useState(agent || "");
+  // A Supplier login has no agent: searches run without one instead of as
+  // agent 1, and its cart is kept under its own login.
+  const isSupplier = isSupplierLogin();
+  const defaultAgentId = isSupplier ? "" : 1;
 
   // ── City-wise filtering (multi-city searches only) ──────────────
   // Derive the distinct list of cities the operator searched from the
@@ -1254,7 +1259,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
       checkIn,
       checkOut: packageCheckOut(checkIn, nightsCount),
       rooms,
-      agentId: agentId || agent || 1,
+      agentId: agentId || agent || defaultAgentId,
     });
     if (gen !== hotelSearchGenRef.current) return;
     if (handle.searches.length === 0) {
@@ -1847,7 +1852,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
     // Agent search log (Unbooked Opportunities → Searches tab) —
     // Build Your Own Package v2 hotel search.
     logAgentSearch({
-      agentId: agentId || agent || 1,
+      agentId: agentId || agent || defaultAgentId,
       destinationId: dest?.value,
       destinationLabel: dest?.label,
       nationalityLabel: nationality?.label,
@@ -1897,7 +1902,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
           ? itinerary.map(item => String(item.selectedDestination?.value)).filter(id => id && id !== "undefined")
           : [String(destination?.value)].filter(id => id && id !== "undefined"),
         searchCorCtype: destination?.type || "State",
-        agentId: String(agentId || agent || 1),
+        agentId: String(agentId || agent || defaultAgentId),
         childAge:
           tourChildAges && tourChildAges.length > 0
             ? tourChildAges.map((age) => String(parseInt(age) || 0))
@@ -1961,7 +1966,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
 
     const nationalityCode =
       (nationality?.code || "").length === 2 ? nationality.code : " ";
-    const agentIdToUse = agentId || agent || 1;
+    const agentIdToUse = agentId || agent || defaultAgentId;
 
     const roomsPayload = rooms.map((r) => ({
       adults: r.adults || 1,
@@ -2121,7 +2126,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
         refundstatus,
         refundTerms: rate.refundTerms,
         searchRoomDTOs,
-        agentId: String(payload.agentId || ""),
+        agentId: String(payload.agentId || (isSupplier ? SUPPLIER_CART_ID : "")),
         // The agent's price: the supplier rate PLUS this agent's markup — the
         // figure the rate card shows and the agent pays. The booking page reads
         // totalRateWithoutmrk as that price (its "Total Price", the package
@@ -2197,7 +2202,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
   const handleAddActivityToCart = async (activity) => {
     if (!activity) return;
 
-    const agentValue = String(agentId || agent || 1);
+    const agentValue = String(agentId || agent || defaultAgentId);
     const activityDateValue =
       formatDateToDDMMYYYY(tourDate) ||
       formatDateToDDMMYYYY(travelDate) ||
@@ -2223,9 +2228,13 @@ const [activeAccordion, setActiveAccordion] = useState({});
       child: String(tourChildren || 0),
       activityId: String(activity.id || activity.activityId || ""),
       activityName: activity.activityName || "",
-      agentId: agentValue,
+      agentId: agentValue || SUPPLIER_CART_ID,
+      // The agent's price (with its markup) is what the booking page charges,
+      // as on hotel and transfer lines; our cost is kept apart for the save
+      // (total_rate_without_markup) and never shown as a price.
       totalRate: activity.totalRate || 0,
-      totalRateWithoutmrk: activity.totalRateWithoutMrk || 0,
+      totalRateWithoutmrk: activity.totalRate || activity.totalRateWithoutMrk || 0,
+      totalRateWithoutMarkup: activity.totalRateWithoutMrk || 0,
     };
 
     if (!payload.activityId) {
@@ -2283,7 +2292,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
           ? itinerary.map(item => String(item.selectedDestination?.value)).filter(id => id && id !== "undefined")
           : [String(destination?.value)].filter(id => id && id !== "undefined"),
         searchCorCtype: "city",
-        agentid: String(agentId || agent || 1),
+        agentid: String(agentId || agent || defaultAgentId),
         childAge:
           transferChildAges && transferChildAges.length > 0
             ? transferChildAges.map((age) => parseInt(age) || 0)
@@ -2391,7 +2400,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
       adults: transferAdults || adults || 1,
       children: transferChildren || children || 0,
       childAges: transferChildAges,
-      agentId: agentId || agent || 1,
+      agentId: agentId || agent || defaultAgentId,
       city: isMultiCity ? city : city ? { ...city, id: "" } : null,
       isCancelled: () => gen !== supplierSearchGenRef.current,
     });
@@ -2444,7 +2453,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
   const handleAddTransferToCart = async (cab, cabDetail) => {
     if (!cab || !cabDetail) return;
 
-    const agentValue = String(agentId || agent || 1);
+    const agentValue = String(agentId || agent || defaultAgentId);
     const pickupDateValue = formatDateToDDMMYYYY(transferPickupDate || travelDate || checkIn);
     const dropoffDateValue = formatDateToDDMMYYYY(transferDropoffDate || checkOut);
 
@@ -2537,9 +2546,17 @@ const [activeAccordion, setActiveAccordion] = useState({});
       paxDetails: String(cabDetail.paxDetails || "1"),
       luggage: cabDetail.luggage !== undefined ? String(cabDetail.luggage) : "true",
       cabName: cab.cabname || "",
-      agentId: parseInt(agentValue) || 1,
+      agentId: parseInt(agentValue) || (isSupplier ? Number(SUPPLIER_CART_ID) : 1),
+      // The agent's price (our rate + this agent's markup), as on hotel lines:
+      // the booking page reads totalRateWithoutmrk as what the agent pays (its
+      // "Total Price", the package total and the saved total_price); totalRate
+      // becomes the selling price only when the cart's "Additional Markup %"
+      // is added on top of it.
       totalRate: totalRate || 0,
-      totalRateWithoutmrk: totalRateWithoutMrk || 0,
+      totalRateWithoutmrk: totalRate || 0,
+      // Our cost before the agent's markup, saved to total_rate_without_markup.
+      // Never shown as a price.
+      totalRateWithoutMarkup: totalRateWithoutMrk || 0,
       // Supplier (iWay) transfer: the offer it was priced from, so the
       // package keeps where it came from. In-house lines are unchanged.
       ...(cab.external && {
@@ -2818,7 +2835,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
             <Col lg={4} xl={3} className="order-lg-2 myop-v2-package-col">
               <div className="myop-v2-package-sticky">
                 <Card className="shadow-sm myop-v2-package-panel myop-v2-static-card">
-                  <Card.Body>
+            <Card.Body>
                     <button
                       type="button"
                       className="btn bg-light border text-dark myop-v2-package-panel__toggle"
@@ -3009,27 +3026,47 @@ const [activeAccordion, setActiveAccordion] = useState({});
               <Card className="shadow-sm rounded-xl myop-v2-wizard-frame myop-v2-static-card">
                 <Card.Body>
                   {/* ── Trip context: destinations + criteria the results are based on ── */}
-                  <div className="mb-4">
+              <div className="mb-4">
                     <div className="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-2">
                       <span className="fw-semibold text-dark small text-uppercase" style={{ letterSpacing: "0.05em", fontSize: "0.7rem" }}>
                         Trip details
                       </span>
                     </div>
-                    <div
+                <div
                       className="d-flex flex-wrap align-items-center bg-light rounded-3 p-1 border shadow-sm myop-v2-city-chips"
-                    >
-                      {isMultiCity ? (
-                        <>
-                          {/* "All" + per-city clickable filters (multi-city only).
-                              A per-city Hotel / Transfer step has no "All". */}
-                          {!stepCityId && (
-                          <div
-                            role="button"
-                            onClick={() => setCityFilter("ALL")}
+                >
+                  {isMultiCity ? (
+                    <>
+                      {/* "All" + per-city clickable filters (multi-city only).
+                          A per-city Hotel / Transfer step has no "All". */}
+                      {!stepCityId && (
+                      <div
+                        role="button"
+                        onClick={() => setCityFilter("ALL")}
                             className={`px-3 py-2 rounded-2 d-flex align-items-center ${
-                              cityFilter === "ALL"
-                                ? "bg-primary text-white"
-                                : "bg-white text-dark"
+                          cityFilter === "ALL"
+                            ? "bg-primary text-white"
+                            : "bg-white text-dark"
+                        }`}
+                        style={{
+                          fontSize: "0.8rem",
+                          fontWeight: "500",
+                          minWidth: "fit-content",
+                          cursor: "pointer",
+                        }}
+                      >
+                        All
+                      </div>
+                      )}
+                      {searchedCities.map((c) => {
+                        const active = cityFilter === c.id;
+                        return (
+                          <div
+                            key={c.id}
+                            role="button"
+                            onClick={() => selectCity(c.id)}
+                                className={`px-3 py-2 rounded-2 d-flex align-items-center ${
+                              active ? "bg-primary text-white" : "bg-white text-dark"
                             }`}
                             style={{
                               fontSize: "0.8rem",
@@ -3038,64 +3075,44 @@ const [activeAccordion, setActiveAccordion] = useState({});
                               cursor: "pointer",
                             }}
                           >
-                            All
-                          </div>
-                          )}
-                          {searchedCities.map((c) => {
-                            const active = cityFilter === c.id;
-                            return (
-                              <div
-                                key={c.id}
-                                role="button"
-                                onClick={() => selectCity(c.id)}
-                                className={`px-3 py-2 rounded-2 d-flex align-items-center ${
-                                  active ? "bg-primary text-white" : "bg-white text-dark"
-                                }`}
-                                style={{
-                                  fontSize: "0.8rem",
-                                  fontWeight: "500",
-                                  minWidth: "fit-content",
-                                  cursor: "pointer",
-                                }}
+                            <FaMapMarkerAlt
+                              className={`me-2 ${active ? "text-white" : "text-primary"}`}
+                              style={{ fontSize: "0.75rem" }}
+                            />
+                            {c.label}
+                            {c.nights != null && (
+                              <span
+                                className={`ms-2 small ${active ? "text-white-50" : "text-muted"}`}
                               >
-                                <FaMapMarkerAlt
-                                  className={`me-2 ${active ? "text-white" : "text-primary"}`}
-                                  style={{ fontSize: "0.75rem" }}
-                                />
-                                {c.label}
-                                {c.nights != null && (
-                                  <span
-                                    className={`ms-2 small ${active ? "text-white-50" : "text-muted"}`}
-                                  >
-                                    ({c.nights}N)
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </>
-                      ) : itineraryData.length > 0 ? (
-                        itineraryData.map((item, idx) => (
-                          <React.Fragment key={idx}>
-                            <div
-                              className="px-3 py-2 text-dark bg-white rounded-2 d-flex align-items-center"
-                              style={{ fontSize: "0.8rem", fontWeight: "500", minWidth: "fit-content" }}
-                            >
-                              <FaMapMarkerAlt className="text-primary me-2" style={{ fontSize: "0.75rem" }} />
-                              {item.selectedDestination?.label?.split(",")[0] || "Destination"}
-                              <span className="ms-2 text-muted small">({item.nights}N)</span>
-                            </div>
-                          </React.Fragment>
-                        ))
-                      ) : (
+                                ({c.nights}N)
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </>
+                  ) : itineraryData.length > 0 ? (
+                    itineraryData.map((item, idx) => (
+                      <React.Fragment key={idx}>
                         <div
-                          className="px-3 py-2 text-dark bg-white rounded-2 border"
-                          style={{ fontSize: "0.85rem", fontWeight: "500" }}
+                              className="px-3 py-2 text-dark bg-white rounded-2 d-flex align-items-center"
+                          style={{ fontSize: "0.8rem", fontWeight: "500", minWidth: "fit-content" }}
                         >
-                          {destinationLabel}
+                          <FaMapMarkerAlt className="text-primary me-2" style={{ fontSize: "0.75rem" }} />
+                          {item.selectedDestination?.label?.split(",")[0] || "Destination"}
+                          <span className="ms-2 text-muted small">({item.nights}N)</span>
                         </div>
-                      )}
+                      </React.Fragment>
+                    ))
+                  ) : (
+                    <div
+                      className="px-3 py-2 text-dark bg-white rounded-2 border"
+                      style={{ fontSize: "0.85rem", fontWeight: "500" }}
+                    >
+                      {destinationLabel}
                     </div>
+                  )}
+                </div>
                     {isMultiCity && (
                       <div className="text-muted small mt-1">
                         Use the city tabs to filter results and set each city's transfer pickup &amp; drop-off.
@@ -3128,12 +3145,12 @@ const [activeAccordion, setActiveAccordion] = useState({});
                         </span>
                       )}
                     </div>
-                  </div>
+              </div>
 
-                  {/* ═══════════════════════════════════════
+              {/* ═══════════════════════════════════════
                       WIZARD STEP INDICATOR — every step visible,
                       completed steps clickable (same as pressing Back)
-                  ═══════════════════════════════════════ */}
+              ═══════════════════════════════════════ */}
                   <div className="mb-4">
                     <nav className="myop-v2-substeps" aria-label="Package steps">
                       {wizardSteps.map((step, i) => {
@@ -3171,7 +3188,7 @@ const [activeAccordion, setActiveAccordion] = useState({});
                           >
                             <span className="myop-v2-substep__dot" style={{ fontSize: "0.7rem" }}>
                               {done ? <FaCheck size={10} /> : i + 1}
-                            </span>
+                          </span>
                             <span style={{ fontSize: "0.8rem" }}>{step.label}</span>
                             {count > 0 && (
                               <Badge
@@ -3182,9 +3199,9 @@ const [activeAccordion, setActiveAccordion] = useState({});
                               >
                                 {count}
                               </Badge>
-                            )}
+                        )}
                           </button>
-                        );
+                );
                       })}
                     </nav>
                     {/* The numbered pills above already show the position, so
@@ -3192,23 +3209,23 @@ const [activeAccordion, setActiveAccordion] = useState({});
                         next step's name is on the Next button instead. */}
                   </div>
 
-                  {/* ═══════════════════════════════════════
-                      STEP CONTENT
-                  ═══════════════════════════════════════ */}
+              {/* ═══════════════════════════════════════
+                  STEP CONTENT
+              ═══════════════════════════════════════ */}
 
-                  {/* ── SERVICE SELECTION (Step 0) ──
-                      Single picker page — every optional service has a
-                      toggle, hotel is locked ON. Only enabled services
-                      produce follow-up wizard steps; toggling something OFF
-                      here also strips its step (and disabled services don't
-                      trigger validation or contribute to the payload). The
-                      operator can come back to this step at any time to add
-                      more services without losing data already typed into
-                      the detail steps — addon field values are preserved
-                      across Yes→No→Yes toggles. */}
-                  {wizardSteps[currentStepIdx]?.type === "select" && (
+              {/* ── SERVICE SELECTION (Step 0) ──
+                  Single picker page — every optional service has a
+                  toggle, hotel is locked ON. Only enabled services
+                  produce follow-up wizard steps; toggling something OFF
+                  here also strips its step (and disabled services don't
+                  trigger validation or contribute to the payload). The
+                  operator can come back to this step at any time to add
+                  more services without losing data already typed into
+                  the detail steps — addon field values are preserved
+                  across Yes→No→Yes toggles. */}
+              {wizardSteps[currentStepIdx]?.type === "select" && (
                     <Card className="border-0 shadow-sm rounded-4 myop-v2-step">
-                      <Card.Body className="p-4">
+                  <Card.Body className="p-4">
                         <div className="myop-v2-step-intro">
                           <div className="myop-v2-step-intro__title">
                             <span className="myop-v2-step-intro__icon">
@@ -3220,34 +3237,34 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                 Hotel and Tours &amp; Activities are part of every package.
                                 Switch the optional services on or off — each one you include
                                 gets its own step next.
-                              </div>
+                    </div>
                             </div>
                           </div>
                         </div>
-                        {(() => {
+                      {(() => {
                           // Rows are built once so both groups below share
                           // the same data and the same applyChoice handler.
-                          const rows = [
-                            ...dynamicAddonCatalog.map((svc) => ({
-                              key: `addon:${svc.key}`,
-                              addonKey: svc.key,
-                              label: svc.label,
-                              description: svc.description || svc.discountText || "",
-                              unitPrice: svc.unitPrice,
-                              currency: svc.currency,
-                              checked: !!addonFlags[svc.key],
-                            })),
-                            {
-                              key: "transfer",
-                              label: "Cab / Transfer",
-                              // description: "Airport, inter-city or hourly transfers.",
-                              checked: !!v2Services.transfer,
-                            },
-                            {
-                              key: "hotel",
-                              label: "Hotel",
-                              // description: "Hotel accommodation for the trip.",
-                              checked: true,
+                        const rows = [
+                          ...dynamicAddonCatalog.map((svc) => ({
+                            key: `addon:${svc.key}`,
+                            addonKey: svc.key,
+                            label: svc.label,
+                            description: svc.description || svc.discountText || "",
+                            unitPrice: svc.unitPrice,
+                            currency: svc.currency,
+                            checked: !!addonFlags[svc.key],
+                          })),
+                          {
+                            key: "transfer",
+                            label: "Cab / Transfer",
+                            // description: "Airport, inter-city or hourly transfers.",
+                            checked: !!v2Services.transfer,
+                          },
+                          {
+                            key: "hotel",
+                            label: "Hotel",
+                            // description: "Hotel accommodation for the trip.",
+                            checked: true,
                               mandatory: true,
                             },
                             {
@@ -3255,71 +3272,71 @@ const [activeAccordion, setActiveAccordion] = useState({});
                               label: "Tours & Activities",
                               description: "Minimum three tours are mandatory",
                               checked: !!v2Services.tour,
-                              mandatory: true,
-                            },
-                          ];
-                          const applyChoice = (row, wantChecked) => {
-                            if (row.mandatory) return;
-                            if (row.addonKey) {
-                              toggleAddonService(row.addonKey, wantChecked);
-                            } else if (row.key === "transfer" || row.key === "tour") {
-                              toggleServiceGate(row.key, wantChecked);
-                            }
-                          };
+                            mandatory: true,
+                          },
+                        ];
+                        const applyChoice = (row, wantChecked) => {
+                          if (row.mandatory) return;
+                          if (row.addonKey) {
+                            toggleAddonService(row.addonKey, wantChecked);
+                          } else if (row.key === "transfer" || row.key === "tour") {
+                            toggleServiceGate(row.key, wantChecked);
+                          }
+                        };
                           const renderRow = (row) => {
-                            const isYes = !!row.checked;
-                            const isNo = !row.checked;
-                            // Native radios grouped by `name` so picking Yes
-                            // auto-clears No and vice-versa. Each row uses
-                            // its own group name so rows don't interfere.
-                            const groupName = `svc-select-${row.key}`;
-                            return (
+                          const isYes = !!row.checked;
+                          const isNo = !row.checked;
+                          // Native radios grouped by `name` so picking Yes
+                          // auto-clears No and vice-versa. Each row uses
+                          // its own group name so rows don't interfere.
+                          const groupName = `svc-select-${row.key}`;
+                          return (
                               <div key={row.key} className="myop-v2-service-row">
                                 <div className="flex-grow-1" style={{ minWidth: 0 }}>
-                                  <div className="d-flex align-items-center gap-2 flex-wrap">
-                                    <span className="fw-semibold">{row.label}</span>
-                                    {row.mandatory && (
-                                      <Badge bg="warning" text="dark" className="text-uppercase" style={{ fontSize: "0.65rem" }}>
-                                        Mandatory
-                                      </Badge>
-                                    )}
-                                    {row.unitPrice != null && row.unitPrice > 0 && (
-                                      <Badge bg="info" className="text-dark" style={{ fontSize: "0.7rem" }}>
-                                        {(row.currency || "AED")} {Number(row.unitPrice).toLocaleString()}
-                                      </Badge>
-                                    )}
+                                <div className="d-flex align-items-center gap-2 flex-wrap">
+                                  <span className="fw-semibold">{row.label}</span>
+                                  {row.mandatory && (
+                                    <Badge bg="warning" text="dark" className="text-uppercase" style={{ fontSize: "0.65rem" }}>
+                                      Mandatory
+                                    </Badge>
+                                  )}
+                                  {row.unitPrice != null && row.unitPrice > 0 && (
+                                    <Badge bg="info" className="text-dark" style={{ fontSize: "0.7rem" }}>
+                                      {(row.currency || "AED")} {Number(row.unitPrice).toLocaleString()}
+                                    </Badge>
+                                  )}
                                     {!row.mandatory && (
                                       <span className={`small ${isYes ? "text-success fw-semibold" : "text-muted"}`}>
                                         {isYes ? "Included" : "Not included"}
                                       </span>
                                     )}
-                                  </div>
-                                  {row.description && (
-                                    <div className="small text-muted mt-1">{row.description}</div>
-                                  )}
                                 </div>
-                                <div className="myop-v2-service-row__choice" role="radiogroup" aria-label={`Include ${row.label}?`}>
-                                  <Form.Check
-                                    type="radio"
-                                    id={`${groupName}-yes`}
-                                    name={groupName}
-                                    label="Yes"
-                                    checked={isYes}
-                                    disabled={row.mandatory}
-                                    onChange={() => applyChoice(row, true)}
-                                  />
-                                  <Form.Check
-                                    type="radio"
-                                    id={`${groupName}-no`}
-                                    name={groupName}
-                                    label="No"
-                                    checked={isNo}
-                                    disabled={row.mandatory}
-                                    onChange={() => applyChoice(row, false)}
-                                  />
-                                </div>
+                                {row.description && (
+                                  <div className="small text-muted mt-1">{row.description}</div>
+                                )}
                               </div>
-                            );
+                                <div className="myop-v2-service-row__choice" role="radiogroup" aria-label={`Include ${row.label}?`}>
+                                <Form.Check
+                                  type="radio"
+                                  id={`${groupName}-yes`}
+                                  name={groupName}
+                                  label="Yes"
+                                  checked={isYes}
+                                  disabled={row.mandatory}
+                                  onChange={() => applyChoice(row, true)}
+                                />
+                                <Form.Check
+                                  type="radio"
+                                  id={`${groupName}-no`}
+                                  name={groupName}
+                                  label="No"
+                                  checked={isNo}
+                                  disabled={row.mandatory}
+                                  onChange={() => applyChoice(row, false)}
+                                />
+                              </div>
+                            </div>
+                          );
                           };
                           const coreRows = rows.filter((r) => r.mandatory);
                           const optionalRows = rows.filter((r) => !r.mandatory);
@@ -3328,9 +3345,9 @@ const [activeAccordion, setActiveAccordion] = useState({});
                               <div className="myop-v2-service-group">
                                 <div className="fw-semibold text-dark small text-uppercase mb-1" style={{ letterSpacing: "0.05em", fontSize: "0.7rem" }}>
                                   Included in every package
-                                </div>
+                    </div>
                                 <div className="d-flex flex-column">{coreRows.map(renderRow)}</div>
-                              </div>
+                    </div>
                               <div className="myop-v2-service-group">
                                 <div className="fw-semibold text-dark small text-uppercase mb-1" style={{ letterSpacing: "0.05em", fontSize: "0.7rem" }}>
                                   Optional services
@@ -3346,20 +3363,20 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             </>
                           );
                         })()}
-                      </Card.Body>
-                    </Card>
-                  )}
+                  </Card.Body>
+                </Card>
+              )}
 
-                  {/* ── ADD-ON SERVICE (one per catalogue entry) ──
-                      The `key` prop is critical: without it React reuses the
-                      same component instance across steps, the internal
-                      useState initializer doesn't re-run, and the old
-                      service's notes / toggle state bleed into every later
-                      step (and overwrite it on edit). Keying on serviceKey
-                      forces a clean unmount → mount when the user clicks
-                      Next, so each step starts from the correct slot in
-                      sessionStorage. */}
-                  {wizardSteps[currentStepIdx]?.type === "addon" && (
+              {/* ── ADD-ON SERVICE (one per catalogue entry) ──
+                  The `key` prop is critical: without it React reuses the
+                  same component instance across steps, the internal
+                  useState initializer doesn't re-run, and the old
+                  service's notes / toggle state bleed into every later
+                  step (and overwrite it on edit). Keying on serviceKey
+                  forces a clean unmount → mount when the user clicks
+                  Next, so each step starts from the correct slot in
+                  sessionStorage. */}
+              {wizardSteps[currentStepIdx]?.type === "addon" && (
                     <div className="myop-v2-addon-step">
                       {/* Read-only context carried over from Select Services
                           so the operator decides with the price in view. */}
@@ -3384,20 +3401,20 @@ const [activeAccordion, setActiveAccordion] = useState({});
                           <span className="text-muted w-100">{currentAddonEntry.description}</span>
                         )}
                       </div>
-                      <SingleAddOnService
-                        key={wizardSteps[currentStepIdx].serviceKey}
-                        serviceKey={wizardSteps[currentStepIdx].serviceKey}
-                      />
+                <SingleAddOnService
+                  key={wizardSteps[currentStepIdx].serviceKey}
+                  serviceKey={wizardSteps[currentStepIdx].serviceKey}
+                />
                     </div>
-                  )}
+              )}
 
-                  {/* ── HOTEL ── */}
-                  {wizardSteps[currentStepIdx]?.key === "accommodation" && (
+              {/* ── HOTEL ── */}
+              {wizardSteps[currentStepIdx]?.key === "accommodation" && (
                       <Card className="border-0 shadow-sm rounded-4 myop-v2-step">
-                        <Card.Body>
-                          {/* Search form removed — the criteria submitted on the
-                              previous page already drives the hotel results, which
-                              are pre-fetched and hydrated on mount. */}
+                    <Card.Body>
+                      {/* Search form removed — the criteria submitted on the
+                          previous page already drives the hotel results, which
+                          are pre-fetched and hydrated on mount. */}
                           {/* No step intro (same as Transfer / Activities): the
                               how-to sits in the notice below, which shows only
                               until the first room is in the package. */}
@@ -3414,39 +3431,39 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             </div>
                           )}
 
-                          {/* ── Loading-while-prefetch state ── */}
-                          {!hasSearched && !hasSearchResult && (
+                      {/* ── Loading-while-prefetch state ── */}
+                      {!hasSearched && !hasSearchResult && (
                             <Card className="shadow-sm rounded-xl myop-v2-static-card">
-                              <Card.Body className="text-center text-muted py-5">
-                                <Spinner animation="border" className="mb-3" />
-                                <h4>Loading hotel results…</h4>
-                                <p>Fetching availability for the criteria you submitted.</p>
-                              </Card.Body>
-                            </Card>
-                          )}
+                          <Card.Body className="text-center text-muted py-5">
+                            <Spinner animation="border" className="mb-3" />
+                            <h4>Loading hotel results…</h4>
+                            <p>Fetching availability for the criteria you submitted.</p>
+                          </Card.Body>
+                        </Card>
+                      )}
 
-                          {/* ══════════════════════════════════════════════════
-                              RESULTS SECTION — two-column layout
-                          ══════════════════════════════════════════════════ */}
-                          {hasSearched && (
+                      {/* ══════════════════════════════════════════════════
+                          RESULTS SECTION — two-column layout
+                      ══════════════════════════════════════════════════ */}
+                      {hasSearched && (
                             <div ref={resultsRef}>
 
-                              {/* ── Progress bar (visible during loading) ── */}
-                              <SearchProgressBar
-                                isLoading={isLoading}
-                                pollStatus={pollStatus}
-                              />
+                          {/* ── Progress bar (visible during loading) ── */}
+                          <SearchProgressBar
+                            isLoading={isLoading}
+                            pollStatus={pollStatus}
+                          />
 
-                              <div className="search-layout">
-                                <Row className="g-4" style={{ alignItems: "flex-start" }}>
+                          <div className="search-layout">
+                            <Row className="g-4" style={{ alignItems: "flex-start" }}>
 
-                                  {/* ────────────────────────────────────
+                              {/* ────────────────────────────────────
                                       LEFT SIDEBAR (mirrors HotelSearch) —
                                       rendered at every width; below lg it
                                       collapses behind a Filters toggle.
-                                  ──────────────────────────────────── */}
+                              ──────────────────────────────────── */}
                                  <Col xs={12} lg={4} xl={3} className="leftside myop-v2-filters">
-                      <div className="left-fixed">
+  <div className="left-fixed">
                         <button
                           type="button"
                           className="btn bg-light border text-dark myop-v2-filters__toggle"
@@ -3465,15 +3482,15 @@ const [activeAccordion, setActiveAccordion] = useState({});
                               transition: "transform 0.3s ease",
                               transform: hotelFiltersOpen ? "rotate(180deg)" : "rotate(0deg)",
                             }}
-                          />
-                        </button>
+          />
+          </button>
                         <div className={`myop-v2-filters__body ${hotelFiltersOpen ? "is-open" : ""}`}>
                           <Card className="shadow-sm rounded-xl filtersection myop-v2-static-card">
                             <Card.Body className="p-2">
                               <div className="fw-semibold small text-dark d-none d-lg-flex align-items-center mb-2">
                                 <FaFilter className="me-2 text-primary" />
                                 Filters &amp; sort
-                              </div>
+        </div>
 
                               {/* Hotel name search */}
                               <Form.Control
@@ -3533,88 +3550,88 @@ const [activeAccordion, setActiveAccordion] = useState({});
 
                               <hr className="my-2" />
 
-                              {/* Hotel Type */}
-                              <Form.Group className="mb-3">
-                                <Form.Label className="fw-semibold small">Hotel Type</Form.Label>
-                                <div className="filter-checkbox-list">
-                                  {hotelTypeOptions.map((item) => (
-                                    <Form.Check
-                                      key={item.value}
-                                      type="checkbox"
-                                      id={`pkg-hotel-type-${item.value}`}
-                                      label={item.label}
-                                      checked={hotelType.some((t) => t.value === item.value)}
-                                      onChange={(e) => {
-                                        if (e.target.checked)
-                                          setHotelType([...hotelType, item]);
-                                        else
-                                          setHotelType(hotelType.filter((t) => t.value !== item.value));
-                                      }}
-                                    />
-                                  ))}
-                                </div>
-                              </Form.Group>
+        {/* Hotel Type */}
+        <Form.Group className="mb-3">
+          <Form.Label className="fw-semibold small">Hotel Type</Form.Label>
+          <div className="filter-checkbox-list">
+            {hotelTypeOptions.map((item) => (
+              <Form.Check
+                key={item.value}
+                type="checkbox"
+                id={`pkg-hotel-type-${item.value}`}
+                label={item.label}
+                checked={hotelType.some((t) => t.value === item.value)}
+                onChange={(e) => {
+                  if (e.target.checked)
+                    setHotelType([...hotelType, item]);
+                  else
+                    setHotelType(hotelType.filter((t) => t.value !== item.value));
+                }}
+              />
+            ))}
+          </div>
+        </Form.Group>
 
                               <hr className="my-2" />
 
-                              {/* Channel — supplier/channel checkbox filter, the same rows,
-                                  labels, LIVE/OFF badges and behaviour as /new-booking/hotel.
-                                  Hidden for agent-side logins. Every supplier registered for the
-                                  company via /admin/api-access is a row; LIVE (green) = that
-                                  channel has hotels in this search's results, OFF (red) = none. */}
-                              {showChannelFilter && (
-                                <>
-                                  <Form.Group className="mb-3">
-                                    <Form.Label className="fw-semibold small">Channel</Form.Label>
-                                    <div className="filter-checkbox-list">
-                                      {channelRows.map((item) => {
-                                        const isLive = channelHasResults.has(item.value);
-                                        return (
-                                          <div
-                                            key={item.value}
-                                            className="d-flex align-items-center justify-content-between gap-2"
-                                            style={{ minHeight: 26 }}
-                                          >
-                                            <Form.Check
-                                              type="checkbox"
-                                              id={`pkg-channel-${item.value}`}
-                                              label={item.label}
-                                              checked={channelType.some((c) => c.value === item.value)}
-                                              onChange={(e) => {
-                                                if (e.target.checked)
-                                                  setChannelType([...channelType, item]);
-                                                else
-                                                  setChannelType(channelType.filter((c) => c.value !== item.value));
-                                              }}
-                                            />
-                                            <span
-                                              title={
-                                                isLive
-                                                  ? "Hotels from this supplier are in the results"
-                                                  : "No hotels from this supplier in the results"
-                                              }
-                                              style={{
-                                                fontSize: "0.65rem",
-                                                fontWeight: 700,
-                                                padding: "1px 6px",
-                                                borderRadius: 10,
-                                                lineHeight: 1.4,
-                                                color: "#fff",
-                                                backgroundColor: isLive ? "#198754" : "#dc3545",
-                                                whiteSpace: "nowrap",
-                                              }}
-                                            >
-                                              {isLive ? "LIVE" : "OFF"}
-                                            </span>
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
-                                  </Form.Group>
+        {/* Channel — supplier/channel checkbox filter, the same rows,
+            labels, LIVE/OFF badges and behaviour as /new-booking/hotel.
+            Hidden for agent-side logins. Every supplier registered for the
+            company via /admin/api-access is a row; LIVE (green) = that
+            channel has hotels in this search's results, OFF (red) = none. */}
+        {showChannelFilter && (
+          <>
+          <Form.Group className="mb-3">
+            <Form.Label className="fw-semibold small">Channel</Form.Label>
+            <div className="filter-checkbox-list">
+              {channelRows.map((item) => {
+                const isLive = channelHasResults.has(item.value);
+                return (
+                  <div
+                    key={item.value}
+                    className="d-flex align-items-center justify-content-between gap-2"
+                    style={{ minHeight: 26 }}
+                  >
+                    <Form.Check
+                      type="checkbox"
+                      id={`pkg-channel-${item.value}`}
+                      label={item.label}
+                      checked={channelType.some((c) => c.value === item.value)}
+                      onChange={(e) => {
+                        if (e.target.checked)
+                          setChannelType([...channelType, item]);
+                        else
+                          setChannelType(channelType.filter((c) => c.value !== item.value));
+                      }}
+                    />
+                    <span
+                      title={
+                        isLive
+                          ? "Hotels from this supplier are in the results"
+                          : "No hotels from this supplier in the results"
+                      }
+                      style={{
+                        fontSize: "0.65rem",
+                        fontWeight: 700,
+                        padding: "1px 6px",
+                        borderRadius: 10,
+                        lineHeight: 1.4,
+                        color: "#fff",
+                        backgroundColor: isLive ? "#198754" : "#dc3545",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {isLive ? "LIVE" : "OFF"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </Form.Group>
 
                                   <hr className="my-2" />
-                                </>
-                              )}
+          </>
+        )}
 
                               {/* Clear All */}
                               <Button
@@ -3626,15 +3643,15 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                 Clear All Filters
                               </Button>
 
-                            </Card.Body>
-                          </Card>
+      </Card.Body>
+    </Card>
                         </div>
-                      </div>
-                    </Col>
+  </div>
+</Col>
 
-                                  {/* ────────────────────────────────────
-                                      RIGHT COLUMN
-                                  ──────────────────────────────────── */}
+                              {/* ────────────────────────────────────
+                                  RIGHT COLUMN
+                              ──────────────────────────────────── */}
                                   <Col xs={12} lg={8} xl={9}>
 
                                     <div className="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
@@ -3647,300 +3664,300 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                           <button
                                             type="button"
                                             className="btn p-0 border-0 bg-transparent text-primary small text-decoration-none"
-                                            onClick={clearAllFilters}
-                                          >
+                                        onClick={clearAllFilters}
+                                      >
                                             clear
                                           </button>
                                         </span>
                                       )}
                                     </div>
 
-                                    {/* ── Skeleton cards — first load only ── */}
-                                    {isLoading && allResults.length === 0 && (
-                                      <Row xs={1} className="g-4">
-                                        {[1, 2, 3].map((i) => (
-                                          <SkeletonHotelCard key={i} />
-                                        ))}
-                                      </Row>
-                                    )}
+                                {/* ── Skeleton cards — first load only ── */}
+                                {isLoading && allResults.length === 0 && (
+                                  <Row xs={1} className="g-4">
+                                    {[1, 2, 3].map((i) => (
+                                      <SkeletonHotelCard key={i} />
+                                    ))}
+                                  </Row>
+                                )}
 
-                                    {/* ── Hotel result cards ── */}
-                                    {(!isLoading || allResults.length > 0) && (
-                                      <Row xs={1} className="g-4">
-                                        {filteredResults.length > 0 ? (
-                                          pagedResults.map((hotel) => (
-                                            <Col key={hotel.id}>
-                                              <div
+                                {/* ── Hotel result cards ── */}
+                                {(!isLoading || allResults.length > 0) && (
+                                  <Row xs={1} className="g-4">
+                                    {filteredResults.length > 0 ? (
+                                      pagedResults.map((hotel) => (
+                                        <Col key={hotel.id}>
+                                          <div
                                                 className={`myop-v2-result-card ${isHotelInPackage(hotel) ? "is-added" : ""}`.trim()}
-                                              >
-                                                <Row className="g-0">
+                                          >
+                                            <Row className="g-0">
                                                   <Col md={4}>
                                                     <div className="myop-v2-hotel-card__media">
-                                                      <LazyImage
-                                                        src={hotel.image}
-                                                        alt={hotel.name}
-                                                        style={{
-                                                          width: "100%",
-                                                          height: "100%",
-                                                          objectFit: "cover",
-                                                          borderRadius: "8px",
-                                                        }}
-                                                      />
-                                                      {/* Star + channel badge */}
-                                                      <div
+                                                  <LazyImage
+                                                    src={hotel.image}
+                                                    alt={hotel.name}
+                                                    style={{
+                                                      width: "100%",
+                                                      height: "100%",
+                                                      objectFit: "cover",
+                                                      borderRadius: "8px",
+                                                    }}
+                                                  />
+                                                  {/* Star + channel badge */}
+                                                  <div
                                                         className="myop-v2-media-badge"
                                                         style={{ top: "22px", left: "22px", fontSize: "12px" }}
-                                                      >
-                                                        <FaStar className="text-warning" />
-                                                        {hotel.rating}
-                                                        {/* Supplier the card's price comes from —
-                                                            never shown to agent-side logins
-                                                            (their results carry no supplier). */}
-                                                        {showChannelFilter && hotel.channelType && (
+                                                  >
+                                                    <FaStar className="text-warning" />
+                                                    {hotel.rating}
+                                                    {/* Supplier the card's price comes from —
+                                                        never shown to agent-side logins
+                                                        (their results carry no supplier). */}
+                                                    {showChannelFilter && hotel.channelType && (
                                                           <span className="myop-v2-media-badge__api">
-                                                            {hotel.channelType.toUpperCase()}
-                                                          </span>
-                                                        )}
-                                                      </div>
-                                                    </div>
-                                                  </Col>
+                                                        {hotel.channelType.toUpperCase()}
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                </div>
+                                              </Col>
 
                                                   <Col md={8}>
                                                     <div className="myop-v2-hotel-card__body">
-                                                      <div>
+                                                  <div>
                                                         <div className="d-flex align-items-center mb-1 gap-2 flex-wrap">
-                                                          <h6
-                                                            style={{
-                                                              fontSize: "1rem",
-                                                              fontWeight: "600",
-                                                              marginBottom: 0,
-                                                              color: "#333",
-                                                            }}
-                                                          >
-                                                            {hotel.name || "Hotel Name Not Available"}
-                                                          </h6>
-                                                          <div className="d-flex gap-1">
-                                                            {renderStars(hotel.rating)}
-                                                          </div>
-                                                          {isHotelInPackage(hotel) && <AddedPill />}
-                                                        </div>
-
-                                                        <p
-                                                          style={{
-                                                            fontSize: "0.85rem",
-                                                            color: "#666",
-                                                            marginBottom: "6px",
-                                                          }}
-                                                        >
-                                                          📍{" "}
-                                                          {hotel.address || "Address Not Available"}
-                                                        </p>
-
-                                                        {hotel.city && (
-                                                          <span
-                                                            className="d-inline-flex align-items-center bg-light text-dark border rounded-pill px-2 py-1 mb-2"
-                                                            style={{ fontSize: "0.72rem", fontWeight: 500 }}
-                                                          >
-                                                            <FaMapMarkerAlt
-                                                              className="text-primary me-1"
-                                                              style={{ fontSize: "0.7rem" }}
-                                                            />
-                                                            {hotel.city}
-                                                          </span>
-                                                        )}
-
-                                                        {hotel.badge && (
-                                                          <span
-                                                            style={{
-                                                              // Brand red — same
-                                                              // palette as the
-                                                              // wizard indicator
-                                                              // and Next button
-                                                              // above. Was
-                                                              // green #28a745.
-                                                              backgroundColor: "#EC0B43",
-                                                              color: "white",
-                                                              padding: "3px 8px",
-                                                              borderRadius: "4px",
-                                                              fontSize: "0.72rem",
-                                                              fontWeight: "500",
-                                                              display: "inline-block",
-                                                              marginBottom: "8px",
-                                                            }}
-                                                          >
-                                                            {hotel.badge}
-                                                          </span>
-                                                        )}
+                                                      <h6
+                                                        style={{
+                                                          fontSize: "1rem",
+                                                          fontWeight: "600",
+                                                          marginBottom: 0,
+                                                          color: "#333",
+                                                        }}
+                                                      >
+                                                        {hotel.name || "Hotel Name Not Available"}
+                                                      </h6>
+                                                      <div className="d-flex gap-1">
+                                                        {renderStars(hotel.rating)}
                                                       </div>
+                                                          {isHotelInPackage(hotel) && <AddedPill />}
+                                                    </div>
+
+                                                    <p
+                                                      style={{
+                                                        fontSize: "0.85rem",
+                                                        color: "#666",
+                                                        marginBottom: "6px",
+                                                      }}
+                                                    >
+                                                      📍{" "}
+                                                      {hotel.address || "Address Not Available"}
+                                                    </p>
+
+                                                    {hotel.city && (
+                                                      <span
+                                                        className="d-inline-flex align-items-center bg-light text-dark border rounded-pill px-2 py-1 mb-2"
+                                                        style={{ fontSize: "0.72rem", fontWeight: 500 }}
+                                                      >
+                                                        <FaMapMarkerAlt
+                                                          className="text-primary me-1"
+                                                          style={{ fontSize: "0.7rem" }}
+                                                        />
+                                                        {hotel.city}
+                                                      </span>
+                                                    )}
+
+                                                    {hotel.badge && (
+                                                      <span
+                                                        style={{
+                                                          // Brand red — same
+                                                          // palette as the
+                                                          // wizard indicator
+                                                          // and Next button
+                                                          // above. Was
+                                                          // green #28a745.
+                                                          backgroundColor: "#EC0B43",
+                                                          color: "white",
+                                                          padding: "3px 8px",
+                                                          borderRadius: "4px",
+                                                          fontSize: "0.72rem",
+                                                          fontWeight: "500",
+                                                          display: "inline-block",
+                                                          marginBottom: "8px",
+                                                        }}
+                                                      >
+                                                        {hotel.badge}
+                                                      </span>
+                                                    )}
+                                                  </div>
 
                                                       <div className="myop-v2-hotel-card__footer">
                                                         <div>
-                                                          <div
-                                                            style={{
-                                                              fontSize: "1.1rem",
-                                                              fontWeight: "600",
-                                                              color: "#333",
-                                                            }}
-                                                          >
-                                                            {hotel.price
-                                                              ? `AED ${hotel.price.toLocaleString()}`
-                                                              : "Price on request"}
+                                                    <div
+                                                      style={{
+                                                        fontSize: "1.1rem",
+                                                        fontWeight: "600",
+                                                        color: "#333",
+                                                      }}
+                                                    >
+                                                      {hotel.price
+                                                        ? `AED ${hotel.price.toLocaleString()}`
+                                                        : "Price on request"}
                                                           </div>
                                                           {hotel.price && stayNights > 0 ? (
                                                             <div className="text-muted" style={{ fontSize: "0.72rem" }}>
                                                               starting rate · {stayNightsLabel}
                                                             </div>
                                                           ) : null}
-                                                        </div>
-
-                                                        <Button
-                                                          className="btn-view-rooms"
-                                                          size="sm"
-                                                          // Inline red override —
-                                                          // scoped to this page
-                                                          // only so the shared
-                                                          // .btn-view-rooms rule
-                                                          // (used by Individual
-                                                          // Hotel Search + MYOP
-                                                          // v1) stays green.
-                                                          style={{
-                                                            background: "linear-gradient(135deg, #EC0B43 0%, #C90939 100%)",
-                                                            border: "none",
-                                                          }}
-                                                          onClick={() => handleViewRooms(hotel)}
-                                                        >
-                                                          {expandedHotels[hotel.id]
-                                                            ? "Hide Rooms"
-                                                            : "View Rooms"}
-                                                        </Button>
-                                                      </div>
                                                     </div>
-                                                  </Col>
-                                                </Row>
 
-                                                {/* ── Inline Room List ── */}
-                                                {expandedHotels[hotel.id] && (
-                                                  <div className="border-top p-3 bg-light">
-                                                    {loadingRooms[hotel.id] ? (
-                                                      <div className="text-center py-4">
-                                                        <Spinner
-                                                          animation="border"
-                                                          variant="primary"
-                                                        />
-                                                        <p className="mt-2 text-muted">
-                                                          Fetching rooms...
-                                                        </p>
-                                                      </div>
-                                                    ) : hotelRooms[hotel.id]?.categories?.length > 0 ? (
-                                                      <div className="room-categories-section">
+                                                    <Button
+                                                      className="btn-view-rooms"
+                                                      size="sm"
+                                                      // Inline red override —
+                                                      // scoped to this page
+                                                      // only so the shared
+                                                      // .btn-view-rooms rule
+                                                      // (used by Individual
+                                                      // Hotel Search + MYOP
+                                                      // v1) stays green.
+                                                      style={{
+                                                        background: "linear-gradient(135deg, #EC0B43 0%, #C90939 100%)",
+                                                        border: "none",
+                                                      }}
+                                                      onClick={() => handleViewRooms(hotel)}
+                                                    >
+                                                      {expandedHotels[hotel.id]
+                                                        ? "Hide Rooms"
+                                                        : "View Rooms"}
+                                                    </Button>
+                                                  </div>
+                                                </div>
+                                              </Col>
+                                            </Row>
+
+                                            {/* ── Inline Room List ── */}
+                                            {expandedHotels[hotel.id] && (
+                                              <div className="border-top p-3 bg-light">
+                                                {loadingRooms[hotel.id] ? (
+                                                  <div className="text-center py-4">
+                                                    <Spinner
+                                                      animation="border"
+                                                      variant="primary"
+                                                    />
+                                                    <p className="mt-2 text-muted">
+                                                      Fetching rooms...
+                                                    </p>
+                                                  </div>
+                                                ) : hotelRooms[hotel.id]?.categories?.length > 0 ? (
+                                                  <div className="room-categories-section">
                                                         <div className="small text-muted mb-2">
                                                           Prices are for the whole stay ({stayNightsLabel}). Open a
                                                           category to see its rates.
                                                         </div>
                                                         {/* Every supplier block's room types (a mapped
                                                             hotel returns one block per supplier). */}
-                                                        {hotelRooms[hotel.id].categories.map((category, idx) => (
-                                                         <Accordion
+                                                    {hotelRooms[hotel.id].categories.map((category, idx) => (
+                                                     <Accordion
                       key={`${category.blockIndex ?? 0}-${category.roomCategory || ""}-${idx}`}
-                      activeKey={activeAccordion[hotel.id + "-" + idx] || null}
-                      onSelect={(eventKey) => {
-                        const key = hotel.id + "-" + idx;
-                        setActiveAccordion((prev) => ({
-                          ...prev,
-                          [key]: prev[key] === eventKey ? null : eventKey,
-                        }));
-                      }}
-                      className="mb-3"
-                    >
-                      <Accordion.Item
-                        eventKey="0"
-                        className="room-category-item border-0 shadow-sm"
-                      >
-                        <Accordion.Header className="room-category-header">
-                          <div className="d-flex justify-content-between align-items-center w-100">
+  activeKey={activeAccordion[hotel.id + "-" + idx] || null}
+  onSelect={(eventKey) => {
+    const key = hotel.id + "-" + idx;
+    setActiveAccordion((prev) => ({
+      ...prev,
+      [key]: prev[key] === eventKey ? null : eventKey,
+    }));
+  }}
+  className="mb-3"
+>
+  <Accordion.Item
+    eventKey="0"
+    className="room-category-item border-0 shadow-sm"
+  >
+    <Accordion.Header className="room-category-header">
+      <div className="d-flex justify-content-between align-items-center w-100">
 
-                            {/* LEFT CONTENT */}
-                            <div>
-                              <h6 className="mb-1 fw-bold">{category.roomCategory}</h6>
-                              <p className="mb-0 text-muted small">
-                                {category.baseRoomType}
-                              </p>
-                            </div>
+        {/* LEFT CONTENT */}
+        <div>
+          <h6 className="mb-1 fw-bold">{category.roomCategory}</h6>
+          <p className="mb-0 text-muted small">
+            {category.baseRoomType}
+          </p>
+        </div>
 
-                            {/* RIGHT CONTENT WITH ARROW */}
-                            <div className="d-flex align-items-center gap-3">
-                              <div className="text-end">
-                                <span className="fw-bold text-primary">
-                                  From {formatPrice(Math.min(...category.availableRates.map(r => packageRateTotals(r, rooms.length).selling)))}
-                                </span>
-                                <div className="small text-muted">
+        {/* RIGHT CONTENT WITH ARROW */}
+        <div className="d-flex align-items-center gap-3">
+          <div className="text-end">
+            <span className="fw-bold text-primary">
+              From {formatPrice(Math.min(...category.availableRates.map(r => packageRateTotals(r, rooms.length).selling)))}
+            </span>
+            <div className="small text-muted">
                                   {category.availableRates.length} rates · {stayNightsLabel}
-                                </div>
-                              </div>
+            </div>
+          </div>
 
-                              {/* 🔥 ARROW ICON */}
-                              <FaChevronDown
-                                style={{
-                                  transition: "transform 0.3s ease",
-                                  transform:
-                                    activeAccordion[hotel.id + "-" + idx] === "0"
-                                      ? "rotate(180deg)"
-                                      : "rotate(0deg)",
-                                }}
-                              />
-                            </div>
-                          </div>
-                        </Accordion.Header>
-                                                              <Accordion.Body className="room-rates-section p-3">
+          {/* 🔥 ARROW ICON */}
+          <FaChevronDown
+            style={{
+              transition: "transform 0.3s ease",
+              transform:
+                activeAccordion[hotel.id + "-" + idx] === "0"
+                  ? "rotate(180deg)"
+                  : "rotate(0deg)",
+            }}
+          />
+        </div>
+      </div>
+    </Accordion.Header>
+                                                          <Accordion.Body className="room-rates-section p-3">
                                                                 <Row className="g-3">
-                                                                  {category.availableRates.map(
-                                                                    (rate, rIdx) => (
-                                                                      <Col
-                                                                        key={rIdx}
+                                                              {category.availableRates.map(
+                                                                (rate, rIdx) => (
+                                                                  <Col
+                                                                    key={rIdx}
                                                                         xs={12} md={6}
-                                                                      >
-                                                                        <Card className="rate-card h-100 border-0 shadow-sm">
-                                                                          <Card.Body className="p-3">
-                                                                            <div className="rate-header mb-3 pb-2 border-bottom">
-                                                                              <div className="d-flex align-items-center gap-2 mb-2">
-                                                                                {getMealPlanIcon(
-                                                                                  rate.mealPlan
-                                                                                )}
-                                                                                <span className="fw-semibold small">
-                                                                                  {rate.mealPlan}
-                                                                                </span>
-                                                                              </div>
-                                                                              <div className="mb-1">
-                                                                                {getRoomStatusBadge(
-                                                                                  rate.roomStatus
-                                                                                )}
-                                                                              </div>
-                                                                              <div>
-                                                                                <RefundBadge rate={rate} />
-                                                                              </div>
-                                                                            </div>
+                                                                  >
+                                                                    <Card className="rate-card h-100 border-0 shadow-sm">
+                                                                      <Card.Body className="p-3">
+                                                                        <div className="rate-header mb-3 pb-2 border-bottom">
+                                                                          <div className="d-flex align-items-center gap-2 mb-2">
+                                                                            {getMealPlanIcon(
+                                                                              rate.mealPlan
+                                                                            )}
+                                                                            <span className="fw-semibold small">
+                                                                              {rate.mealPlan}
+                                                                            </span>
+                                                                          </div>
+                                                                          <div className="mb-1">
+                                                                            {getRoomStatusBadge(
+                                                                              rate.roomStatus
+                                                                            )}
+                                                                          </div>
+                                                                          <div>
+                                                                            <RefundBadge rate={rate} />
+                                                                          </div>
+                                                                        </div>
 
-                                                                            <div className="rate-pricing mb-3 text-center">
-                                                                              {/* Room-rate price — black instead of the
-                                                                                  default Bootstrap text-success green
-                                                                                  (per request). Kept fs-4 + fw-bold so
-                                                                                  the price still reads as the visual
+                                                                        <div className="rate-pricing mb-3 text-center">
+                                                                          {/* Room-rate price — black instead of the
+                                                                              default Bootstrap text-success green
+                                                                              (per request). Kept fs-4 + fw-bold so
+                                                                              the price still reads as the visual
                                                                                   anchor of the rate card. The price the
                                                                                   rate is added to the package at (agent
                                                                                   markup included). */}
-                                                                              <div className="current-price fs-4 fw-bold text-dark">
-                                                                                {formatPrice(
-                                                                                  packageRateTotals(rate, rooms.length).selling
-                                                                                )}
-                                                                              </div>
-                                                                              {rate.recommendedRetailPrice >
-                                                                                packageRateTotals(rate, rooms.length).selling && (
-                                                                                <div className="original-price text-muted text-decoration-line-through small">
-                                                                                  {formatPrice(
-                                                                                    rate.recommendedRetailPrice
-                                                                                  )}
-                                                                                </div>
+                                                                          <div className="current-price fs-4 fw-bold text-dark">
+                                                                            {formatPrice(
+                                                                              packageRateTotals(rate, rooms.length).selling
+                                                                            )}
+                                                                          </div>
+                                                                          {rate.recommendedRetailPrice >
+                                                                            packageRateTotals(rate, rooms.length).selling && (
+                                                                            <div className="original-price text-muted text-decoration-line-through small">
+                                                                              {formatPrice(
+                                                                                rate.recommendedRetailPrice
                                                                               )}
+                                                                            </div>
+                                                                          )}
                                                                               {/* The rate returned by the room search is
                                                                                   the total for the whole stay (the booking
                                                                                   page divides it by nights for its date-
@@ -3950,155 +3967,155 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                                                                 {stayNights > 0
                                                                                   ? `total for ${stayNightsLabel}`
                                                                                   : "total for the stay"}
-                                                                              </div>
-                                                                            </div>
+                                                                          </div>
+                                                                        </div>
 
-                                                                            <div className="rate-features mb-3">
-                                                                              <div className="feature-item d-flex align-items-start gap-2 mb-1">
-                                                                                <FaInfoCircle
+                                                                        <div className="rate-features mb-3">
+                                                                          <div className="feature-item d-flex align-items-start gap-2 mb-1">
+                                                                            <FaInfoCircle
+                                                                              className="text-muted mt-1"
+                                                                              size={12}
+                                                                            />
+                                                                            <span className="small">
+                                                                              {rate.contractLabel}
+                                                                            </span>
+                                                                          </div>
+                                                                          {rate.cancellationPolicies &&
+                                                                            rate.cancellationPolicies
+                                                                              .length > 0 &&
+                                                                            typeof rate
+                                                                              .cancellationPolicies[0] ===
+                                                                              "object" && (
+                                                                              <div className="feature-item d-flex align-items-start gap-2">
+                                                                                <FaShieldAlt
                                                                                   className="text-muted mt-1"
                                                                                   size={12}
                                                                                 />
-                                                                                <span className="small">
-                                                                                  {rate.contractLabel}
+                                                                                <span
+                                                                                  className="small"
+                                                                                  title={
+                                                                                    rate
+                                                                                      .cancellationPolicies[0]
+                                                                                      .policyText
+                                                                                  }
+                                                                                >
+                                                                                  Cancellation Policy
+                                                                                  Applies
                                                                                 </span>
                                                                               </div>
-                                                                              {rate.cancellationPolicies &&
-                                                                                rate.cancellationPolicies
-                                                                                  .length > 0 &&
-                                                                                typeof rate
-                                                                                  .cancellationPolicies[0] ===
-                                                                                  "object" && (
-                                                                                  <div className="feature-item d-flex align-items-start gap-2">
-                                                                                    <FaShieldAlt
-                                                                                      className="text-muted mt-1"
-                                                                                      size={12}
-                                                                                    />
-                                                                                    <span
-                                                                                      className="small"
-                                                                                      title={
-                                                                                        rate
-                                                                                          .cancellationPolicies[0]
-                                                                                          .policyText
-                                                                                      }
-                                                                                    >
-                                                                                      Cancellation Policy
-                                                                                      Applies
-                                                                                    </span>
-                                                                                  </div>
-                                                                                )}
-                                                                            </div>
+                                                                            )}
+                                                                        </div>
 
-                                                                            <div className="d-grid gap-2">
-                                                                              <Button
-                                                                                variant="primary"
-                                                                                size="sm"
-                                                                                onClick={() =>
-                                                                                  handleAddToCart(
-                                                                                    hotel.id,
-                                                                                    rate,
-                                                                                    category
-                                                                                  )
-                                                                                }
-                                                                              >
-                                                                                Add to Package
-                                                                              </Button>
-                                                                            </div>
-                                                                          </Card.Body>
-                                                                        </Card>
-                                                                      </Col>
-                                                                    )
-                                                                  )}
-                                                                </Row>
-                                                              </Accordion.Body>
-                                                            </Accordion.Item>
-                                                          </Accordion>
-                                                        ))}
-                                                      </div>
-                                                    ) : (
-                                                      <div className="text-center py-3 text-muted">
-                                                        No rooms available.
-                                                      </div>
-                                                    )}
+                                                                        <div className="d-grid gap-2">
+                                                                          <Button
+                                                                            variant="primary"
+                                                                            size="sm"
+                                                                            onClick={() =>
+                                                                              handleAddToCart(
+                                                                                hotel.id,
+                                                                                rate,
+                                                                                category
+                                                                              )
+                                                                            }
+                                                                          >
+                                                                            Add to Package
+                                                                          </Button>
+                                                                        </div>
+                                                                      </Card.Body>
+                                                                    </Card>
+                                                                  </Col>
+                                                                )
+                                                              )}
+                                                            </Row>
+                                                          </Accordion.Body>
+                                                        </Accordion.Item>
+                                                      </Accordion>
+                                                    ))}
+                                                  </div>
+                                                ) : (
+                                                  <div className="text-center py-3 text-muted">
+                                                    No rooms available.
                                                   </div>
                                                 )}
                                               </div>
-                                            </Col>
-                                          ))
-                                        ) : (
-                                          <Col xs={12}>
+                                            )}
+                                          </div>
+                                        </Col>
+                                      ))
+                                    ) : (
+                                      <Col xs={12}>
                                             <Card className="shadow-sm rounded-xl myop-v2-static-card">
-                                              <Card.Body className="text-center text-muted py-5">
-                                                <FaSearch className="display-4 text-muted mb-3" />
-                                                <h5>No results found</h5>
-                                                <p>
-                                                  {channelType.length > 0
-                                                    ? `No hotels found for selected channel(s): ${channelType
-                                                        .map((c) => c.label)
-                                                        .join(", ")}`
-                                                    : hasActiveFilters
-                                                    ? "No hotels match your current filters. Try adjusting or clearing some filters."
-                                                    : "Try adjusting your search criteria."}
-                                                </p>
-                                                {hasActiveFilters && (
-                                                  <Button
-                                                    variant="outline-primary"
-                                                    size="sm"
-                                                    onClick={clearAllFilters}
-                                                  >
-                                                    Clear All Filters
-                                                  </Button>
-                                                )}
-                                              </Card.Body>
-                                            </Card>
-                                          </Col>
-                                        )}
-                                      </Row>
+                                          <Card.Body className="text-center text-muted py-5">
+                                            <FaSearch className="display-4 text-muted mb-3" />
+                                            <h5>No results found</h5>
+                                            <p>
+                                              {channelType.length > 0
+                                                ? `No hotels found for selected channel(s): ${channelType
+                                                    .map((c) => c.label)
+                                                    .join(", ")}`
+                                                : hasActiveFilters
+                                                ? "No hotels match your current filters. Try adjusting or clearing some filters."
+                                                : "Try adjusting your search criteria."}
+                                            </p>
+                                            {hasActiveFilters && (
+                                              <Button
+                                                variant="outline-primary"
+                                                size="sm"
+                                                onClick={clearAllFilters}
+                                              >
+                                                Clear All Filters
+                                              </Button>
+                                            )}
+                                          </Card.Body>
+                                        </Card>
+                                      </Col>
                                     )}
+                                  </Row>
+                                )}
 
-                                    {/* ── Bottom pagination ── */}
-                                    {filteredResults.length > 0 && (
-                                      <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-4">
-                                        <small className="text-muted fw-semibold">
-                                          Showing {startEntry}–{endEntry} of {totalElements}{" "}
-                                          results
-                                        </small>
-                                        <Pagination className="mb-0 pagination-modern">
-                                          <Pagination.Prev
-                                            disabled={currentPageIndex === 0}
-                                            onClick={() => goToPage(currentPageIndex - 1)}
-                                          />
-                                          {pageNumbers.map((n) => (
-                                            <Pagination.Item
-                                              key={n}
-                                              active={n === currentPageIndex + 1}
-                                              onClick={() => goToPage(n - 1)}
-                                            >
-                                              {n}
-                                            </Pagination.Item>
-                                          ))}
-                                          <Pagination.Next
-                                            disabled={currentPageIndex >= effectiveTotalPages - 1}
-                                            onClick={() => goToPage(currentPageIndex + 1)}
-                                          />
-                                        </Pagination>
-                                      </div>
-                                    )}
+                                {/* ── Bottom pagination ── */}
+                                {filteredResults.length > 0 && (
+                                  <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-4">
+                                    <small className="text-muted fw-semibold">
+                                      Showing {startEntry}–{endEntry} of {totalElements}{" "}
+                                      results
+                                    </small>
+                                    <Pagination className="mb-0 pagination-modern">
+                                      <Pagination.Prev
+                                        disabled={currentPageIndex === 0}
+                                        onClick={() => goToPage(currentPageIndex - 1)}
+                                      />
+                                      {pageNumbers.map((n) => (
+                                        <Pagination.Item
+                                          key={n}
+                                          active={n === currentPageIndex + 1}
+                                          onClick={() => goToPage(n - 1)}
+                                        >
+                                          {n}
+                                        </Pagination.Item>
+                                      ))}
+                                      <Pagination.Next
+                                        disabled={currentPageIndex >= effectiveTotalPages - 1}
+                                        onClick={() => goToPage(currentPageIndex + 1)}
+                                      />
+                                    </Pagination>
+                                  </div>
+                                )}
 
-                                  </Col>
-                                  {/* end right Col */}
-                                </Row>
-                              </div>
-                            </div>
-                          )}
-                        </Card.Body>
-                      </Card>
-                  )}
+                              </Col>
+                              {/* end right Col */}
+                            </Row>
+                          </div>
+                        </div>
+                      )}
+                    </Card.Body>
+                  </Card>
+              )}
 
-                  {/* ── TRANSFER ── */}
-                  {wizardSteps[currentStepIdx]?.key === "transfer" && (
+              {/* ── TRANSFER ── */}
+              {wizardSteps[currentStepIdx]?.key === "transfer" && (
                       <Card className="border-0 shadow-sm rounded-4 myop-v2-step">
-                        <Card.Body>
+                    <Card.Body>
                           {/* No step intro here: the highlighted step pill names
                               the step, the pickup & drop-off card below carries
                               the instructions, and "Your package" shows the count. */}
@@ -4127,17 +4144,17 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             </div>
                           )}
 
-                          {/* ── Pickup / Dropoff selectors ──
-                              Always visible on the transfer step (even when the
-                              cab list comes back empty) — the operator needs
-                              them to satisfy the wizard's pickup+dropoff
-                              requirement, and they're populated independently
-                              from the cab list (via /cab-search/lookup-by-
-                              destination). Selections persist to sessionStorage
-                              and are stamped onto each cab DTO at booking save.
+                      {/* ── Pickup / Dropoff selectors ──
+                          Always visible on the transfer step (even when the
+                          cab list comes back empty) — the operator needs
+                          them to satisfy the wizard's pickup+dropoff
+                          requirement, and they're populated independently
+                          from the cab list (via /cab-search/lookup-by-
+                          destination). Selections persist to sessionStorage
+                          and are stamped onto each cab DTO at booking save.
                               Pairs with a manual "Refresh results" button so
-                              the operator can retry the search after picking
-                              locations / when the prefetch returned empty. */}
+                          the operator can retry the search after picking
+                          locations / when the prefetch returned empty. */}
                           <div className="myop-v2-selector-card">
                             <div className="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
                               <span className="fw-semibold text-dark">
@@ -4148,124 +4165,124 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                 Needed to continue · used for every transfer added on this step
                               </span>
                             </div>
-                            {isMultiCity && (
-                              <div
-                                className="d-flex align-items-center bg-light border rounded-2 px-3 py-2 mb-3"
-                                style={{ fontSize: "0.85rem" }}
-                              >
-                                <FaMapMarkerAlt className="text-primary me-2" />
-                                {isCitySelectable ? (
-                                  <span>
-                                    Setting pickup &amp; drop-off for{" "}
-                                    <strong>
-                                      {searchedCities.find((c) => c.id === cityFilter)?.label ||
-                                        "this city"}
-                                    </strong>
-                                    . Each city keeps its own selection.
-                                  </span>
-                                ) : (
-                                  <span>
-                                    Select a city tab above to set its pickup &amp; drop-off.
-                                  </span>
+                          {isMultiCity && (
+                            <div
+                              className="d-flex align-items-center bg-light border rounded-2 px-3 py-2 mb-3"
+                              style={{ fontSize: "0.85rem" }}
+                            >
+                              <FaMapMarkerAlt className="text-primary me-2" />
+                              {isCitySelectable ? (
+                                <span>
+                                  Setting pickup &amp; drop-off for{" "}
+                                  <strong>
+                                    {searchedCities.find((c) => c.id === cityFilter)?.label ||
+                                      "this city"}
+                                  </strong>
+                                  . Each city keeps its own selection.
+                                </span>
+                              ) : (
+                                <span>
+                                  Select a city tab above to set its pickup &amp; drop-off.
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <Row className="g-3 align-items-end">
+                            <Col md={5}>
+                              <Form.Label className="fw-semibold">
+                                Pickup <span className="text-danger">*</span>
+                              </Form.Label>
+                              <Select
+                                classNamePrefix="rs"
+                                isClearable
+                                isDisabled={!isCitySelectable}
+                                isLoading={cabLookupLoading}
+                                options={withSupplierLocations(supplierPickupOptions)}
+                                filterOption={transferLocationFilter}
+                                onInputChange={(value, meta) => {
+                                  if (meta.action === "input-change") lookupSupplierLocations("pickup", value);
+                                  return value;
+                                }}
+                                value={transferPickupZone}
+                                placeholder="Select pickup location"
+                                onChange={handlePickupChange}
+                                formatOptionLabel={(opt) => (
+                                  <div>
+                                    <div>{opt.label}</div>
+                                    {opt.subtitle && (
+                                      <small className="text-muted">{opt.subtitle}</small>
+                                    )}
+                                  </div>
                                 )}
-                              </div>
-                            )}
-                            <Row className="g-3 align-items-end">
-                              <Col md={5}>
-                                <Form.Label className="fw-semibold">
-                                  Pickup <span className="text-danger">*</span>
-                                </Form.Label>
-                                <Select
-                                  classNamePrefix="rs"
-                                  isClearable
-                                  isDisabled={!isCitySelectable}
-                                  isLoading={cabLookupLoading}
-                                  options={withSupplierLocations(supplierPickupOptions)}
-                                  filterOption={transferLocationFilter}
-                                  onInputChange={(value, meta) => {
-                                    if (meta.action === "input-change") lookupSupplierLocations("pickup", value);
-                                    return value;
-                                  }}
-                                  value={transferPickupZone}
-                                  placeholder="Select pickup location"
-                                  onChange={handlePickupChange}
-                                  formatOptionLabel={(opt) => (
-                                    <div>
-                                      <div>{opt.label}</div>
-                                      {opt.subtitle && (
-                                        <small className="text-muted">{opt.subtitle}</small>
-                                      )}
-                                    </div>
-                                  )}
-                                  menuPortalTarget={document.body}
-                                  menuPosition="fixed"
-                                  styles={{
-                                    menuPortal: (base) => ({ ...base, zIndex: 9999 }),
-                                    menu: (base) => ({ ...base, zIndex: 9999 }),
-                                  }}
-                                  noOptionsMessage={() =>
-                                    cabLookupLoading ? "Loading…" : "No locations found"
-                                  }
-                                />
-                              </Col>
-                              <Col md={5}>
-                                <Form.Label className="fw-semibold">
-                                  Dropoff <span className="text-danger">*</span>
-                                </Form.Label>
-                                <Select
-                                  classNamePrefix="rs"
-                                  isClearable
-                                  isDisabled={!isCitySelectable}
-                                  isLoading={cabLookupLoading}
-                                  options={withSupplierLocations(supplierDropoffOptions)}
-                                  filterOption={transferLocationFilter}
-                                  onInputChange={(value, meta) => {
-                                    if (meta.action === "input-change") lookupSupplierLocations("dropoff", value);
-                                    return value;
-                                  }}
-                                  value={transferDropoffZone}
-                                  placeholder="Select dropoff location"
-                                  onChange={handleDropoffChange}
-                                  formatOptionLabel={(opt) => (
-                                    <div>
-                                      <div>{opt.label}</div>
-                                      {opt.subtitle && (
-                                        <small className="text-muted">{opt.subtitle}</small>
-                                      )}
-                                    </div>
-                                  )}
-                                  menuPortalTarget={document.body}
-                                  menuPosition="fixed"
-                                  styles={{
-                                    menuPortal: (base) => ({ ...base, zIndex: 9999 }),
-                                    menu: (base) => ({ ...base, zIndex: 9999 }),
-                                  }}
-                                  noOptionsMessage={() =>
-                                    cabLookupLoading ? "Loading…" : "No locations found"
-                                  }
-                                />
-                              </Col>
-                              <Col md={2} className="d-grid">
-                                <Button
-                                  variant="primary"
-                                  onClick={handleTransferSearchSubmit}
-                                  disabled={transferLoading}
-                                  title="Re-run the transfer search with the current criteria"
-                                >
-                                  {transferLoading ? (
-                                    <>
-                                      <Spinner animation="border" size="sm" className="me-2" />
-                                      Searching…
-                                    </>
-                                  ) : (
-                                    <>
-                                      <FaSearch className="me-2" />
+                                menuPortalTarget={document.body}
+                                menuPosition="fixed"
+                                styles={{
+                                  menuPortal: (base) => ({ ...base, zIndex: 9999 }),
+                                  menu: (base) => ({ ...base, zIndex: 9999 }),
+                                }}
+                                noOptionsMessage={() =>
+                                  cabLookupLoading ? "Loading…" : "No locations found"
+                                }
+                              />
+                            </Col>
+                            <Col md={5}>
+                              <Form.Label className="fw-semibold">
+                                Dropoff <span className="text-danger">*</span>
+                              </Form.Label>
+                              <Select
+                                classNamePrefix="rs"
+                                isClearable
+                                isDisabled={!isCitySelectable}
+                                isLoading={cabLookupLoading}
+                                options={withSupplierLocations(supplierDropoffOptions)}
+                                filterOption={transferLocationFilter}
+                                onInputChange={(value, meta) => {
+                                  if (meta.action === "input-change") lookupSupplierLocations("dropoff", value);
+                                  return value;
+                                }}
+                                value={transferDropoffZone}
+                                placeholder="Select dropoff location"
+                                onChange={handleDropoffChange}
+                                formatOptionLabel={(opt) => (
+                                  <div>
+                                    <div>{opt.label}</div>
+                                    {opt.subtitle && (
+                                      <small className="text-muted">{opt.subtitle}</small>
+                                    )}
+                                  </div>
+                                )}
+                                menuPortalTarget={document.body}
+                                menuPosition="fixed"
+                                styles={{
+                                  menuPortal: (base) => ({ ...base, zIndex: 9999 }),
+                                  menu: (base) => ({ ...base, zIndex: 9999 }),
+                                }}
+                                noOptionsMessage={() =>
+                                  cabLookupLoading ? "Loading…" : "No locations found"
+                                }
+                              />
+                            </Col>
+                            <Col md={2} className="d-grid">
+                              <Button
+                                variant="primary"
+                                onClick={handleTransferSearchSubmit}
+                                disabled={transferLoading}
+                                title="Re-run the transfer search with the current criteria"
+                              >
+                                {transferLoading ? (
+                                  <>
+                                    <Spinner animation="border" size="sm" className="me-2" />
+                                    Searching…
+                                  </>
+                                ) : (
+                                  <>
+                                    <FaSearch className="me-2" />
                                       Refresh
-                                    </>
-                                  )}
-                                </Button>
-                              </Col>
-                            </Row>
+                                  </>
+                                )}
+                              </Button>
+                            </Col>
+                          </Row>
                             {/* Field errors live in their own row so the
                                 controls above stay level with each other. */}
                             {(transferZoneErrors.pickup || transferZoneErrors.dropoff) && (
@@ -4295,79 +4312,79 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             </div>
                           </div>
 
-                          {supplierTransferSearching && !transferLoading && (
+                      {supplierTransferSearching && !transferLoading && (
                             <div className="d-flex align-items-center gap-2 text-muted small mb-3">
-                              <Spinner animation="border" size="sm" />
-                              {isAgentLogin()
-                                ? "Searching more transfer options…"
-                                : "Searching IWay transfers…"}
-                            </div>
-                          )}
+                          <Spinner animation="border" size="sm" />
+                          {isAgentLogin()
+                            ? "Searching more transfer options…"
+                            : "Searching IWay transfers…"}
+                        </div>
+                      )}
 
-                          {/* Why the supplier search found nothing for this city —
-                              most often a pickup / drop-off picked from our own
-                              locations, which reach iWay only once mapped. */}
-                          {(() => {
-                            const notice =
-                              !supplierTransferSearching && !transferLoading
-                                ? supplierTransferNotices[isMultiCity ? cityFilter : ""]
-                                : null;
-                            if (!notice) return null;
-                            const agentView = isAgentLogin();
-                            let message;
-                            if (notice.noOffers) {
-                              message = agentView
-                                ? "No more transfer options for this route."
-                                : "IWay returned no offers for this route.";
-                            } else {
-                              const both = notice.pickup && notice.dropoff;
-                              const ends = both
-                                ? "pickup and drop-off"
-                                : notice.pickup
-                                  ? "pickup"
-                                  : "drop-off";
-                              message = agentView
-                                ? `For more transfer options, choose the ${ends} from the OTHER LOCATIONS list (type at least 2 letters).`
-                                : `IWay returned no transfers: the ${ends} ${
-                                    both ? "are your own locations" : "is one of your own locations"
-                                  }, which reach IWay only when mapped under Manage Masters → Transfer Location Mapping (sub-locations can't be mapped). Choose ${
-                                    both ? "them" : "it"
-                                  } from the IWAY LOCATIONS list instead (type at least 2 letters).`;
-                            }
-                            return (
+                      {/* Why the supplier search found nothing for this city —
+                          most often a pickup / drop-off picked from our own
+                          locations, which reach iWay only once mapped. */}
+                      {(() => {
+                        const notice =
+                          !supplierTransferSearching && !transferLoading
+                            ? supplierTransferNotices[isMultiCity ? cityFilter : ""]
+                            : null;
+                        if (!notice) return null;
+                        const agentView = isAgentLogin();
+                        let message;
+                        if (notice.noOffers) {
+                          message = agentView
+                            ? "No more transfer options for this route."
+                            : "IWay returned no offers for this route.";
+                        } else {
+                          const both = notice.pickup && notice.dropoff;
+                          const ends = both
+                            ? "pickup and drop-off"
+                            : notice.pickup
+                              ? "pickup"
+                              : "drop-off";
+                          message = agentView
+                            ? `For more transfer options, choose the ${ends} from the OTHER LOCATIONS list (type at least 2 letters).`
+                            : `IWay returned no transfers: the ${ends} ${
+                                both ? "are your own locations" : "is one of your own locations"
+                              }, which reach IWay only when mapped under Manage Masters → Transfer Location Mapping (sub-locations can't be mapped). Choose ${
+                                both ? "them" : "it"
+                              } from the IWAY LOCATIONS list instead (type at least 2 letters).`;
+                        }
+                        return (
                               <div className="myop-v2-hint small">
                                 <FaInfoCircle className="text-primary mt-1 flex-shrink-0" />
-                                <span>{message}</span>
-                              </div>
-                            );
-                          })()}
+                            <span>{message}</span>
+                          </div>
+                        );
+                      })()}
 
-                          {transferLoading && (
+                      {transferLoading && (
                             <Card className="shadow-sm rounded-xl mb-4 myop-v2-static-card">
-                              <Card.Body className="text-center py-5">
-                                <div className="results-loader">
-                                  <div className="loader-ring">
-                                    <span></span><span></span><span></span><span></span>
-                                  </div>
-                                  <h4 className="text-primary fw-bold mt-3 mb-1">
-                                    Searching Transfers...
-                                  </h4>
-                                  <p className="text-muted small mb-0">
-                                    Finding available transfer options
-                                  </p>
-                                </div>
-                              </Card.Body>
-                            </Card>
-                          )}
-
-                          {!hasTransferSearched && !transferLoading && (
-                            <div className="text-center text-muted py-4">
-                              <Spinner animation="border" className="mb-3" />
-                              <h6>Loading available transfers…</h6>
+                          <Card.Body className="text-center py-5">
+                            <div className="results-loader">
+                              <div className="loader-ring">
+                                <span></span><span></span><span></span><span></span>
+                              </div>
+                              <h4 className="text-primary fw-bold mt-3 mb-1">
+                                Searching Transfers...
+                              </h4>
+                              <p className="text-muted small mb-0">
+                                Finding available transfer options
+                              </p>
                             </div>
-                          )}
+                          </Card.Body>
+                        </Card>
+                      )}
 
-                          {hasTransferSearched && !transferLoading && allTransfers.length > 0 && (
+                      {!hasTransferSearched && !transferLoading && (
+                            <div className="text-center text-muted py-4">
+                          <Spinner animation="border" className="mb-3" />
+                          <h6>Loading available transfers…</h6>
+                        </div>
+                      )}
+
+                      {hasTransferSearched && !transferLoading && allTransfers.length > 0 && (
                             <div>
                               <h6 className="fw-bold mb-3">
                                 Transfer Results ({filteredTransfers.length})
@@ -4376,257 +4393,262 @@ const [activeAccordion, setActiveAccordion] = useState({});
                               {/* Channel — same rows and LIVE/OFF badges as
                                   /new-booking/cab (Inhouse / IWay). Hidden for
                                   agent-side logins. */}
-                              {showChannelFilter && (
+                          {showChannelFilter && (
                                 <div className="d-flex flex-wrap align-items-center gap-3 bg-light border rounded-2 px-3 py-2 mb-3 small">
                                   <span className="fw-semibold text-dark">Channel</span>
-                                  {transferChannelRows.rows.map(({ value, label }) => {
-                                    const isLive = transferChannelRows.live.has(value);
-                                    return (
-                                      <div
-                                        key={value}
+                                    {transferChannelRows.rows.map(({ value, label }) => {
+                                      const isLive = transferChannelRows.live.has(value);
+                                      return (
+                                        <div
+                                          key={value}
                                         className="d-flex align-items-center gap-2"
-                                        style={{ minHeight: 26 }}
-                                      >
-                                        <Form.Check
-                                          type="checkbox"
-                                          className="mb-0"
-                                          id={`pkg-transfer-channel-${value}`}
-                                          label={label}
-                                          checked={selectedTransferChannels.includes(value)}
-                                          onChange={(e) =>
-                                            setSelectedTransferChannels((prev) =>
-                                              e.target.checked
-                                                ? [...prev, value]
-                                                : prev.filter((x) => x !== value)
-                                            )
-                                          }
-                                        />
-                                        <span
-                                          title={
-                                            isLive
-                                              ? "Transfers from this channel are in the results"
-                                              : "No transfers from this channel in the results"
-                                          }
-                                          style={{
-                                            fontSize: "0.65rem",
-                                            fontWeight: 700,
-                                            padding: "1px 6px",
-                                            borderRadius: 10,
-                                            lineHeight: 1.4,
-                                            color: "#fff",
-                                            backgroundColor: isLive ? "#198754" : "#dc3545",
-                                            whiteSpace: "nowrap",
-                                          }}
+                                          style={{ minHeight: 26 }}
                                         >
-                                          {isLive ? "LIVE" : "OFF"}
-                                        </span>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
+                                          <Form.Check
+                                            type="checkbox"
+                                          className="mb-0"
+                                            id={`pkg-transfer-channel-${value}`}
+                                            label={label}
+                                            checked={selectedTransferChannels.includes(value)}
+                                            onChange={(e) =>
+                                              setSelectedTransferChannels((prev) =>
+                                                e.target.checked
+                                                  ? [...prev, value]
+                                                  : prev.filter((x) => x !== value)
+                                              )
+                                            }
+                                          />
+                                          <span
+                                            title={
+                                              isLive
+                                                ? "Transfers from this channel are in the results"
+                                                : "No transfers from this channel in the results"
+                                            }
+                                            style={{
+                                              fontSize: "0.65rem",
+                                              fontWeight: 700,
+                                              padding: "1px 6px",
+                                              borderRadius: 10,
+                                              lineHeight: 1.4,
+                                              color: "#fff",
+                                              backgroundColor: isLive ? "#198754" : "#dc3545",
+                                              whiteSpace: "nowrap",
+                                            }}
+                                          >
+                                            {isLive ? "LIVE" : "OFF"}
+                                          </span>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                          )}
 
-                              {filteredTransfers.length === 0 && (
-                                <div className="text-center text-muted py-4">
-                                  {selectedTransferChannels.length > 0
-                                    ? "No transfers found for the selected channel(s)."
-                                    : "No transfers found for the selected city."}
-                                </div>
-                              )}
+                          {filteredTransfers.length === 0 && (
+                            <div className="text-center text-muted py-4">
+                              {selectedTransferChannels.length > 0
+                                ? "No transfers found for the selected channel(s)."
+                                : "No transfers found for the selected city."}
+                            </div>
+                          )}
 
-                              <Row className="g-4">
-                                {filteredTransfers.map((cab) => (
+                          <Row className="g-4">
+                            {filteredTransfers.map((cab) => (
                                   <Col key={cab.cabid} xs={12}>
                                     <Card
                                       className={`shadow-sm myop-v2-static-card myop-v2-result-card ${isCabInPackage(cab) ? "is-added" : ""}`.trim()}
                                       style={{ borderRadius: "12px" }}
-                                    >
-                                      <Card.Body>
-                                        <Row className="mb-3">
+                              >
+                                  <Card.Body>
+                                    <Row className="mb-3">
                                           <Col md={4} sm={5} xs={12} className="mb-3 mb-md-0">
-                                            <div
+                                        <div
                                               className="myop-v2-ratio-16x9"
                                               style={{ borderRadius: "8px" }}
-                                            >
-                                              <LazyImage src={cab.cabpic} alt={cab.cabname} />
-                                            </div>
-                                          </Col>
-                                          <Col
+                                        >
+                                          <LazyImage src={cab.cabpic} alt={cab.cabname} />
+                                        </div>
+                                      </Col>
+                                      <Col
                                             md={8}
                                             sm={7}
-                                            xs={12}
-                                            className="d-flex align-items-center"
-                                          >
-                                            <div>
+                                        xs={12}
+                                        className="d-flex align-items-center"
+                                      >
+                                        <div>
                                               <div className="d-flex align-items-center gap-2 flex-wrap mb-2">
-                                                <h5
+                                          <h5
                                                   className="fw-bold mb-0"
-                                                  style={{ fontSize: "1.5rem", color: "#333" }}
-                                                >
-                                                  {cab.cabname || "Transfer Vehicle"}
-                                                </h5>
+                                            style={{ fontSize: "1.5rem", color: "#333" }}
+                                          >
+                                            {cab.cabname || "Transfer Vehicle"}
+                                          </h5>
                                                 {isCabInPackage(cab) && <AddedPill />}
                                               </div>
-                                              {cab.cityName && (
-                                                <span
-                                                  className="d-inline-flex align-items-center bg-light text-dark border rounded-pill px-2 py-1 mb-2"
-                                                  style={{ fontSize: "0.72rem", fontWeight: 500 }}
-                                                >
-                                                  <FaMapMarkerAlt
-                                                    className="text-primary me-1"
-                                                    style={{ fontSize: "0.7rem" }}
-                                                  />
-                                                  {cab.cityName}
-                                                </span>
-                                              )}
-                                              {cab.cabdetails && (
-                                                <p
-                                                  className="text-muted mb-0"
-                                                  style={{ fontSize: "0.9rem" }}
-                                                >
-                                                  {cab.cabdetails}
-                                                </p>
-                                              )}
-                                            </div>
-                                          </Col>
-                                        </Row>
+                                          {cab.cityName && (
+                                            <span
+                                              className="d-inline-flex align-items-center bg-light text-dark border rounded-pill px-2 py-1 mb-2"
+                                              style={{ fontSize: "0.72rem", fontWeight: 500 }}
+                                            >
+                                              <FaMapMarkerAlt
+                                                className="text-primary me-1"
+                                                style={{ fontSize: "0.7rem" }}
+                                              />
+                                              {cab.cityName}
+                                            </span>
+                                          )}
+                                          {cab.cabdetails && (
+                                            <p
+                                              className="text-muted mb-0"
+                                              style={{ fontSize: "0.9rem" }}
+                                            >
+                                              {cab.cabdetails}
+                                            </p>
+                                          )}
+                                        </div>
+                                      </Col>
+                                    </Row>
 
-                                        {cab.searchCabDetailsDTO &&
-                                          cab.searchCabDetailsDTO.length > 0 && (
-                                            <div className="table-responsive">
+                                    {cab.searchCabDetailsDTO &&
+                                      cab.searchCabDetailsDTO.length > 0 && (
+                                        <div className="table-responsive">
                                               <Table striped bordered hover className="mb-0 myop-v2-transfer-table">
                                                 <thead>
-                                                  <tr>
+                                              <tr>
                                                     <th>
-                                                      Transfer Option
-                                                    </th>
+                                                  Transfer Option
+                                                </th>
                                                     <th>
-                                                      Share Type
-                                                    </th>
+                                                  Share Type
+                                                </th>
                                                     <th>
-                                                      Total Price
-                                                    </th>
+                                                  Total Price
+                                                </th>
                                                     <th className="myop-v2-col-action">
-                                                      Action
-                                                    </th>
-                                                  </tr>
-                                                </thead>
-                                                <tbody>
-                                                  {cab.searchCabDetailsDTO.map((detail, idx) => {
-                                                    const rate =
-                                                      detail.types === "SIC"
-                                                        ? detail.sicRate
-                                                        : detail.privateRate;
-                                                    const totalRate =
-                                                      detail.totalRateWithoutMrk || rate || 0;
-                                                    const uniqueId = `${cab.cabid}-${detail.dropDetails}-${detail.paxDetails}-${detail.types}`;
-                                                    const isAdding = addingTransferId === uniqueId;
+                                                  Action
+                                                </th>
+                                              </tr>
+                                            </thead>
+                                            <tbody>
+                                              {cab.searchCabDetailsDTO.map((detail, idx) => {
+                                                const rate =
+                                                  detail.types === "SIC"
+                                                    ? detail.sicRate
+                                                    : detail.privateRate;
+                                                // The agent's price (with its markup),
+                                                // the figure the cart charges.
+                                                const totalRate =
+                                                  detail.totalRate ||
+                                                  detail.totalRateWithoutMrk ||
+                                                  rate ||
+                                                  0;
+                                                const uniqueId = `${cab.cabid}-${detail.dropDetails}-${detail.paxDetails}-${detail.types}`;
+                                                const isAdding = addingTransferId === uniqueId;
 
-                                                    return (
-                                                      <tr key={idx}>
+                                                return (
+                                                  <tr key={idx}>
                                                         <td data-label="Transfer Option">
-                                                          {detail.location || "N/A"} -{" "}
-                                                          {detail.dropOff || "N/A"}
-                                                        </td>
+                                                      {detail.location || "N/A"} -{" "}
+                                                      {detail.dropOff || "N/A"}
+                                                    </td>
                                                         <td data-label="Share Type">
-                                                          <span
-                                                            style={{
-                                                              fontSize: "0.9rem",
-                                                              fontWeight: 600,
-                                                              color: "#333",
-                                                            }}
-                                                          >
-                                                            {detail.types}
-                                                          </span>
-                                                        </td>
+                                                      <span
+                                                        style={{
+                                                          fontSize: "0.9rem",
+                                                          fontWeight: 600,
+                                                          color: "#333",
+                                                        }}
+                                                      >
+                                                        {detail.types}
+                                                      </span>
+                                                    </td>
                                                         <td data-label="Total Price">
-                                                          <span
+                                                      <span
+                                                        style={{
+                                                          fontSize: "1rem",
+                                                          fontWeight: "600",
+                                                          color: "#333",
+                                                        }}
+                                                      >
+                                                        AED {totalRate.toLocaleString()}
+                                                      </span>
+                                                    </td>
+                                                        <td data-label="Action" className="myop-v2-col-action">
+                                                      <OverlayTrigger
+                                                        placement="top"
+                                                        overlay={
+                                                          !hasHotelInCart ? (
+                                                            <Tooltip id={`tooltip-transfer-${idx}`}>
+                                                                  Add a hotel room on the Hotel step first — transfers unlock once a room is in your package
+                                                            </Tooltip>
+                                                          ) : <></>
+                                                        }
+                                                      >
+                                                        <span className="d-inline-block">
+                                                          <Button
+                                                            // variant left off — inline red styling
+                                                            // takes over so this button matches the
+                                                            // brand-red View Rooms / Next / Rate
+                                                            // Available treatment elsewhere on this
+                                                            // page. Was variant="success" (green).
+                                                            size="sm"
+                                                            className="add-transfer-to-cart"
+                                                            onClick={() =>
+                                                              handleAddTransferToCart(cab, detail)
+                                                            }
+                                                            disabled={isAdding || !hasHotelInCart}
                                                             style={{
-                                                              fontSize: "1rem",
-                                                              fontWeight: "600",
-                                                              color: "#333",
+                                                              minWidth: "120px",
+                                                              pointerEvents: !hasHotelInCart ? 'none' : 'auto',
+                                                              background: "#EC0B43",
+                                                              borderColor: "#EC0B43",
+                                                              color: "#fff",
                                                             }}
                                                           >
-                                                            AED {totalRate.toLocaleString()}
-                                                          </span>
-                                                        </td>
-                                                        <td data-label="Action" className="myop-v2-col-action">
-                                                          <OverlayTrigger
-                                                            placement="top"
-                                                            overlay={
-                                                              !hasHotelInCart ? (
-                                                                <Tooltip id={`tooltip-transfer-${idx}`}>
-                                                                  Add a hotel room on the Hotel step first — transfers unlock once a room is in your package
-                                                                </Tooltip>
-                                                              ) : <></>
-                                                            }
-                                                          >
-                                                            <span className="d-inline-block">
-                                                              <Button
-                                                                // variant left off — inline red styling
-                                                                // takes over so this button matches the
-                                                                // brand-red View Rooms / Next / Rate
-                                                                // Available treatment elsewhere on this
-                                                                // page. Was variant="success" (green).
-                                                                size="sm"
-                                                                className="add-transfer-to-cart"
-                                                                onClick={() =>
-                                                                  handleAddTransferToCart(cab, detail)
-                                                                }
-                                                                disabled={isAdding || !hasHotelInCart}
-                                                                style={{
-                                                                  minWidth: "120px",
-                                                                  pointerEvents: !hasHotelInCart ? 'none' : 'auto',
-                                                                  background: "#EC0B43",
-                                                                  borderColor: "#EC0B43",
-                                                                  color: "#fff",
-                                                                }}
-                                                              >
-                                                                {isAdding ? (
-                                                                  <>
-                                                                    <Spinner
-                                                                      size="sm"
-                                                                      className="me-2"
-                                                                    />
-                                                                    Adding...
-                                                                  </>
-                                                                ) : (
+                                                            {isAdding ? (
+                                                              <>
+                                                                <Spinner
+                                                                  size="sm"
+                                                                  className="me-2"
+                                                                />
+                                                                Adding...
+                                                              </>
+                                                            ) : (
                                                                   "Add to Package"
-                                                                )}
-                                                              </Button>
-                                                            </span>
-                                                          </OverlayTrigger>
-                                                        </td>
-                                                      </tr>
-                                                    );
-                                                  })}
-                                                </tbody>
-                                              </Table>
-                                            </div>
-                                          )}
-                                      </Card.Body>
-                                    </Card>
-                                  </Col>
-                                ))}
-                              </Row>
-                            </div>
-                          )}
+                                                            )}
+                                                          </Button>
+                                                        </span>
+                                                      </OverlayTrigger>
+                                                    </td>
+                                                  </tr>
+                                                );
+                                              })}
+                                            </tbody>
+                                          </Table>
+                                        </div>
+                                      )}
+                                  </Card.Body>
+                                </Card>
+                              </Col>
+                            ))}
+                          </Row>
+                        </div>
+                      )}
 
-                          {hasTransferSearched &&
-                            !transferLoading &&
-                            !supplierTransferSearching &&
-                            allTransfers.length === 0 && (
+                      {hasTransferSearched &&
+                        !transferLoading &&
+                        !supplierTransferSearching &&
+                        allTransfers.length === 0 && (
                             <div className="text-center text-muted py-4">
-                              <FaCar className="fs-1 mb-3 text-secondary" />
-                              <h6>No transfers found for the selected dates.</h6>
-                              <p className="small">
+                          <FaCar className="fs-1 mb-3 text-secondary" />
+                          <h6>No transfers found for the selected dates.</h6>
+                          <p className="small">
                                 Please try different dates or contact support. You can still continue
                                 without a transfer.
-                              </p>
-                              {/* UI-test helper — populates the cab list with a
-                                  handful of demo cars so the operator can step
-                                  through the rest of the wizard end-to-end while
-                                  the inhouse cab catalogue is being seeded.
+                          </p>
+                          {/* UI-test helper — populates the cab list with a
+                              handful of demo cars so the operator can step
+                              through the rest of the wizard end-to-end while
+                              the inhouse cab catalogue is being seeded.
                                   Click-only; nothing fires automatically. Kept
                                   behind a collapsed "Testing options" block so
                                   it never reads as the primary action. */}
@@ -4635,32 +4657,32 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                   Testing options
                                 </summary>
                                 <div className="mt-2">
-                                  <Button
-                                    variant="outline-secondary"
-                                    size="sm"
-                                    onClick={() => {
-                                      setTransferResults(SAMPLE_TRANSFER_RESULTS);
-                                      toast.success(
-                                        "Loaded sample cabs for UI testing. These are demo entries — replace with a real search before booking a live customer."
-                                      );
-                                    }}
-                                  >
-                                    Load Sample Cabs (Demo)
-                                  </Button>
-                                </div>
+                          <Button
+                            variant="outline-secondary"
+                            size="sm"
+                            onClick={() => {
+                              setTransferResults(SAMPLE_TRANSFER_RESULTS);
+                              toast.success(
+                                "Loaded sample cabs for UI testing. These are demo entries — replace with a real search before booking a live customer."
+                              );
+                            }}
+                          >
+                            Load Sample Cabs (Demo)
+                          </Button>
+                        </div>
                               </details>
                             </div>
-                          )}
-                        </Card.Body>
-                      </Card>
-                  )}
+                      )}
+                    </Card.Body>
+                  </Card>
+              )}
 
-                  {/* ── TOURS & ACTIVITIES ── */}
-                  {wizardSteps[currentStepIdx]?.key === "tours" && (
+              {/* ── TOURS & ACTIVITIES ── */}
+              {wizardSteps[currentStepIdx]?.key === "tours" && (
                       <Card className="border-0 shadow-sm rounded-4 myop-v2-step">
-                        <Card.Body>
-                          {/* Search form removed — activities are pre-fetched
-                              with the criteria from the previous page. */}
+                    <Card.Body>
+                      {/* Search form removed — activities are pre-fetched
+                          with the criteria from the previous page. */}
                           {/* No step intro (same as Hotel / Transfer); the one
                               detail it carried that isn't shown elsewhere — the
                               booking date — sits under the results heading. */}
@@ -4689,37 +4711,37 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             </div>
                           )}
 
-                          {tourLoading && (
+                      {tourLoading && (
                             <Card className="shadow-sm rounded-xl mb-4 myop-v2-static-card">
-                              <Card.Body className="text-center py-5">
-                                <div className="results-loader">
-                                  <div className="loader-ring">
-                                    <span></span><span></span><span></span><span></span>
-                                  </div>
-                                  <h4 className="text-primary fw-bold mt-3 mb-1">
-                                    Searching Activities...
-                                  </h4>
-                                  <p className="text-muted small mb-0">
-                                    Finding available activity options
-                                  </p>
-                                </div>
-                              </Card.Body>
-                            </Card>
-                          )}
-
-                          {!hasTourSearched && !tourLoading && (
-                            <div className="text-center text-muted py-4">
-                              <Spinner animation="border" className="mb-3" />
-                              <h6>Loading available activities…</h6>
+                          <Card.Body className="text-center py-5">
+                            <div className="results-loader">
+                              <div className="loader-ring">
+                                <span></span><span></span><span></span><span></span>
+                              </div>
+                              <h4 className="text-primary fw-bold mt-3 mb-1">
+                                Searching Activities...
+                              </h4>
+                              <p className="text-muted small mb-0">
+                                Finding available activity options
+                              </p>
                             </div>
-                          )}
+                          </Card.Body>
+                        </Card>
+                      )}
 
-                          {hasTourSearched && !tourLoading && tourResults.length > 0 && (
+                      {!hasTourSearched && !tourLoading && (
+                            <div className="text-center text-muted py-4">
+                          <Spinner animation="border" className="mb-3" />
+                          <h6>Loading available activities…</h6>
+                        </div>
+                      )}
+
+                      {hasTourSearched && !tourLoading && tourResults.length > 0 && (
                             <div>
                               <div className="myop-v2-results-head">
                                 <h6 className="fw-bold mb-1">
                                   Tour &amp; Activity Results ({filteredTours.length})
-                                </h6>
+                          </h6>
                                 <div className="text-muted small">
                                   All activities are booked for{" "}
                                   <span className="fw-semibold text-dark">
@@ -4728,206 +4750,206 @@ const [activeAccordion, setActiveAccordion] = useState({});
                                   ; the day-wise itinerary is arranged on the booking page.
                                 </div>
                               </div>
-                              {filteredTours.length === 0 && (
-                                <div className="text-center text-muted py-4">
-                                  No activities found for the selected city.
-                                </div>
-                              )}
+                          {filteredTours.length === 0 && (
+                            <div className="text-center text-muted py-4">
+                              No activities found for the selected city.
+                            </div>
+                          )}
                               <Row xs={1} md={2} xxl={3} className="g-4">
-                                {filteredTours.map((activity) => (
-                                  <Col key={activity.id}>
-                                    <div
+                            {filteredTours.map((activity) => (
+                              <Col key={activity.id}>
+                                <div
                                       className={`myop-v2-result-card h-100 d-flex flex-column ${isActivityInPackage(activity) ? "is-added" : ""}`.trim()}
-                                    >
+                                >
                                       <div className="myop-v2-ratio-16x9">
-                                        <LazyImage
-                                          src={activity.activityImage}
-                                          alt={activity.activityName}
-                                        />
-                                        <div
+                                    <LazyImage
+                                      src={activity.activityImage}
+                                      alt={activity.activityName}
+                                    />
+                                    <div
                                           className="myop-v2-media-badge"
                                           style={{ top: "10px", right: "10px", fontSize: "12px" }}
-                                        >
-                                          {activity.starRating > 0 && (
-                                            <>
-                                              <FaStar className="text-warning me-1" />
-                                              {activity.starRating}
-                                            </>
-                                          )}
-                                          {activity.apiType && !isAgentLogin() && (
+                                    >
+                                      {activity.starRating > 0 && (
+                                        <>
+                                          <FaStar className="text-warning me-1" />
+                                          {activity.starRating}
+                                        </>
+                                      )}
+                                      {activity.apiType && !isAgentLogin() && (
                                             <span className="myop-v2-media-badge__api">
-                                              {activity.apiType.toUpperCase()}
-                                            </span>
-                                          )}
-                                        </div>
+                                          {activity.apiType.toUpperCase()}
+                                        </span>
+                                      )}
+                                    </div>
                                         {isActivityInPackage(activity) && (
                                           <div style={{ position: "absolute", top: "10px", left: "10px" }}>
                                             <AddedPill />
                                           </div>
                                         )}
-                                      </div>
+                                  </div>
 
                                       <div className="d-flex flex-column flex-grow-1" style={{ padding: "16px", backgroundColor: "white" }}>
-                                        <h6
-                                          style={{
-                                            fontSize: "1rem",
-                                            fontWeight: "600",
-                                            marginBottom: "8px",
-                                            color: "#333",
-                                            lineHeight: "1.3",
-                                          }}
-                                        >
-                                          {activity.activityName || "Activity Name Not Available"}
-                                        </h6>
+                                    <h6
+                                      style={{
+                                        fontSize: "1rem",
+                                        fontWeight: "600",
+                                        marginBottom: "8px",
+                                        color: "#333",
+                                        lineHeight: "1.3",
+                                      }}
+                                    >
+                                      {activity.activityName || "Activity Name Not Available"}
+                                    </h6>
 
-                                        {activity.cityName && (
-                                          <span
+                                    {activity.cityName && (
+                                      <span
                                             className="d-inline-flex align-items-center bg-light text-dark border rounded-pill px-2 py-1 mb-2 align-self-start"
-                                            style={{ fontSize: "0.72rem", fontWeight: 500 }}
-                                          >
-                                            <FaMapMarkerAlt
-                                              className="text-primary me-1"
-                                              style={{ fontSize: "0.7rem" }}
-                                            />
-                                            {activity.cityName}
-                                          </span>
-                                        )}
+                                        style={{ fontSize: "0.72rem", fontWeight: 500 }}
+                                      >
+                                        <FaMapMarkerAlt
+                                          className="text-primary me-1"
+                                          style={{ fontSize: "0.7rem" }}
+                                        />
+                                        {activity.cityName}
+                                      </span>
+                                    )}
 
-                                        {activity.duration && (
-                                          <div
-                                            style={{
-                                              fontSize: "0.875rem",
-                                              color: "#666",
-                                              marginBottom: "10px",
-                                            }}
-                                          >
-                                            <FaTicketAlt className="text-info me-2" />
-                                            Duration: {activity.duration}
-                                          </div>
-                                        )}
+                                    {activity.duration && (
+                                      <div
+                                        style={{
+                                          fontSize: "0.875rem",
+                                          color: "#666",
+                                          marginBottom: "10px",
+                                        }}
+                                      >
+                                        <FaTicketAlt className="text-info me-2" />
+                                        Duration: {activity.duration}
+                                      </div>
+                                    )}
 
-                                        {/* "Rate Available" badge dropped — the
-                                            actual price ("AED …") is rendered
-                                            right below, so the affirmative label
-                                            was redundant noise. The "Rate on
-                                            Request" case is kept because it
-                                            surfaces real info for the operator
-                                            (no bookable price on this activity
-                                            yet). */}
-                                        {activity.totalRate > 0 ? null : (
-                                          <div
+                                    {/* "Rate Available" badge dropped — the
+                                        actual price ("AED …") is rendered
+                                        right below, so the affirmative label
+                                        was redundant noise. The "Rate on
+                                        Request" case is kept because it
+                                        surfaces real info for the operator
+                                        (no bookable price on this activity
+                                        yet). */}
+                                    {activity.totalRate > 0 ? null : (
+                                      <div
                                             className="align-self-start"
-                                            style={{
-                                              backgroundColor: "#6c757d",
-                                              color: "white",
-                                              padding: "3px 8px",
-                                              borderRadius: "4px",
-                                              fontSize: "0.72rem",
-                                              fontWeight: "500",
-                                              display: "inline-block",
-                                              marginBottom: "10px",
-                                            }}
-                                          >
-                                            Rate on Request
-                                          </div>
-                                        )}
+                                        style={{
+                                          backgroundColor: "#6c757d",
+                                          color: "white",
+                                          padding: "3px 8px",
+                                          borderRadius: "4px",
+                                          fontSize: "0.72rem",
+                                          fontWeight: "500",
+                                          display: "inline-block",
+                                          marginBottom: "10px",
+                                        }}
+                                      >
+                                        Rate on Request
+                                      </div>
+                                    )}
 
                                         <div className="myop-v2-card-footer mt-auto">
-                                          <div
-                                            style={{
-                                              fontSize: "1.2rem",
-                                              fontWeight: "600",
-                                              color: "#333",
-                                            }}
-                                          >
-                                            {activity.totalRate > 0
-                                              ? `${activity.currency} ${activity.totalRate.toLocaleString()}`
-                                              : "-"}
-                                          </div>
+                                      <div
+                                        style={{
+                                          fontSize: "1.2rem",
+                                          fontWeight: "600",
+                                          color: "#333",
+                                        }}
+                                      >
+                                        {activity.totalRate > 0
+                                          ? `${activity.currency} ${activity.totalRate.toLocaleString()}`
+                                          : "-"}
+                                      </div>
 
-                                          <div className="d-flex gap-2 align-items-center">
-                                            <Button
-                                              variant="info"
-                                              size="sm"
-                                              onClick={() => {
-                                                setSelectedActivity(activity);
-                                                setShowActivityModal(true);
-                                              }}
-                                              style={{
-                                                minWidth: "36px",
-                                                padding: "5px 7px",
-                                                display: "flex",
-                                                alignItems: "center",
-                                                justifyContent: "center",
-                                              }}
-                                              title="View Details"
-                                            >
-                                              <FaEye size={13} />
-                                            </Button>
-                                              <OverlayTrigger
-                                                placement="top"
-                                                overlay={
-                                                  !hasHotelInCart ? (
-                                                    <Tooltip id={`tooltip-activity-${activity.id}`}>
+                                      <div className="d-flex gap-2 align-items-center">
+                                        <Button
+                                          variant="info"
+                                          size="sm"
+                                          onClick={() => {
+                                            setSelectedActivity(activity);
+                                            setShowActivityModal(true);
+                                          }}
+                                          style={{
+                                            minWidth: "36px",
+                                            padding: "5px 7px",
+                                            display: "flex",
+                                            alignItems: "center",
+                                            justifyContent: "center",
+                                          }}
+                                          title="View Details"
+                                        >
+                                          <FaEye size={13} />
+                                        </Button>
+                                          <OverlayTrigger
+                                            placement="top"
+                                            overlay={
+                                              !hasHotelInCart ? (
+                                                <Tooltip id={`tooltip-activity-${activity.id}`}>
                                                       Add a hotel room on the Hotel step first — activities unlock once a room is in your package
-                                                    </Tooltip>
-                                                  ) : <></>
-                                                }
-                                              >
-                                                <span className="d-inline-block">
-                                                  <Button
-                                              variant="primary"
-                                              size="sm"
-                                              className="activity-add-to-cart"
-                                              disabled={
-                                                addingActivityId ===
-                                                  (activity.id || activity.activityId) ||
-                                                !hasHotelInCart
-                                              }
+                                                </Tooltip>
+                                              ) : <></>
+                                            }
+                                          >
+                                            <span className="d-inline-block">
+                                              <Button
+                                          variant="primary"
+                                          size="sm"
+                                          className="activity-add-to-cart"
+                                          disabled={
+                                            addingActivityId ===
+                                              (activity.id || activity.activityId) ||
+                                            !hasHotelInCart
+                                          }
                                               title={!hasHotelInCart ? "Add a hotel room on the Hotel step first — activities unlock once a room is in your package" : ""}
-                                              onClick={() => handleAddActivityToCart(activity)}
-                                            >
-                                              {addingActivityId ===
-                                              (activity.id || activity.activityId) ? (
-                                                <>
-                                                  <Spinner
-                                                    animation="border"
-                                                    size="sm"
-                                                    className="me-2"
-                                                  />
-                                                  Adding...
-                                                </>
-                                              ) : (
+                                          onClick={() => handleAddActivityToCart(activity)}
+                                        >
+                                          {addingActivityId ===
+                                          (activity.id || activity.activityId) ? (
+                                            <>
+                                              <Spinner
+                                                animation="border"
+                                                size="sm"
+                                                className="me-2"
+                                              />
+                                              Adding...
+                                            </>
+                                          ) : (
                                                 "Add to Package"
-                                              )}
-                                                </Button>
-                                              </span>
-                                            </OverlayTrigger>
-                                          </div>
-                                        </div>
+                                          )}
+                                            </Button>
+                                          </span>
+                                        </OverlayTrigger>
                                       </div>
                                     </div>
-                                  </Col>
-                                ))}
-                              </Row>
-                            </div>
-                          )}
+                                  </div>
+                                </div>
+                              </Col>
+                            ))}
+                          </Row>
+                        </div>
+                      )}
 
-                          {hasTourSearched && !tourLoading && tourResults.length === 0 && (
+                      {hasTourSearched && !tourLoading && tourResults.length === 0 && (
                             <div className="text-center text-muted py-4">
-                              <FaTicketAlt className="fs-1 mb-3 text-secondary" />
-                              <h6>No activities found for the selected date.</h6>
-                              <p className="small">
-                                Please try different dates or contact support.
-                              </p>
-                            </div>
-                          )}
-                        </Card.Body>
-                      </Card>
-                  )}
+                          <FaTicketAlt className="fs-1 mb-3 text-secondary" />
+                          <h6>No activities found for the selected date.</h6>
+                          <p className="small">
+                            Please try different dates or contact support.
+                          </p>
+                        </div>
+                      )}
+                    </Card.Body>
+                  </Card>
+              )}
 
-                  {/* (Old "Add-ons" monolithic step removed — each service is
-                      now its own wizard step before the search steps.) */}
+              {/* (Old "Add-ons" monolithic step removed — each service is
+                  now its own wizard step before the search steps.) */}
                 </Card.Body>
               </Card>
 
@@ -5110,7 +5132,9 @@ const [activeAccordion, setActiveAccordion] = useState({});
                             ? `${selectedActivity.currency} ${selectedActivity.totalRate.toLocaleString()}`
                             : "Price on request"}
                         </h5>
-                        {selectedActivity.totalRateWithoutMrk > 0 &&
+                        {/* Our cost: staff only, agents never see it. */}
+                        {!isAgentLogin() &&
+                          selectedActivity.totalRateWithoutMrk > 0 &&
                           selectedActivity.totalRateWithoutMrk !==
                             selectedActivity.totalRate && (
                             <small className="text-muted">

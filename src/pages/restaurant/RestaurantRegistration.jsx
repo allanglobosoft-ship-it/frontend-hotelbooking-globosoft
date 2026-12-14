@@ -567,6 +567,9 @@ const RestaurantRegistration = () => {
     const newPreviews = files.map((f) => URL.createObjectURL(f));
     setImages((prev) => [...prev, ...files]);
     setImagePreviews((prev) => [...prev, ...newPreviews]);
+    // Clear the "upload at least 1 image" error (and its red box) as soon
+    // as an image is picked, the same way text fields clear on typing.
+    if (errors.images) setErrors((prev) => ({ ...prev, images: "" }));
   };
 
   const removeImage = (idx) => {
@@ -1003,7 +1006,7 @@ const RestaurantRegistration = () => {
               <Card.Body>
                 <Row className="g-3">
                   <Col md={4}>
-                    <Form.Label>Restaurant Name *</Form.Label>
+                    <Form.Label>Restaurant Name <span className="text-danger">*</span></Form.Label>
                     <Form.Control
                       name="restaurantName"
                       value={formData.restaurantName}
@@ -1019,7 +1022,7 @@ const RestaurantRegistration = () => {
                       countryId/countryName so the restaurant search's country
                       filter can match this restaurant. */}
                   <Col md={4}>
-                    <Form.Label>Country *</Form.Label>
+                    <Form.Label>Country <span className="text-danger">*</span></Form.Label>
                     <Select
                       placeholder={countriesLoading ? "Loading countries..." : "Select Country"}
                       isClearable
@@ -1082,7 +1085,7 @@ const RestaurantRegistration = () => {
                       same label is mirrored into the legacy `place` text
                       column. */}
                   <Col md={4}>
-                    <Form.Label>Place / City *</Form.Label>
+                    <Form.Label>Place / City <span className="text-danger">*</span></Form.Label>
                     <Select
                       placeholder={
                         !formData.countryId
@@ -1111,9 +1114,9 @@ const RestaurantRegistration = () => {
                         }
                         const wantedValue = `${formData.placeSource}:${formData.destinationId}`;
                         const hit = destinationOptions.find(
-                          (o) => o.value === wantedValue
-                        );
-                        if (hit) return hit;
+                            (o) => o.value === wantedValue
+                          );
+                          if (hit) return hit;
                         return {
                           value: wantedValue,
                           label: formData.destinationName,
@@ -1156,7 +1159,7 @@ const RestaurantRegistration = () => {
                   </Col>
 
                   <Col md={4}>
-                    <Form.Label>Is Restaurant Inside Hotel? *</Form.Label>
+                    <Form.Label>Is Restaurant Inside Hotel? <span className="text-danger">*</span></Form.Label>
                     <div className="d-flex gap-3 align-items-center pt-2">
                       <Form.Check
                         type="radio"
@@ -1276,7 +1279,7 @@ const RestaurantRegistration = () => {
                   )}
 
                   <Col md={6}>
-                    <Form.Label>Address *</Form.Label>
+                    <Form.Label>Address <span className="text-danger">*</span></Form.Label>
                     <Form.Control
                       as="textarea"
                       rows={2}
@@ -1319,7 +1322,7 @@ const RestaurantRegistration = () => {
                   </Col>
 
                   <Col md={3}>
-                    <Form.Label>Contact Number *</Form.Label>
+                    <Form.Label>Contact Number <span className="text-danger">*</span></Form.Label>
                     <Form.Control
                       name="contactNumber"
                       value={formData.contactNumber}
@@ -1337,7 +1340,7 @@ const RestaurantRegistration = () => {
                     />
                   </Col>
                   <Col md={3}>
-                    <Form.Label>Email *</Form.Label>
+                    <Form.Label>Email <span className="text-danger">*</span></Form.Label>
                     <Form.Control
                       type="email"
                       name="email"
@@ -1353,7 +1356,7 @@ const RestaurantRegistration = () => {
                   </Col>
 
                   <Col md={3}>
-                    <Form.Label>Open Time *</Form.Label>
+                    <Form.Label>Open Time <span className="text-danger">*</span></Form.Label>
                     <Form.Control
                       type="time"
                       name="openTime"
@@ -1364,7 +1367,7 @@ const RestaurantRegistration = () => {
                     <Form.Control.Feedback type="invalid">{errors.openTime}</Form.Control.Feedback>
                   </Col>
                   <Col md={3}>
-                    <Form.Label>Close Time *</Form.Label>
+                    <Form.Label>Close Time <span className="text-danger">*</span></Form.Label>
                     <Form.Control
                       type="time"
                       name="closeTime"
@@ -1490,7 +1493,7 @@ const RestaurantRegistration = () => {
                   </Col>
 
                   <Col md={3}>
-                    <Form.Label>Booking Modes Offered *</Form.Label>
+                    <Form.Label>Booking Modes Offered <span className="text-danger">*</span></Form.Label>
                     <Form.Select
                       name="bookingModes"
                       value={formData.bookingModes}
@@ -1557,7 +1560,7 @@ const RestaurantRegistration = () => {
                                 />
                               </Col>
                               <Col md={5}>
-                                <Form.Label className="small mb-1">Policy *</Form.Label>
+                                <Form.Label className="small mb-1">Policy <span className="text-danger">*</span></Form.Label>
                                 <Form.Control
                                   size="sm"
                                   as="textarea"
@@ -1659,7 +1662,7 @@ const RestaurantRegistration = () => {
                                 </Button>
                               </Col>
                               <Col md={12}>
-                                <Form.Label className="small mb-1">Policy *</Form.Label>
+                                <Form.Label className="small mb-1">Policy <span className="text-danger">*</span></Form.Label>
                                 <Form.Control
                                   size="sm"
                                   as="textarea"
@@ -1849,7 +1852,7 @@ const RestaurantRegistration = () => {
                             </Form.Select>
                           </Col>
                           <Col md={3}>
-                            <Form.Label className="small mb-1">Name *</Form.Label>
+                            <Form.Label className="small mb-1">Name <span className="text-danger">*</span></Form.Label>
                             <Form.Control
                               value={p.name}
                               onChange={(e) =>
@@ -1978,11 +1981,17 @@ const RestaurantRegistration = () => {
             <Card className="mb-3 shadow-sm">
               <Card.Header className="bg-white fw-semibold">
                 <FaImages className="me-2 text-info" />
-                Restaurant Images *
+                Restaurant Images <span className="text-danger">*</span>
               </Card.Header>
               <Card.Body>
-                <Form.Control type="file" multiple accept="image/*" onChange={handleImagesUpload} />
-                {errors.images && <div className="text-danger small mt-1">{errors.images}</div>}
+                <Form.Control
+                  type="file"
+                  multiple
+                  accept="image/*"
+                  onChange={handleImagesUpload}
+                  isInvalid={!!errors.images}
+                />
+                <Form.Control.Feedback type="invalid">{errors.images}</Form.Control.Feedback>
 
                 {/* Existing images (only present in edit mode) — user can drop
                  *  any they don't want and the rest get re-posted to the BE. */}
@@ -2064,7 +2073,7 @@ const RestaurantRegistration = () => {
               <Card.Header className="bg-white fw-semibold d-flex justify-content-between align-items-center">
                 <span>
                   <FaFilePdf className="me-2 text-danger" />
-                  Menu PDFs
+                  Menu PDFs <span className="text-danger">*</span>
                 </span>
                 <Form.Label
                   htmlFor="menu-pdf-input"
@@ -2089,10 +2098,21 @@ const RestaurantRegistration = () => {
                 </Form.Text>
 
                 {existingMenuPdfs.length === 0 && menuPdfFiles.length === 0 ? (
-                  <div className="text-muted small fst-italic">
-                    No menu PDFs yet — click <strong>Upload PDFs</strong> to
-                    attach files.
-                  </div>
+                  /* Empty state drawn as a form-control box so it matches the
+                     Restaurant Images input and gets the same red invalid
+                     border on an empty save. Clicking it opens the PDF picker. */
+                  <label
+                    htmlFor="menu-pdf-input"
+                    className={`form-control h-auto d-flex align-items-center mb-0 text-muted small fst-italic${
+                      errors.menuPdfs ? " is-invalid" : ""
+                    }`}
+                    style={{ minHeight: 52, cursor: "pointer" }}
+                  >
+                    <span>
+                      No menu PDFs yet — click <strong>Upload PDFs</strong> to
+                      attach files.
+                    </span>
+                  </label>
                 ) : (
                   <ul className="list-unstyled mb-0">
                     {existingMenuPdfs.map((p, idx) => (
@@ -2159,7 +2179,7 @@ const RestaurantRegistration = () => {
                   </ul>
                 )}
                 {errors.menuPdfs && (
-                  <div className="text-danger small mt-2">{errors.menuPdfs}</div>
+                  <div className="invalid-feedback d-block">{errors.menuPdfs}</div>
                 )}
               </Card.Body>
             </Card>

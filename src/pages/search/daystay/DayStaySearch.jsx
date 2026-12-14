@@ -43,7 +43,8 @@ import {
   isSupplierDayStayHotel,
   dayStayCheckOutDate,
 } from "../../../utils/dayStayApiHotels";
-import { isAgentLogin } from "../../../utils/supplierDisplay";
+import { isAdminLogin, isAgentLogin } from "../../../utils/supplierDisplay";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 import "../../../styles/HotelSearch.css";
 
 // Bars in the Budget price chart — the same count Last Minute uses and
@@ -52,6 +53,10 @@ const PRICE_HISTOGRAM_BARS = 40;
 
 // Hotels per results page — the same 10 as /new-booking/hotel and Last Minute.
 const PAGE_SIZE = 10;
+
+// Shown when a hotel has no photo, or its photo fails to load: the same
+// "IMAGE NOT AVAILABLE" picture as /new-booking/hotel.
+const NO_IMAGE_SRC = "/images/not-available.jpg";
 
 // Page buttons, same rule as /new-booking/hotel and Last Minute: always the
 // first 3 and last 3 pages, plus the current page and its neighbours; "…" fills
@@ -258,6 +263,10 @@ export default function DayStaySearch() {
   const isAgentRole = activeRole
     ? activeRole === "AGENT"
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+
+  // A Supplier login has no agent: the picker is hidden and the search runs
+  // without one.
+  const isSupplier = isSupplierLogin();
 
   // Logged-in agent's name — for agent logins the booking is done by the
   // agent themselves, so the "Booking Done By Employee" picker is hidden and
@@ -520,10 +529,15 @@ export default function DayStaySearch() {
   }, [isAgentRole]);
 
   // Default the display currency to the agent's configured currency.
-  // Admin: uses the picked agent id; Agent login: uses selfAgentId.
+  // Admin: stays on AED (see below); Agent login: uses selfAgentId.
   // Stops once the operator changes the currency manually.
   const currencyAgentId = isAgentRole ? selfAgentId : agent;
   useEffect(() => {
+    // Default currency AED (2026-12-03): admin/staff logins keep AED instead of
+    // switching to the picked agent's currency (e.g. USD); they can still
+    // change it in the Currency dropdown. Agent logins (dropdown hidden) keep
+    // their configured currency. Remove this line to restore the old default.
+    if (!isAgentRole) return;
     if (currencyTouchedRef.current) return;
     if (!currencyAgentId || currencyOptions.length === 0) return;
     let cancelled = false;
@@ -539,7 +553,7 @@ export default function DayStaySearch() {
     return () => {
       cancelled = true;
     };
-  }, [currencyAgentId, currencyOptions]);
+  }, [currencyAgentId, currencyOptions, isAgentRole]);
 
   // AED is the base the search rates arrive in. Normalise against its
   // stored value so AED→AED is always ×1 regardless of how the master
@@ -676,7 +690,7 @@ export default function DayStaySearch() {
 
   useEffect(() => {
     loadInitialCountries();
-    loadAgents();
+    if (!isSupplier) loadAgents();
   }, []);
 
   // Agent credit balance lookup — same endpoint as HotelSearch.
@@ -801,7 +815,7 @@ export default function DayStaySearch() {
     if (!checkInDate) e.checkInDate = "Check-in date is required";
     // Time-window validation removed — Day Stay search returns every
     // hotel with a contract for the date, regardless of hourly window.
-    if (!isAgentRole && !agent) e.agent = "Agent is required";
+    if (!isAgentRole && !isSupplier && !agent) e.agent = "Agent is required";
     if (totalAdults < 1) e.adults = "At least one adult required";
     return e;
   };
@@ -825,7 +839,7 @@ export default function DayStaySearch() {
         checkIn: checkInDate,
         checkOut: dayStayCheckOutDate(checkInDate),
         rooms,
-        agentId: (isAgentRole ? selfAgentId : agent) || 1,
+        agentId: (isAgentRole ? selfAgentId : agent) || (isSupplier ? null : 1),
       }),
       (rows) => {
         if (isCurrent()) setApiHotels(rows.map(toDayStayHotelRow));
@@ -932,7 +946,7 @@ export default function DayStaySearch() {
       // tells the backend "no time filter".
       const payload = {
         destinationCityId: selectedDestination?.value || null,
-        agentId: Number(agent),
+        agentId: isSupplier ? null : Number(agent),
         nationalityCode: selectedNationality?.code || null,
         checkInDate,
         // Backend still consumes single numbers — derive from rooms[].
@@ -1294,7 +1308,7 @@ export default function DayStaySearch() {
                     pattern. */}
                 <Row className="g-4">
                   {/* 1. Agent */}
-                  {!isAgentRole && (
+                  {!isAgentRole && !isSupplier && (
                   <Col lg={4} md={6}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">
@@ -1657,6 +1671,7 @@ export default function DayStaySearch() {
               progress={searchProgress}
               hotelsSoFar={hotelsSoFar}
               isLoading={isLoading}
+              showCounts={isAdminLogin()}
             />
           </div>
 
@@ -2301,8 +2316,9 @@ export default function DayStaySearch() {
                           padding, flex-column main content that pushes
                           the price/button row to the card bottom, and
                           Hotel's badge-row + Rate-Available conventions.
-                          Day-Stay-specific pieces preserved: DAY STAY
-                          chip on the image, Day Stay Window green pill,
+                          The chip on the image shows the channel (INHOUSE).
+                          Day-Stay-specific pieces preserved: Day Stay
+                          Window green pill,
                           optional markup badge, Categories chip list,
                           and the pax breakdown under the price. */}
                       <div
@@ -2333,19 +2349,22 @@ export default function DayStaySearch() {
                                 className="ratio rounded-xl overflow-hidden hs-hotel-img"
                                 style={{ "--bs-aspect-ratio": "66.25%" }}
                               >
-                              <img
-                                src={
-                                  hotel.hotelImage ||
-                                  "https://via.placeholder.com/480x270?text=Day+Stay"
-                                }
-                                alt={hotel.hotelName}
-                                loading="lazy"
-                                onError={(e) => {
-                                  e.currentTarget.src =
-                                    "https://via.placeholder.com/480x270?text=Day+Stay";
-                                }}
+                                <img
+                                  src={hotel.hotelImage || NO_IMAGE_SRC}
+                                  alt={hotel.hotelName}
+                                  loading="lazy"
+                                  onError={(e) => {
+                                    // Once only: if the stand-in itself can't
+                                    // load, setting it again would loop.
+                                    if (
+                                      e.currentTarget.getAttribute("src") !==
+                                      NO_IMAGE_SRC
+                                    ) {
+                                      e.currentTarget.src = NO_IMAGE_SRC;
+                                    }
+                                  }}
                                   className="img-cover"
-                              />
+                                />
                               </div>
                               <div
                                 style={{
@@ -2368,16 +2387,23 @@ export default function DayStaySearch() {
                                     pill on the /new-booking/hotel result
                                     card. */}
                                 {!isAgentLogin() && (
-                                <span
-                                  style={{
-                                    marginLeft: "5px",
-                                    backgroundColor: "#6c757d",
-                                    padding: "2px 6px",
-                                    borderRadius: "10px",
-                                  }}
-                                >
-                                  DAY STAY
-                                </span>
+                                  <span
+                                    style={{
+                                      marginLeft: "5px",
+                                      backgroundColor: "#6c757d",
+                                      padding: "2px 6px",
+                                      borderRadius: "10px",
+                                    }}
+                                  >
+                                    {/* The channel, like the Hotel card's
+                                        pill. Contract rows carry no
+                                        channelType: they are Inhouse (same
+                                        default as the Channel filter). Was
+                                        the fixed text "DAY STAY". */}
+                                    {String(
+                                      hotel.channelType || "inhouse",
+                                    ).toUpperCase()}
+                                  </span>
                                 )}
                               </div>
                             </div>

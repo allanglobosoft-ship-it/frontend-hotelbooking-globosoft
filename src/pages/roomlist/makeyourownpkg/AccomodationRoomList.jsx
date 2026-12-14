@@ -34,6 +34,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import "../../../styles/RoomList.css";
 import axiosInstance from "../../../components/AxiosInstance";
 import { SUPPLIER_SEARCH_TIMEOUT_MS } from "../../../config/apiTimeouts";
+import { RATE_CHECK_TIMEOUT_MESSAGE, isRateCheckTimeout } from "../../../utils/rateCheckErrors";
 import RefundBadge from "../../../components/RefundBadge";
 import { REFUND_NON_REFUNDABLE, labelOfRate } from "../../../utils/refundLabel";
 import axios from "axios";
@@ -278,7 +279,7 @@ const AccomodationRoomList = () => {
               break;
           }
 
-          const response = await axiosInstance.post(endpoint, priceCheckReq);
+          const response = await axiosInstance.post(endpoint, priceCheckReq, { timeout: SUPPLIER_SEARCH_TIMEOUT_MS });
           const hotel = response.data.hotels.hotel[0];
           const rooms = hotel.roomTypeDetails.rooms.room;
           // console.log("Accurate room details::", rooms);
@@ -310,7 +311,11 @@ const AccomodationRoomList = () => {
         } catch (err) {
           console.error("Accurate rate fetch failed:", err);
           setLoadingRate(false);
-          alert("Unable to fetch accurate rate. Please try again.");
+          alert(
+            isRateCheckTimeout(err)
+              ? `Unable to fetch accurate rate: ${RATE_CHECK_TIMEOUT_MESSAGE}`
+              : "Unable to fetch accurate rate. Please try again.",
+          );
         }
       }, 3000);
     } else {
@@ -540,6 +545,10 @@ const AccomodationRoomList = () => {
                 <Spinner animation="border" variant="primary" />
                 <p className="mt-3 mb-0 fw-bold text-primary">
                   Fetching accurate rate...
+                </p>
+                <p className="mt-2 mb-0 text-muted small">
+                  Checking the live price can take a few minutes. Please keep
+                  this page open.
                 </p>
               </Modal.Body>
             </Modal>
