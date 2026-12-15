@@ -143,6 +143,44 @@ const FlightSearch = () => {
     : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
   const agentRequired = !isAgentRole && !isSupplierLogin();
 
+  // Selected agent's available balance, shown under the Agent field. Same
+  // endpoint, figure and currency as HotelSearch. Only for logins that pick
+  // an agent: the endpoint always answers an agent login with its own
+  // balance, which AgentCreditBalance already shows in the heading row.
+  const balanceAgentId = agentRequired ? agentId : "";
+  const [agentBalance, setAgentBalance] = useState(null);
+  const [agentBalanceCurrency, setAgentBalanceCurrency] = useState("AED");
+  const [agentBalanceLoading, setAgentBalanceLoading] = useState(false);
+
+  useEffect(() => {
+    setAgentBalance(null);
+    setAgentBalanceCurrency("AED");
+    if (!balanceAgentId) {
+      setAgentBalanceLoading(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setAgentBalanceLoading(true);
+    axiosInstance
+      .get(`/api/agent-credit-limit/agent/${balanceAgentId}`)
+      .then((res) => {
+        if (cancelled) return;
+        // Agent-currency figure first; the AED one when it is missing.
+        const converted = res?.data?.availableCreditLimitInAgentCurrency;
+        setAgentBalance(converted ?? res?.data?.availableCreditLimit ?? null);
+        setAgentBalanceCurrency(
+          converted != null ? res?.data?.currencyCode || "AED" : "AED",
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setAgentBalance(null);
+      })
+      .finally(() => {
+        if (!cancelled) setAgentBalanceLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [balanceAgentId]);
+
   // Load the active agent list once — same endpoint HotelSearch uses so the
   // list stays consistent across booking pages. Failure is silent; the picker
   // just shows an empty option list. Response is guarded (array-only) and
@@ -438,6 +476,23 @@ const FlightSearch = () => {
                       />
                       {errors.agent && (
                         <div className="text-danger small mt-1">{errors.agent}</div>
+                      )}
+                      {balanceAgentId && (
+                        <div className="mt-1 small">
+                          {agentBalanceLoading ? (
+                            <span className="text-muted">
+                              Loading available balance…
+                            </span>
+                          ) : agentBalance != null ? (
+                            <span className="fw-semibold" style={{ color: "#dc3545" }}>
+                              Available Balance: {Number(agentBalance).toFixed(2)} {agentBalanceCurrency}
+                            </span>
+                          ) : (
+                            <span className="text-muted">
+                              Available balance unavailable
+                            </span>
+                          )}
+                        </div>
                       )}
                     </Form.Group>
                   </Col>
