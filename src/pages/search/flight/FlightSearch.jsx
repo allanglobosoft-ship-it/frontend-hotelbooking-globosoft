@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import Select from "react-select";
 import {
   Card,
   Row,
@@ -18,10 +19,11 @@ import { toast } from "react-hot-toast";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import { getCurrentActiveRole, getUserRole } from "../../../utils/authSession";
+import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import AgentSelect from "../../../components/AgentSelect";
 import FlightLocationSelect from "./FlightLocationSelect";
-import CountrySelect from "./CountrySelect";
 import FlightResults from "./FlightResults";
 import "../../../styles/HotelSearch.css";
 import "./FlightSearch.css";
@@ -47,6 +49,13 @@ const CABIN_OPTIONS = [
   { value: "F", label: "First" },
 ];
 
+// Amadeus Fare_MasterPricerTravelBoardSearch error codes that mean "no
+// flights for this search", not a failure:
+//   931 NO ITINERARY FOUND FOR REQUESTED SEGMENT n (no flight combination
+//       for the route, e.g. a small regional airport to a distant one)
+//   866 NO FARE FOUND FOR REQUESTED ITINERARY
+const AMADEUS_NO_RESULT_CODES = ["931", "866"];
+
 const JOURNEY_TYPES = [
   { value: "1", label: "One-way" },
   { value: "2", label: "Round-trip" },
@@ -69,6 +78,24 @@ const toDdMmYyyy = (isoDate) => {
   return `${d}/${m}/${y}`;
 };
 
+// Nationality options — same source and shape as the Nationality dropdown on
+// /new-booking/hotel: the country master, the first 50 rows when the page
+// opens and a name search once the user types 2+ characters. Each option is
+// { value: id, label: name, code: 2-letter country code }; the search payload
+// sends `code` as nativeCountry.
+const fetchCountryOptions = async (search = "") => {
+  const response = await axiosInstance.get(
+    search ? `/api/country?search=${encodeURIComponent(search)}` : "/api/country?limit=50"
+  );
+  return Array.isArray(response.data)
+    ? response.data.map((country) => ({
+        value: country.id,
+        label: country.name,
+        code: country.countryCode,
+      }))
+    : [];
+};
+
 // Each leg keeps the picked suggestion object so the display line survives
 // re-renders (and a swap correctly moves the full object across).
 const emptyLeg = () => ({ fromLoc: null, toLoc: null, departure: "" });
@@ -83,13 +110,54 @@ const FlightSearch = () => {
   // Default to "Any Cabin" (blank) — see CABIN_OPTIONS comment for why.
   // The user can still narrow via the Class dropdown when they want to.
   const [classOfService, setClassOfService] = useState("");
-  // Native country is now a full CountrySuggestion object so the dropdown
-  // can render the selected name back to the user; we send its code as the
-  // request payload's nativeCountry value.
+  // Nationality: the picked react-select option (see fetchCountryOptions);
+  // its code is sent as the request payload's nativeCountry value.
   const [nativeCountry, setNativeCountry] = useState(null);
+  const [nationalityList, setNationalityList] = useState([]);
+  const [isNationalityLoading, setIsNationalityLoading] = useState(false);
+  const countrySearchTimerRef = useRef(null);
+
+  // Load the default nationality list as soon as the page opens, like
+  // HotelSearch does, so the options are ready on first click.
+  useEffect(() => {
+    let cancelled = false;
+    setIsNationalityLoading(true);
+    fetchCountryOptions()
+      .then((options) => { if (!cancelled) setNationalityList(options); })
+      .catch(() => { if (!cancelled) setNationalityList([]); })
+      .finally(() => { if (!cancelled) setIsNationalityLoading(false); });
+    return () => { cancelled = true; };
+  }, []);
+
+  // Typing 2+ characters searches the country master (300ms debounce, as on
+  // HotelSearch); shorter input just filters the options already loaded.
+  const handleCountryInputChange = (inputValue) => {
+    if (inputValue.length < 2) return;
+    clearTimeout(countrySearchTimerRef.current);
+    countrySearchTimerRef.current = setTimeout(async () => {
+      setIsNationalityLoading(true);
+      try {
+        setNationalityList(await fetchCountryOptions(inputValue));
+      } catch {
+        setNationalityList([]);
+      } finally {
+        setIsNationalityLoading(false);
+      }
+    }, 300);
+  };
   const [flightType, setFlightType] = useState("");
   const [agentId, setAgentId] = useState("");
   const [agents, setAgents] = useState([]);
+
+  // Agent is mandatory, as on /new-booking/hotel — except for agent and
+  // supplier logins, which book under their own account and are never
+  // required to pick one (same rule as HotelSearch's validateForm).
+  const activeRole = getCurrentActiveRole().trim().toUpperCase();
+  const storedRoles = getUserRole().toUpperCase();
+  const isAgentRole = activeRole
+    ? activeRole === "AGENT"
+    : storedRoles.includes("AGENT") && !storedRoles.includes("ADMIN");
+  const agentRequired = !isAgentRole && !isSupplierLogin();
 
   // Load the active agent list once — same endpoint HotelSearch uses so the
   // list stays consistent across booking pages. Failure is silent; the picker
@@ -124,8 +192,27 @@ const FlightSearch = () => {
   // wider type, and trim when switching to a narrower one. Without the
   // trim, a user who added 4 legs on Multi-city and then switched back to
   // Round-trip would still POST 4 legs to Amadeus, silently over-searching.
+  // Per-field validation errors, shown the way /new-booking/hotel shows them:
+  // a red border on the field plus a red message under it, cleared as soon
+  // as the field is filled. Route fields are keyed per row, e.g.
+  // "fromLoc-0", "toLoc-1", "departure-0"; the rest by name.
+  const [errors, setErrors] = useState({});
+  const clearError = (field) => {
+    setErrors((prev) => {
+      if (!prev[field]) return prev;
+      const { [field]: _omit, ...rest } = prev;
+      return rest;
+    });
+  };
+  // Drops every per-row route error (their keys end in "-<row>").
+  const clearRouteErrors = () =>
+    setErrors((prev) =>
+      Object.fromEntries(Object.entries(prev).filter(([k]) => !/-\d+$/.test(k))),
+    );
+
   const onJourneyTypeChange = (v) => {
     setJourneyType(v);
+    clearError("returnDate");
     if (v === "1") {
       // One-way: exactly 1 leg; keep the first if the user already picked one.
       setLegs(legs.length ? [legs[0]] : [emptyLeg()]);
@@ -141,16 +228,24 @@ const FlightSearch = () => {
 
   const updateLeg = (idx, field, value) => {
     setLegs((prev) => prev.map((leg, i) => (i === idx ? { ...leg, [field]: value } : leg)));
+    if (value) clearError(`${field}-${idx}`);
   };
 
   const swapLeg = (idx) => {
     setLegs((prev) =>
       prev.map((leg, i) => (i === idx ? { ...leg, fromLoc: leg.toLoc, toLoc: leg.fromLoc } : leg)),
     );
+    // The From/To messages no longer match their fields; Search re-checks.
+    clearError(`fromLoc-${idx}`);
+    clearError(`toLoc-${idx}`);
   };
 
   const addLeg = () => setLegs((prev) => [...prev, emptyLeg()]);
-  const removeLeg = (idx) => setLegs((prev) => prev.filter((_, i) => i !== idx));
+  const removeLeg = (idx) => {
+    setLegs((prev) => prev.filter((_, i) => i !== idx));
+    // Row numbers shift, so per-row errors would land on the wrong row.
+    clearRouteErrors();
+  };
 
   // Round-trip: the user only fills the outbound route + a return date; the
   // return leg is the outbound reversed.
@@ -162,32 +257,41 @@ const FlightSearch = () => {
         ]
       : legs;
 
+  // Returns { field: message } for every required field that is missing or
+  // wrong — empty when the search can go ahead (same shape as HotelSearch's
+  // validateForm). Only the rows on screen are checked: on Round-trip the
+  // return leg is the outbound reversed, so row 0 + Return Date cover it.
+  // Messages are kept short so each fits on one line under its field.
   const validate = () => {
-    if (!legs.length) return "At least one route is required.";
+    const e = {};
+    if (agentRequired && !agentId) e.agent = "Agent is required";
+    if (!nativeCountry) e.nationality = "Nationality is required";
+    const shownLegs = journeyType === "2" ? legs.slice(0, 1) : legs;
+    shownLegs.forEach((l, i) => {
+      const from = (l.fromLoc?.airportcode || "").toUpperCase();
+      const to = (l.toLoc?.airportcode || "").toUpperCase();
+      if (!from) e[`fromLoc-${i}`] = "Origin is required";
+      if (!to) e[`toLoc-${i}`] = "Destination is required";
+      else if (from && from === to) e[`toLoc-${i}`] = "Same as the origin airport";
+      if (!l.departure) e[`departure-${i}`] = "Departure date is required";
+    });
     if (journeyType === "2") {
-      if (!legs[1]?.departure) return "Return date is required.";
-      if (legs[0]?.departure && legs[1].departure < legs[0].departure)
-        return "Return date cannot be before the departure date.";
+      if (!legs[1]?.departure) e.returnDate = "Return date is required";
+      else if (legs[0]?.departure && legs[1].departure < legs[0].departure)
+        e.returnDate = "Return is before departure";
     }
-    for (let i = 0; i < effectiveLegs.length; i++) {
-      const l = effectiveLegs[i];
-      if (!l.fromLoc?.airportcode) return `Please pick an origin (row ${i + 1}) from the suggestions.`;
-      if (!l.toLoc?.airportcode) return `Please pick a destination (row ${i + 1}) from the suggestions.`;
-      if (l.fromLoc.airportcode.toUpperCase() === l.toLoc.airportcode.toUpperCase())
-        return `Origin and destination cannot be the same airport (row ${i + 1}).`;
-      if (!l.departure) return `Departure date (row ${i + 1}) is required.`;
-    }
-    if (Number(adult) < 1) return "At least one adult is required.";
-    return null;
+    if (!(Number(adult) >= 1)) e.adult = "At least 1 adult is required";
+    return e;
   };
 
   const search = async (e) => {
     e?.preventDefault();
-    const problem = validate();
-    if (problem) {
-      toast.error(problem);
+    const formErrors = validate();
+    if (Object.keys(formErrors).length > 0) {
+      setErrors(formErrors);
       return;
     }
+    setErrors({});
 
     const payload = {
       originDtls: effectiveLegs.map((l) => ({
@@ -226,6 +330,15 @@ const FlightSearch = () => {
       setResults(data);
       if (!data.length) toast("No flights found for the selected criteria.", { icon: "ℹ️" });
     } catch (err) {
+      // Amadeus answers "no flights for this route/date" with an error code
+      // (the backend relays it as HTTP 502 + amadeusErrorCode). That is a
+      // valid empty result, not a failure: show the same "No flights found"
+      // state as an empty list. Any other error still shows "Search failed".
+      const amadeusCode = String(err?.response?.data?.amadeusErrorCode ?? "");
+      if (AMADEUS_NO_RESULT_CODES.includes(amadeusCode)) {
+        toast("No flights found for the selected criteria.", { icon: "ℹ️" });
+        return;
+      }
       const msg =
         err?.response?.data?.message ||
         err?.response?.data?.error ||
@@ -326,24 +439,62 @@ const FlightSearch = () => {
                 <Row className="g-4">
                   <Col lg={4} md={6}>
                     <Form.Group>
-                      <Form.Label className="fw-semibold text-dark">Agent</Form.Label>
+                      <Form.Label className="fw-semibold text-dark">
+                        Agent {agentRequired && <span className="text-danger">*</span>}
+                      </Form.Label>
                       <AgentSelect
                         agents={agents}
                         value={agentId}
-                        onChange={(v) => setAgentId(v)}
+                        isInvalid={!!errors.agent}
+                        onChange={(v) => {
+                          setAgentId(v);
+                          if (v) clearError("agent");
+                        }}
                         placeholder="Select agent"
                       />
+                      {errors.agent && (
+                        <div className="text-danger small mt-1">{errors.agent}</div>
+                      )}
                     </Form.Group>
                   </Col>
                   <Col lg={4} md={6}>
                     <Form.Group>
-                      <Form.Label className="fw-semibold text-dark">Nationality</Form.Label>
-                      <CountrySelect
-                        label={null}
-                        placeholder="Select nationality"
+                      <Form.Label className="fw-semibold text-dark">
+                        Nationality <span className="text-danger">*</span>
+                      </Form.Label>
+                      <Select
+                        options={nationalityList}
                         value={nativeCountry}
-                        onChange={setNativeCountry}
+                        onChange={(option) => {
+                          setNativeCountry(option);
+                          if (option) clearError("nationality");
+                        }}
+                        onInputChange={handleCountryInputChange}
+                        isLoading={isNationalityLoading}
+                        placeholder="Select nationality"
+                        isSearchable
+                        isClearable
+                        className="modern-select"
+                        menuPortalTarget={document.body}
+                        styles={{
+                          menuPortal: (base) => ({ ...base, zIndex: 9999 }),
+                          // Red invalid border matches AgentSelect's isInvalid look.
+                          control: (base) => ({
+                            ...base,
+                            minHeight: "42px",
+                            border: `1px solid ${errors.nationality ? "#dc3545" : "#dee2e6"}`,
+                            boxShadow: errors.nationality
+                              ? "0 0 0 0.15rem rgba(220,53,69,.15)"
+                              : base.boxShadow,
+                            "&:hover": {
+                              borderColor: errors.nationality ? "#dc3545" : "#86b7fe",
+                            },
+                          }),
+                        }}
                       />
+                      {errors.nationality && (
+                        <div className="text-danger small mt-1">{errors.nationality}</div>
+                      )}
                     </Form.Group>
                   </Col>
                   <Col lg={4} md={6}>
@@ -368,59 +519,89 @@ const FlightSearch = () => {
                 </Row>
 
                 {/* Row 2+ — routes. Round-trip shows one route + Return date. */}
-                {(journeyType === "2" ? legs.slice(0, 1) : legs).map((leg, idx) => (
+                {(journeyType === "2" ? legs.slice(0, 1) : legs).map((leg, idx) => {
+                  // The row is bottom-aligned (so a wrapped label never
+                  // pushes its input out of line). When any field in it has
+                  // an error, every column gets a message line — blank where
+                  // there is no error — so the inputs stay level.
+                  const rowHasError = [
+                    errors[`fromLoc-${idx}`],
+                    errors[`toLoc-${idx}`],
+                    errors[`departure-${idx}`],
+                    journeyType === "2" ? errors.returnDate : null,
+                  ].some(Boolean);
+                  const errorLine = (msg) =>
+                    rowHasError && (
+                      <div className="text-danger small mt-1">{msg || " "}</div>
+                    );
+                  return (
                   <Row className="g-4 mt-0 align-items-end" key={idx}>
                     <Col lg={journeyType === "3" ? 4 : 3} md={6}>
-                      <Form.Group className="fs-route-from">
+                      <Form.Group>
                         <Form.Label className="fw-semibold text-dark">
-                          {journeyType === "3" ? `From (Flight ${idx + 1})` : "From"}
+                          {journeyType === "3" ? `From (Flight ${idx + 1})` : "From"}{" "}
+                          <span className="text-danger">*</span>
                         </Form.Label>
-                        <FlightLocationSelect
-                          label={null}
-                          placeholder="City or airport (e.g. DXB, Dubai)"
-                          value={leg.fromLoc}
-                          excludeCode={leg.toLoc?.airportcode}
-                          onChange={(s) => updateLeg(idx, "fromLoc", s)}
-                        />
-                        <button
-                          type="button"
-                          className="fs-swap-btn"
-                          title="Swap origin and destination"
-                          onClick={() => swapLeg(idx)}
-                        >
-                          <FaExchangeAlt />
-                        </button>
+                        {/* Swap button is anchored to the input, not the
+                            group, so a message below doesn't move it. */}
+                        <div className="fs-route-from">
+                          <FlightLocationSelect
+                            label={null}
+                            placeholder="City or airport (e.g. DXB, Dubai)"
+                            value={leg.fromLoc}
+                            excludeCode={leg.toLoc?.airportcode}
+                            isInvalid={!!errors[`fromLoc-${idx}`]}
+                            onChange={(s) => updateLeg(idx, "fromLoc", s)}
+                          />
+                          <button
+                            type="button"
+                            className="fs-swap-btn"
+                            title="Swap origin and destination"
+                            onClick={() => swapLeg(idx)}
+                          >
+                            <FaExchangeAlt />
+                          </button>
+                        </div>
+                        {errorLine(errors[`fromLoc-${idx}`])}
                       </Form.Group>
                     </Col>
                     <Col lg={journeyType === "3" ? 4 : 3} md={6}>
                       <Form.Group>
-                        <Form.Label className="fw-semibold text-dark">To</Form.Label>
+                        <Form.Label className="fw-semibold text-dark">
+                          To <span className="text-danger">*</span>
+                        </Form.Label>
                         <FlightLocationSelect
                           label={null}
                           placeholder="City or airport (e.g. BOM, Mumbai)"
                           value={leg.toLoc}
                           excludeCode={leg.fromLoc?.airportcode}
+                          isInvalid={!!errors[`toLoc-${idx}`]}
                           onChange={(s) => updateLeg(idx, "toLoc", s)}
                         />
+                        {errorLine(errors[`toLoc-${idx}`])}
                       </Form.Group>
                     </Col>
                     <Col lg={3} md={6}>
                       <Form.Group>
-                        <Form.Label className="fw-semibold text-dark">Departure Date</Form.Label>
+                        <Form.Label className="fw-semibold text-dark">
+                          Departure Date <span className="text-danger">*</span>
+                        </Form.Label>
                         <Form.Control
                           type="date"
                           className="form-control-modern fs-control"
                           value={leg.departure}
+                          isInvalid={!!errors[`departure-${idx}`]}
                           min={
                             (journeyType === "3" && idx > 0 && legs[idx - 1]?.departure) ||
                             new Date().toISOString().slice(0, 10)
                           }
                           onChange={(e) => updateLeg(idx, "departure", e.target.value)}
                         />
+                        {errorLine(errors[`departure-${idx}`])}
                       </Form.Group>
                     </Col>
                     {journeyType === "3" ? (
-                      <Col lg={1} md={6} className="d-flex">
+                      <Col lg={1} md={6} className="d-flex flex-column">
                         {canRemoveLeg && (
                           <Button
                             variant="outline-danger"
@@ -432,12 +613,15 @@ const FlightSearch = () => {
                             <FaTrash />
                           </Button>
                         )}
+                        {errorLine(null)}
                       </Col>
                     ) : (
                       <Col lg={3} md={6}>
                         <Form.Group>
                           <Form.Label className="fw-semibold text-dark">
                             Return Date
+                            {/* Required only on Round-trip (validate() checks it then). */}
+                            {journeyType === "2" && <span className="text-danger"> *</span>}
                             {journeyType === "1" && (
                               <span className="text-muted small fw-normal"> (round-trip only)</span>
                             )}
@@ -446,6 +630,7 @@ const FlightSearch = () => {
                             type="date"
                             className="form-control-modern fs-control"
                             value={journeyType === "2" ? legs[1]?.departure || "" : ""}
+                            isInvalid={journeyType === "2" && !!errors.returnDate}
                             min={leg.departure || new Date().toISOString().slice(0, 10)}
                             onFocus={() => {
                               if (journeyType === "1") onJourneyTypeChange("2");
@@ -457,13 +642,16 @@ const FlightSearch = () => {
                                 next[1] = { ...(next[1] || emptyLeg()), departure: e.target.value };
                                 return next;
                               });
+                              if (e.target.value) clearError("returnDate");
                             }}
                           />
+                          {errorLine(journeyType === "2" ? errors.returnDate : null)}
                         </Form.Group>
                       </Col>
                     )}
                   </Row>
-                ))}
+                  );
+                })}
 
                 {showAddLeg && (
                   <div className="mt-3">
@@ -498,14 +686,22 @@ const FlightSearch = () => {
                   <Col lg={2} md={4} xs={4}>
                     <Form.Group>
                       <Form.Label className="fw-semibold text-dark">
-                        Adults <span className="text-muted small fw-normal">(12+)</span>
+                        Adults <span className="text-danger">*</span>{" "}
+                        <span className="text-muted small fw-normal">(12+)</span>
                       </Form.Label>
                       <Form.Control
                         type="number" min={1} max={9}
                         className="form-control-modern fs-control"
                         value={adult}
-                        onChange={(e) => setAdult(e.target.value)}
+                        isInvalid={!!errors.adult}
+                        onChange={(e) => {
+                          setAdult(e.target.value);
+                          if (Number(e.target.value) >= 1) clearError("adult");
+                        }}
                       />
+                      {errors.adult && (
+                        <div className="text-danger small mt-1">{errors.adult}</div>
+                      )}
                     </Form.Group>
                   </Col>
                   <Col lg={2} md={4} xs={4}>

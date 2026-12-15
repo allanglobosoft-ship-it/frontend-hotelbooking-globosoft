@@ -43,6 +43,7 @@ const FlightLocationSelect = ({
   disabled = false,
   minChars = 2,
   excludeCode,    // airport code to hide (the other end of the route)
+  isInvalid = false, // red Bootstrap invalid border (required field left empty)
 }) => {
   const currentDisplay = buildDisplay(value);
   const [input, setInput] = useState(currentDisplay);
@@ -138,7 +139,7 @@ const FlightLocationSelect = ({
       )}
       <input
         type="text"
-        className="form-control"
+        className={`form-control${isInvalid ? " is-invalid" : ""}`}
         placeholder={placeholder}
         value={input}
         disabled={disabled}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Card,
   Row,
@@ -11,13 +11,11 @@ import {
 } from "react-bootstrap";
 import {
   FaPlaneDeparture,
+  FaPlane,
   FaSearch,
   FaCheck,
   FaTimes,
-  FaChevronLeft,
-  FaChevronRight,
   FaChevronDown,
-  FaArrowLeft,
   FaMinus,
   FaClock,
   FaTicketAlt,
@@ -25,12 +23,21 @@ import {
   FaChild,
   FaInfoCircle,
   FaExclamationTriangle,
+  FaCalendarAlt,
+  FaUsers,
+  FaShieldAlt,
+  FaMoneyBillWave,
 } from "react-icons/fa";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "react-hot-toast";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
+import RefundBadge from "../../../components/RefundBadge";
+import { REFUND_FLEXIBLE, REFUND_NON_REFUNDABLE } from "../../../utils/refundLabel";
+// Same stylesheet as the hotel room list (/room-list): page shell, header
+// card, Booking Summary, rate cards, Book Now button and page heading.
+import "../../../styles/RoomList.css";
 
 // Fixed localStorage key used by FlightSearch to hand off the selected
 // recommendation across the new-tab boundary. Kept out of the URL so the
@@ -50,11 +57,11 @@ const FBP_PAYLOAD_STORAGE_KEY = "fbp:pendingPayload";
  * user clicks "View Fares" on a search result card. Selected recommendation
  * flows in via React Router state (see FlightResults / FlightSearch).
  *
- * Layout mirrors the reference "Best Price Options" screen: a coloured
- * header banner, a "MORE FARE OPTIONS" info banner with the route + times,
- * then a horizontal carousel of fare family cards. Each card carries
- * Baggage / Flexibility / Seats-Meals sections plus FARE RULE + BOOK NOW
- * CTAs.
+ * Layout follows the hotel room list (/room-list, RoomList.jsx), the matching
+ * "compare rates and book" step of the hotel flow: the shared page heading,
+ * a Back to Search + Available Balance toolbar, a header card for the trip
+ * with a Booking Summary beside it, then the fare options as hotel-style
+ * rate cards (refund badge, price, features, Fare Rules link, Book Now).
  *
  * Backend contract today: /api/amadeus/fareInformationPrice returns a
  * flat FareInformationPriceResponse (one fare family — TIPNR is a single-
@@ -92,6 +99,35 @@ const fmtAmount = (v) => {
   const n = Number(v);
   if (!Number.isFinite(n)) return String(v);
   return n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+};
+
+// "Tue, 15 Dec 26, 12:00" — date + time in one value for the summary rows.
+const fmtDateTime = (iso) => (parseIso(iso) ? `${fmtWeekdayDate(iso)}, ${fmtTime(iso)}` : "—");
+
+// Amadeus cabin codes (same values the search page sends).
+const CABIN_LABELS = { M: "Economy", Y: "Economy", W: "Premium Economy", C: "Business", F: "First" };
+
+// "Non-stop" / "1 stop (AMM)" / "2 stops (AMM, DOH)" for one leg.
+const stopsLabel = (segments) => {
+  const stops = Math.max(0, (segments?.length || 0) - 1);
+  if (stops === 0) return "Non-stop";
+  const via = segments
+    .slice(0, -1)
+    .map((s) => s.arrivalAirportCode || s.to)
+    .filter(Boolean)
+    .join(", ");
+  return `${stops} stop${stops > 1 ? "s" : ""}${via ? ` (${via})` : ""}`;
+};
+
+// "1 adult", "2 adults, 1 child" — passenger mix for the price label.
+const paxSummary = (pax) => {
+  const a = Number(pax?.adult) || 0;
+  const c = Number(pax?.children) || 0;
+  const i = Number(pax?.infant) || 0;
+  const parts = [`${a} adult${a === 1 ? "" : "s"}`];
+  if (c) parts.push(`${c} child${c === 1 ? "" : "ren"}`);
+  if (i) parts.push(`${i} infant${i === 1 ? "" : "s"}`);
+  return parts.join(", ");
 };
 
 /* ── Fare Rules modal — category grouping ──────────────────────────────
@@ -170,8 +206,11 @@ const buildPricingPayload = (rec, pax, fareCurrency) => {
   };
 };
 
-/* ─── Fare-family card — matches the reference "Best Price Options" tile ─── */
-const FareFamilyCard = ({ family, selected, onSelect, onFareRule, onBookNow }) => {
+/* ─── Fare-family card — a hotel rate card (RoomList grid view) for a fare:
+ * header (fare family + refund badge), price block, feature lines, a
+ * Fare Rules link where the hotel card has its policies link, and the
+ * same red "book-now-btn" CTA. Classes come from RoomList.css. ─── */
+const FareFamilyCard = ({ family, paxLabel, onFareRule, onBookNow }) => {
   const {
     familyCode,
     price,
@@ -183,144 +222,92 @@ const FareFamilyCard = ({ family, selected, onSelect, onFareRule, onBookNow }) =
   } = family;
 
   return (
-    <Card
-      onClick={onSelect}
-      className="h-100"
-      style={{
-        minWidth: 260,
-        maxWidth: 300,
-        border: selected ? "2px solid #e11d48" : "1px solid #e5e7eb",
-        borderRadius: 12,
-        cursor: "pointer",
-        boxShadow: selected ? "0 4px 12px rgba(225,29,72,0.15)" : "none",
-        transition: "border-color 120ms ease, box-shadow 120ms ease",
-      }}
-    >
-      <Card.Body className="d-flex flex-column p-3">
-        {/* Family code pill */}
-        <div>
-          <span
-            style={{
-              background: "#f3f4f6",
-              color: "#374151",
-              fontSize: 11,
-              fontWeight: 600,
-              padding: "3px 10px",
-              borderRadius: 6,
-              letterSpacing: 0.4,
-            }}
-          >
-            {familyCode || "FARE"}
-          </span>
+    <Card className="rate-card h-100 shadow-sm">
+      <Card.Body className="p-2 pb-0 d-flex flex-column gap-2">
+        {/* Header — fare family on the left (the hotel card's meal plan
+            spot), refund status on the right with the shared RefundBadge. */}
+        <div className="rate-header d-flex justify-content-between align-items-start">
+          <div className="d-flex align-items-center gap-2">
+            <FaTicketAlt className="text-primary" />
+            <span className="fw-semibold small">{familyCode || "FARE"}</span>
+          </div>
+          <RefundBadge
+            label={flexibility?.refundable ? REFUND_FLEXIBLE : REFUND_NON_REFUNDABLE}
+          />
         </div>
 
-        {/* Price + label */}
-        <div style={{ marginTop: 12 }}>
-          <div style={{ fontSize: 24, fontWeight: 700, color: "#e11d48", lineHeight: 1.1 }}>
+        {/* Pricing */}
+        <div className="rate-pricing text-center py-2">
+          <div className="current-price">
             {currency || "AED"} {fmtAmount(price)}
           </div>
-          <div style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>Total Price</div>
+          <div className="price-per-night small text-muted">
+            Total price{paxLabel ? ` for ${paxLabel}` : ""}
+          </div>
           {/* Raw Amadeus fare-informative price (pre-markup) — shown as a
               secondary reference figure alongside the sell price above. */}
           {netFare != null && netFare !== price && (
-            <div style={{ fontSize: 11, color: "#9ca3af", marginTop: 2 }}>
-              Net Fare: {currency || "AED"} {fmtAmount(netFare)}
+            <div className="price-per-night small text-muted">
+              Net fare: {currency || "AED"} {fmtAmount(netFare)}
             </div>
           )}
         </div>
 
-        <hr style={{ margin: "14px 0 10px" }} />
-
-        {/* Baggage */}
-        <div>
-          <div style={{ fontSize: 11, color: "#6b7280", fontWeight: 700, letterSpacing: 0.5 }}>
-            BAGGAGE
-          </div>
-          <div className="mt-1" style={{ fontSize: 13 }}>
-            <IconLine ok label={baggage?.cabin || "7 Kgs Cabin Baggage"} />
-            <IconLine
-              ok={Boolean(baggage?.checkinIncluded)}
-              label={baggage?.checkin || "No check-in baggage included"}
-            />
-          </div>
-        </div>
-
-        {/* Flexibility */}
-        <div className="mt-3">
-          <div style={{ fontSize: 11, color: "#6b7280", fontWeight: 700, letterSpacing: 0.5 }}>
-            FLEXIBILITY
-          </div>
-          <div className="mt-1" style={{ fontSize: 13 }}>
-            <IconLine
-              ok={flexibility?.refundable === true}
-              label={flexibility?.cancellation || "Non-refundable"}
-            />
-            <IconLine
-              ok={flexibility?.dateChangeAllowed === true}
-              label={flexibility?.dateChange || "Date change not permitted"}
-            />
+        {/* Features — baggage, flexibility, seats & meals. The tick / cross /
+            dash says whether each is included. */}
+        <div className="rate-features small">
+          <FeatureLine ok label={baggage?.cabin || "7 Kgs Cabin Baggage"} />
+          <FeatureLine
+            ok={Boolean(baggage?.checkinIncluded)}
+            label={baggage?.checkin || "No check-in baggage included"}
+          />
+          <FeatureLine
+            ok={flexibility?.refundable === true}
+            label={flexibility?.cancellation || "Non-refundable"}
+          />
+          <FeatureLine
+            ok={flexibility?.dateChangeAllowed === true}
+            label={flexibility?.dateChange || "Date change not permitted"}
+          />
+          <FeatureLine neutral label={seatsAndMeals?.seats || "Chargeable Seats"} />
+          <FeatureLine ok={false} label={seatsAndMeals?.meals || "Meal as per airline policy"} />
+          <div className="feature-item mt-1">
+            <Button
+              variant="link"
+              size="sm"
+              className="p-0 text-decoration-underline"
+              onClick={() => onFareRule?.(family)}
+            >
+              <FaShieldAlt className="me-2" />
+              Fare Rules &amp; Conditions
+            </Button>
           </div>
         </div>
 
-        {/* Seats, Meals & More */}
-        <div className="mt-3">
-          <div style={{ fontSize: 11, color: "#6b7280", fontWeight: 700, letterSpacing: 0.5 }}>
-            SEATS, MEALS &amp; MORE
-          </div>
-          <div className="mt-1" style={{ fontSize: 13 }}>
-            <IconLine neutral label={seatsAndMeals?.seats || "Chargeable Seats"} />
-            <IconLine
-              ok={false}
-              label={seatsAndMeals?.meals || "Meal as per airline policy"}
-            />
-          </div>
-        </div>
-
-        {/* CTAs */}
-        <div className="d-flex gap-2 mt-auto pt-3">
-          <Button
-            variant="outline-primary"
-            size="sm"
-            style={{ flex: 1, fontWeight: 600, textTransform: "uppercase" }}
-            onClick={(e) => {
-              e.stopPropagation();
-              onFareRule?.(family);
-            }}
-          >
-            Fare Rule
-          </Button>
-          <Button
-            size="sm"
-            style={{
-              flex: 1,
-              background: "#e11d48",
-              border: "none",
-              fontWeight: 700,
-              textTransform: "uppercase",
-            }}
-            onClick={(e) => {
-              e.stopPropagation();
-              onBookNow?.(family);
-            }}
-          >
-            Book Now
-          </Button>
-        </div>
+        <Button
+          variant="primary"
+          className="w-100 book-now-btn mt-1 mb-2"
+          onClick={() => onBookNow?.(family)}
+        >
+          <FaMoneyBillWave className="me-2" />
+          Book Now
+        </Button>
       </Card.Body>
     </Card>
   );
 };
 
-/* Line item with a leading tick / cross / dash — matches the reference. */
-const IconLine = ({ ok, neutral, label }) => {
+/* Feature line with a leading tick (included) / cross (not included) /
+   dash (chargeable), laid out like the hotel card's feature items. */
+const FeatureLine = ({ ok, neutral, label }) => {
   let icon;
-  if (neutral) icon = <FaMinus style={{ color: "#f59e0b", marginRight: 6 }} />;
-  else if (ok) icon = <FaCheck style={{ color: "#16a34a", marginRight: 6 }} />;
-  else icon = <FaTimes style={{ color: "#dc2626", marginRight: 6 }} />;
+  if (neutral) icon = <FaMinus className="me-2 mt-1 flex-shrink-0" style={{ color: "#f59e0b" }} />;
+  else if (ok) icon = <FaCheck className="me-2 mt-1 flex-shrink-0" style={{ color: "#16a34a" }} />;
+  else icon = <FaTimes className="me-2 mt-1 flex-shrink-0" style={{ color: "#dc2626" }} />;
   return (
-    <div style={{ display: "flex", alignItems: "center", marginTop: 2 }}>
+    <div className="feature-item">
       {icon}
-      <span style={{ color: "#111827" }}>{label}</span>
+      <span>{label}</span>
     </div>
   );
 };
@@ -374,8 +361,51 @@ const FlightBestPriceCheck = () => {
   // data arrives (see effect below).
   const [ruleFilter, setRuleFilter] = useState("");
   const [expandedRuleCodes, setExpandedRuleCodes] = useState(() => new Set());
-  const [selectedIdx, setSelectedIdx] = useState(0);
-  const scrollerRef = useRef(null);
+  // Agent's available credit for the toolbar — same endpoint and fields as
+  // the hotel room list's "Available Balance".
+  const [agentBalance, setAgentBalance] = useState(null);
+  const [agentBalanceDisplay, setAgentBalanceDisplay] = useState(null);
+  const [agentBalanceCurrency, setAgentBalanceCurrency] = useState("AED");
+
+  useEffect(() => {
+    if (!agentId) {
+      setAgentBalance(null);
+      setAgentBalanceDisplay(null);
+      setAgentBalanceCurrency("AED");
+      return;
+    }
+    let cancelled = false;
+    axiosInstance
+      .get(`/api/agent-credit-limit/agent/${agentId}`)
+      .then((res) => {
+        if (cancelled) return;
+        // effectiveAvailableCreditLimit = available credit + any active
+        // Temporary Credit; the *InAgentCurrency fields are the same figure
+        // in the agent's own currency (falls back to the AED value).
+        setAgentBalance(
+          res?.data?.effectiveAvailableCreditLimit ??
+            res?.data?.availableCreditLimit ??
+            null,
+        );
+        setAgentBalanceDisplay(
+          res?.data?.effectiveAvailableCreditLimitInAgentCurrency ??
+            res?.data?.availableCreditLimitInAgentCurrency ??
+            res?.data?.effectiveAvailableCreditLimit ??
+            res?.data?.availableCreditLimit ??
+            null,
+        );
+        setAgentBalanceCurrency(res?.data?.currencyCode || "AED");
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAgentBalance(null);
+        setAgentBalanceDisplay(null);
+        setAgentBalanceCurrency("AED");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agentId]);
 
   // Default-open the highest-priority category (penalties/refunds/changes)
   // so the thing a customer cares about most is visible without a click;
@@ -493,13 +523,44 @@ const FlightBestPriceCheck = () => {
     const flightPath = flatSegs
       .map((s) => `${s.marketingCarrier || carrier} ${s.flightNumber || ""}`.trim())
       .join(" -> ");
+    // One entry per leg (one-way: 1, round-trip / multi-city: more) for the
+    // header details and the Booking Summary.
+    const legs = rec.legs
+      .filter((l) => (l.segments || []).length > 0)
+      .map((l) => {
+        const segs = l.segments;
+        const a = segs[0];
+        const b = segs[segs.length - 1];
+        return {
+          fromCode: a.departureAirportCode || a.from || l.from,
+          toCode: b.arrivalAirportCode || b.to || l.to,
+          departure: a.departureDateTime,
+          arrival: b.arrivalDateTime,
+          stops: stopsLabel(segs),
+        };
+      });
+    const carriers = [
+      ...new Set(flatSegs.map((s) => s.airLineName || s.marketingCarrier).filter(Boolean)),
+    ];
     return {
       fromCode: first?.departureAirportCode || first?.from,
       toCode: last?.arrivalAirportCode || last?.to,
+      // Trip destination = end of the first leg (on a round-trip the last
+      // segment lands back at the origin).
+      destCode: legs[0]?.toCode || last?.arrivalAirportCode || last?.to,
+      // City names come from the airport master (search-time enrichment);
+      // the header falls back to the airport codes when they are missing.
+      fromCity: first?.departureCityName || null,
+      toCity: (rec.legs.length > 1
+        ? rec.legs[0].segments?.[rec.legs[0].segments.length - 1]?.arrivalCityName
+        : last?.arrivalCityName) || null,
       departure: first?.departureDateTime,
       arrival: last?.arrivalDateTime,
       airlineName: first?.airLineName,
+      cabin: CABIN_LABELS[first?.cabin] || null,
+      carriers,
       flightPath,
+      legs,
     };
   }, [rec]);
 
@@ -552,167 +613,259 @@ const FlightBestPriceCheck = () => {
     );
   };
 
-  const scrollBy = (dir) => {
-    const el = scrollerRef.current;
-    if (!el) return;
-    el.scrollBy({ left: dir * 320, behavior: "smooth" });
+  // Back to Search — same behaviour as the hotel room list: this page is
+  // opened in a new tab from the search results, so close it and refocus
+  // the search tab when possible; otherwise (direct URL / refresh, where
+  // window.close is blocked) go to the flight search in the same agent
+  // context. An explicit route beats navigate(-1), which breaks on cold
+  // reloads with no history entry to pop.
+  const backToSearch = () => {
+    try {
+      if (window.opener && !window.opener.closed) {
+        try {
+          window.opener.focus();
+        } catch (_) {
+          /* cross-origin — best effort only */
+        }
+        window.close();
+        return;
+      }
+    } catch (_) {
+      /* ignore and fall through */
+    }
+    navigate(`/new-booking/flight${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ""}`);
   };
 
+  const paxLabel = paxSummary(pax);
+
   return (
-    <div>
+    <div className="min-vh-100 bg-light d-flex flex-column room-list-container">
       <TopBar />
-      <div style={{ display: "flex", minHeight: "calc(100vh - 60px)" }}>
+      <div className="d-flex flex-grow-1">
         <Sidebar />
-        <main style={{ flex: 1, padding: "24px", background: "#f7f8fa" }}>
-          {/* Header banner — red gradient to stay consistent with the
-              project's brand palette (TopBar / Globosoft header colour). */}
-          <Card
-            className="mb-3 border-0"
-            style={{
-              background: "linear-gradient(135deg, #e11d48 0%, #b91c1c 100%)",
-              color: "#fff",
-              borderRadius: 12,
-            }}
-          >
-            <Card.Body className="d-flex align-items-center gap-3">
+        <main
+          className="content-wrapper flex-grow-1"
+          style={{ minWidth: 0, overflowX: "hidden" }}
+        >
+          <div className="container-fluid" style={{ paddingTop: "10px" }}>
+            {/* Page heading — same style as the hotel room list heading. */}
+            <div className="hs-page-heading">
+              <h3 className="hs-page-heading-title d-inline-flex align-items-center gap-2">
+                <FaPlaneDeparture /> Best Price Options
+              </h3>
+              <p className="text-muted mb-0 mt-1">
+                Compare and select the best pricing option for your flight.
+              </p>
+            </div>
+
+            {/* Toolbar: Back to Search + agent balance (as on /room-list). */}
+            <div className="d-flex justify-content-between align-items-center mb-3 gap-2 flex-wrap">
               <Button
-                variant="light"
+                variant="outline-primary"
                 size="sm"
-                onClick={() =>
-                  // Explicit route beats navigate(-1) — the latter breaks on
-                  // cold reloads and bookmark visits where there's no prior
-                  // history entry to pop to. agentId is preserved so the
-                  // search page reopens in the same agent context.
-                  navigate(
-                    `/new-booking/flight${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ""}`,
-                  )
-                }
-                style={{ fontWeight: 600 }}
+                className="back-to-search-btn"
+                onClick={backToSearch}
               >
-                <FaArrowLeft style={{ marginRight: 6 }} />
-                Back
+                ← Back to Search
               </Button>
-              <div className="d-flex align-items-center">
-                <div
-                  style={{
-                    background: "rgba(255,255,255,0.18)",
-                    width: 44,
-                    height: 44,
-                    borderRadius: "50%",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    marginRight: 14,
-                  }}
-                >
-                  <FaSearch />
-                </div>
-                <div>
-                  <div style={{ fontSize: 18, fontWeight: 700 }}>Best Price Options</div>
-                  <div style={{ fontSize: 13, opacity: 0.9 }}>
-                    Compare and select the best pricing option for your flight
-                  </div>
-                </div>
-              </div>
-            </Card.Body>
-          </Card>
-
-          {/* Route / flight-path info banner. */}
-          {route && (
-            <Card className="mb-3 shadow-sm">
-              <Card.Body>
-                <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>
-                  <FaPlaneDeparture style={{ color: "#2b5fdd", marginRight: 8 }} />
-                  MORE FARE OPTIONS available for your trip.
-                </div>
-                <div style={{ fontSize: 15, fontWeight: 600, color: "#111827" }}>
-                  {route.fromCode} → {route.toCode}
-                  {route.flightPath ? (
-                    <span className="text-muted ms-2" style={{ fontWeight: 500 }}>
-                      {route.flightPath}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="text-muted mt-1" style={{ fontSize: 13 }}>
-                  {fmtWeekdayDate(route.departure)} • Departure at {fmtTime(route.departure)} - Arrival at {fmtTime(route.arrival)}
-                  {route.airlineName ? (
-                    <span className="ms-2">• {route.airlineName}</span>
-                  ) : null}
-                </div>
-              </Card.Body>
-            </Card>
-          )}
-
-          {loading && (
-            <Card className="text-center p-5">
-              <Spinner animation="border" variant="primary" className="mx-auto" />
-              <div className="text-muted mt-3">Fetching best price from Amadeus…</div>
-            </Card>
-          )}
-
-          {!loading && error && (
-            <Alert variant="danger">
-              <strong>Failed to load fare details.</strong> {error}
-              <div className="mt-2">
-                <Button
-                  size="sm"
-                  variant="outline-danger"
-                  onClick={() => navigate("/new-booking/flight")}
-                >
-                  Back to search
-                </Button>
-              </div>
-            </Alert>
-          )}
-
-          {!loading && !error && families.length > 0 && (
-            <div style={{ position: "relative" }}>
-              {/* Prev arrow — only useful when families overflow the row. */}
-              {families.length > 3 && (
-                <button
-                  type="button"
-                  aria-label="Previous"
-                  onClick={() => scrollBy(-1)}
-                  style={arrowStyle("left")}
-                >
-                  <FaChevronLeft />
-                </button>
-              )}
-
-              <div
-                ref={scrollerRef}
-                style={{
-                  display: "flex",
-                  gap: 16,
-                  overflowX: "auto",
-                  padding: "4px 8px",
-                  scrollBehavior: "smooth",
-                }}
-              >
-                {families.map((f, i) => (
-                  <FareFamilyCard
-                    key={i}
-                    family={f}
-                    selected={selectedIdx === i}
-                    onSelect={() => setSelectedIdx(i)}
-                    onFareRule={handleFareRule}
-                    onBookNow={handleBookNow}
-                  />
-                ))}
-              </div>
-
-              {families.length > 3 && (
-                <button
-                  type="button"
-                  aria-label="Next"
-                  onClick={() => scrollBy(1)}
-                  style={arrowStyle("right")}
-                >
-                  <FaChevronRight />
-                </button>
+              {agentBalance != null && (
+                <span className="fw-bold" style={{ color: "#dc3545", fontSize: "0.95rem" }}>
+                  Available Balance: {Number(agentBalanceDisplay ?? agentBalance).toFixed(2)}{" "}
+                  {agentBalanceCurrency || "AED"}
+                </span>
               )}
             </div>
-          )}
+
+            {/* Trip header — the hotel header card's layout: icon + trip
+                details on the left, Booking Summary on the right. */}
+            {route && (
+              <Card className="hotel-header-card mb-4">
+                <Card.Body className="p-4">
+                  <Row className="g-3">
+                    <Col md={8}>
+                      <div className="d-flex align-items-start gap-3">
+                        <div className="hotel-icon">
+                          <FaPlaneDeparture size={40} className="text-primary" />
+                        </div>
+                        <div className="hotel-info">
+                          <h2 className="hotel-name mb-2">
+                            {route.fromCity || route.fromCode} → {route.toCity || route.destCode}
+                          </h2>
+                          <div className="d-flex align-items-center gap-2 mb-2 flex-wrap">
+                            <Badge bg="primary">
+                              {route.fromCode} → {route.destCode}
+                            </Badge>
+                            {route.carriers.map((c) => (
+                              <Badge bg="info" key={c}>
+                                {c}
+                              </Badge>
+                            ))}
+                            {route.cabin && <Badge bg="secondary">{route.cabin}</Badge>}
+                          </div>
+                          <div className="hotel-details">
+                            {route.legs.map((l, i) => (
+                              <p className="mb-1" key={i}>
+                                <FaCalendarAlt className="text-muted me-2" />
+                                {route.legs.length > 1 && (
+                                  <strong className="me-1">
+                                    {l.fromCode} → {l.toCode}:
+                                  </strong>
+                                )}
+                                {fmtWeekdayDate(l.departure)} · Departure at {fmtTime(l.departure)} -
+                                Arrival at {fmtTime(l.arrival)} · {l.stops}
+                              </p>
+                            ))}
+                            {route.flightPath && (
+                              <p className="mb-0">
+                                <FaPlane className="text-muted me-2" />
+                                {route.flightPath}
+                              </p>
+                            )}
+                            <div className="mt-2">
+                              <small className="text-muted">
+                                <strong>Please note:</strong> More fare options may be
+                                available for your trip. Baggage, change and refund
+                                terms vary by fare — check the Fare Rules before
+                                booking.
+                              </small>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </Col>
+                    <Col md={4}>
+                      <Card className="booking-summary">
+                        <Card.Body className="p-3">
+                          <h6 className="mb-3">Booking Summary</h6>
+                          <div className="booking-details">
+                            {route.legs.length === 1 ? (
+                              <>
+                                <div className="d-flex justify-content-between mb-2 gap-2">
+                                  <span>
+                                    <FaCalendarAlt className="text-muted me-2" />
+                                    Departure:
+                                  </span>
+                                  <span className="fw-semibold text-end">
+                                    {fmtDateTime(route.legs[0].departure)}
+                                  </span>
+                                </div>
+                                <div className="d-flex justify-content-between mb-2 gap-2">
+                                  <span>
+                                    <FaCalendarAlt className="text-muted me-2" />
+                                    Arrival:
+                                  </span>
+                                  <span className="fw-semibold text-end">
+                                    {fmtDateTime(route.legs[0].arrival)}
+                                  </span>
+                                </div>
+                                <div className="d-flex justify-content-between mb-2 gap-2">
+                                  <span>
+                                    <FaPlane className="text-muted me-2" />
+                                    Stops:
+                                  </span>
+                                  <span className="fw-semibold text-end">
+                                    {route.legs[0].stops}
+                                  </span>
+                                </div>
+                              </>
+                            ) : (
+                              route.legs.map((l, i) => (
+                                <div className="d-flex justify-content-between mb-2 gap-2" key={i}>
+                                  <span>
+                                    <FaCalendarAlt className="text-muted me-2" />
+                                    Flight {i + 1}:
+                                  </span>
+                                  <span className="fw-semibold text-end">
+                                    {l.fromCode} → {l.toCode}, {fmtDateTime(l.departure)}
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                            <div className="d-flex justify-content-between mb-2 gap-2">
+                              <span>
+                                <FaUsers className="text-muted me-2" />
+                                Passengers:
+                              </span>
+                              <span className="fw-semibold text-end">{paxLabel}</span>
+                            </div>
+                            {route.cabin && (
+                              <div className="d-flex justify-content-between gap-2">
+                                <span>
+                                  <FaTicketAlt className="text-muted me-2" />
+                                  Cabin:
+                                </span>
+                                <span className="fw-semibold text-end">{route.cabin}</span>
+                              </div>
+                            )}
+                          </div>
+                        </Card.Body>
+                      </Card>
+                    </Col>
+                  </Row>
+                </Card.Body>
+              </Card>
+            )}
+
+            {/* Fare options — the hotel "Available Room Categories" section. */}
+            <div className="room-categories-section">
+              <div className="d-flex justify-content-between align-items-center mb-4 gap-2 flex-wrap">
+                <h4 className="mb-0">Available Fare Options</h4>
+                {!loading && !error && families.length > 0 && (
+                  <span className="rates-count small text-muted">
+                    {families.length} fare{families.length !== 1 ? "s" : ""} available
+                  </span>
+                )}
+              </div>
+
+              {loading && (
+                <div className="text-center py-5">
+                  <div className="results-loader">
+                    <div className="loader-ring">
+                      <span></span>
+                      <span></span>
+                      <span></span>
+                      <span></span>
+                    </div>
+                    <h4 className="text-primary fw-bold mt-3 mb-1">
+                      Fetching Best Price Options...
+                    </h4>
+                    <p className="text-muted small mb-0">
+                      Checking the live fare with Amadeus
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {!loading && error && (
+                <div className="w-100" style={{ maxWidth: 560 }}>
+                  <Alert variant="danger" className="mb-3">
+                    <Alert.Heading>Error</Alert.Heading>
+                    <p className="mb-0">{error}</p>
+                  </Alert>
+                  <Button variant="primary" onClick={backToSearch}>
+                    Back to Search
+                  </Button>
+                </div>
+              )}
+
+              {!loading && !error && families.length > 0 && (
+                <div className="room-rates-section rounded-3">
+                  <Row className="g-3">
+                    {families.map((f, i) => (
+                      <Col key={i} md={6} lg={6} xl={4}>
+                        <FareFamilyCard
+                          family={f}
+                          paxLabel={paxLabel}
+                          onFareRule={handleFareRule}
+                          onBookNow={handleBookNow}
+                        />
+                      </Col>
+                    ))}
+                  </Row>
+                </div>
+              )}
+            </div>
+          </div>
         </main>
       </div>
 
@@ -1017,28 +1170,6 @@ function normaliseFamily(f, currencyFallback) {
       seats: f.seatsAndMeals?.seats || "Chargeable Seats",
       meals: f.seatsAndMeals?.meals || "Meal as per airline policy",
     },
-  };
-}
-
-/** Floating circular carousel arrow. Only rendered when we overflow. */
-function arrowStyle(side) {
-  return {
-    position: "absolute",
-    top: "50%",
-    [side]: -18,
-    transform: "translateY(-50%)",
-    width: 40,
-    height: 40,
-    borderRadius: "50%",
-    border: "1px solid #2b5fdd",
-    background: "#fff",
-    color: "#2b5fdd",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    cursor: "pointer",
-    boxShadow: "0 2px 8px rgba(0,0,0,0.08)",
-    zIndex: 2,
   };
 }
 
