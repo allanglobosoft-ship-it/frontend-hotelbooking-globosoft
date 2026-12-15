@@ -15,6 +15,7 @@ import {
   FaPlaneDeparture,
   FaSuitcase,
   FaCheckCircle,
+  FaExclamationTriangle,
   FaShoppingCart,
   FaArrowLeft,
   FaInfoCircle,
@@ -27,6 +28,26 @@ import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
 import QuotationPdfCard from "../../../components/quotation/QuotationPdfCard";
+import {
+  checkedBaggageText,
+  journeyLegs,
+  refundBadgeText,
+  refundInfo,
+  tripTypeOf,
+} from "../../../utils/flightDisplay";
+import { fetchCountryOptions } from "../../../utils/countryOptions";
+import {
+  emptyTravelDocs,
+  passportRequired,
+  repeatedPassports,
+  travelDocErrors,
+  travelDocPayload,
+  tripEndDate,
+} from "../../../utils/flightTravelDocs";
+import { sumAmounts } from "../../../utils/flightExtras";
+import useFlightExtras from "../../../hooks/useFlightExtras";
+import FlightExtrasCard from "./FlightExtrasCard";
+import FlightTravelDocFields from "./FlightTravelDocFields";
 // Reuses HotelBookingPage's right-sidebar classes (.hbp-sticky-summary,
 // .hbp-summary-row/-label/-value, .hbp-price-card, .hbp-action-bar) so the
 // flight and hotel booking pages' summary sidebars look like one product —
@@ -51,7 +72,8 @@ const FBP_PAYLOAD_STORAGE_KEY = "fbp:pendingPayload";
  * passenger, Salutation / First / Middle / Last / Contact / Email / Gender
  * / DOB / Address per adult. Children and infants get the same card minus
  * the contact/email fields — those are always collected on the primary
- * (first adult) guest per booking convention.
+ * (first adult) guest per booking convention. Passport and frequent flyer
+ * details are on every card (FlightTravelDocFields).
  *
  * Submit → POST /api/amadeus/bookFlight. On success: modal shows the
  * PNR record locator. On failure: inline alert with the Amadeus error.
@@ -60,7 +82,9 @@ const FBP_PAYLOAD_STORAGE_KEY = "fbp:pendingPayload";
 const SALUTATIONS = ["Mr", "Mrs", "Ms", "Miss", "Master", "Dr"];
 const GENDERS = ["Male", "Female", "Other"];
 
-const emptyPassenger = (type) => ({
+const emptyPassenger = (type, nationality) => ({
+  ...emptyTravelDocs,
+  nationality, // as chosen on the search page; can be changed per passenger
   salutation: "",
   firstName: "",
   middleName: "",
@@ -118,15 +142,7 @@ const fmtTime = (iso) => {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: true });
 };
 
-const durationText = (fromIso, toIso) => {
-  const a = parseIso(fromIso);
-  const b = parseIso(toIso);
-  if (!a || !b) return "—";
-  const mins = Math.max(0, Math.round((b - a) / 60000));
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return `${h}h ${String(m).padStart(2, "0")}m`;
-};
+const TRIP_LABELS = { ONE_WAY: "One way", ROUND_TRIP: "Return", MULTI_CITY: "Multi-city" };
 
 const FlightBookPage = () => {
   const location = useLocation();
@@ -156,8 +172,9 @@ const FlightBookPage = () => {
 
   const rec = location.state?.rec || storedPayload?.rec || null;
   const fare = location.state?.fare || storedPayload?.fare || null;
-  const selectedFamily = location.state?.selectedFamily || storedPayload?.selectedFamily || null;
+  const chosenFamily = location.state?.selectedFamily || storedPayload?.selectedFamily || null;
   const pax = location.state?.pax || storedPayload?.pax || { adult: 1, children: 0, infant: 0 };
+  const nationality = location.state?.nationality || storedPayload?.nationality || null;
   // agentId flows in via router state or the URL query — used to stamp
   // the persisted flight_booking row for the agent booking list.
   const searchParams = new URLSearchParams(location.search);
@@ -169,16 +186,31 @@ const FlightBookPage = () => {
   const adultCount = Math.max(1, Number(pax.adult ?? 1) || 1);
   const childrenCount = Math.max(0, Number(pax.children ?? 0) || 0);
   const infantCount = Math.max(0, Number(pax.infant ?? 0) || 0);
-  const totalPax = adultCount + childrenCount + infantCount;
 
   // ── Passenger form state ─────────────────────────────────────────────
   const [passengers, setPassengers] = useState(() => {
     const list = [];
-    for (let i = 0; i < adultCount; i++) list.push(emptyPassenger("ADT"));
-    for (let i = 0; i < childrenCount; i++) list.push(emptyPassenger("CHD"));
-    for (let i = 0; i < infantCount; i++) list.push(emptyPassenger("INF"));
+    for (let i = 0; i < adultCount; i++) list.push(emptyPassenger("ADT", nationality));
+    for (let i = 0; i < childrenCount; i++) list.push(emptyPassenger("CHD", nationality));
+    for (let i = 0; i < infantCount; i++) list.push(emptyPassenger("INF", nationality));
     return list;
   });
+  const needsPassport = useMemo(() => passportRequired(rec), [rec]);
+  const tripEnd = useMemo(() => tripEndDate(rec), [rec]);
+
+  // First page of the country list, shared by every passenger's dropdowns.
+  // Typing searches the rest, so a failed load still leaves them usable.
+  const [countries, setCountries] = useState([]);
+  useEffect(() => {
+    let cancelled = false;
+    fetchCountryOptions()
+      .then((options) => { if (!cancelled) setCountries(options); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  // Seats, meals, assistance and priced add-ons. All optional, none preselected.
+  const extras = useFlightExtras(rec);
 
   // ── Customer form state ──────────────────────────────────────────────
   // The customer is who's BOOKING the flight — may differ from the
@@ -197,39 +229,33 @@ const FlightBookPage = () => {
   });
 
   // ── Payment form state ───────────────────────────────────────────────
-  // Card details are NEVER stored client-side beyond this component's
-  // lifetime — we send them to the backend on submit and rely on the
-  // browser to garbage-collect the form state. The backend forwards
-  // card + CVV to Amadeus's FOP call, wipes them from its DTO, and
-  // persists only PCI-safe metadata (card type + last 4 digits + expiry).
+  // Credit limit only. Nothing in the flight flow charges a card yet, so the
+  // page does not ask for one.
   const [payment, setPayment] = useState({
     mode: "CREDITLIMIT",
-    cardType: "",
-    cardNumber: "",
-    securityId: "",
-    cardholderName: "",
-    expiryMonth: "",
-    expiryYear: "",
     transactionReference: "",
   });
   const setPaymentField = (key, value) =>
     setPayment((p) => ({ ...p, [key]: value }));
 
-  // ── Agent payment-eligibility state ──────────────────────────────────
-  // Mirrors HotelBookingPage's rule set — payment mode is driven by
-  //   1) whether the agent has sufficient credit for this fare, AND
-   // 2) whether the agent's profile has Card payment enabled.
-  // Both are fetched from the same /api/agent-credit-limit + /api/agent
-  // endpoints the hotel page uses, so a single agent config drives both
-  // product types consistently.
+  // Same /api/agent-credit-limit figure the hotel booking page uses.
   const [agentAvailableBalance, setAgentAvailableBalance] = useState(null);
-  const [agentCardPaymentEnabled, setAgentCardPaymentEnabled] =
-    useState(false);
+  const [balanceUnknown, setBalanceUnknown] = useState(false);
+  // Set when the server refused the booking for too little credit.
+  const [creditShortfall, setCreditShortfall] = useState(null); // { needed, available }
 
   const [errors, setErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
   const [serverError, setServerError] = useState(null);
   const [confirmation, setConfirmation] = useState(null); // { pnr, warnings[] }
+  // Amadeus's new price when it differs from the accepted one, until the
+  // agent answers; then the price they agreed to.
+  const [priceOffer, setPriceOffer] = useState(null); // { total, currency }
+  const [agreedTotal, setAgreedTotal] = useState(null);
+  // A new price is a different fare. Amadeus gives only its price here, so the
+  // family, refund and baggage terms of the fare chosen earlier no longer apply.
+  const isNewFare = agreedTotal != null;
+  const selectedFamily = isNewFare ? null : chosenFamily;
 
   // If the router state is missing (e.g. direct visit), send the user back
   // to the search page — the booking is anchored to the just-priced fare.
@@ -248,8 +274,9 @@ const FlightBookPage = () => {
   // Short delay so the agent still sees the PNR + e-ticket numbers in the
   // success modal; the "View All Bookings" button remains for an immediate
   // jump, and "New Search" cancels the pending navigation.
+  // It stays open when something still needs the agent's attention.
   useEffect(() => {
-    if (!confirmation) return;
+    if (!confirmation || confirmation.needsAttention) return;
     const t = setTimeout(
       () => navigate("/booking-details/flight-booking-list"),
       3500,
@@ -259,59 +286,46 @@ const FlightBookPage = () => {
 
   // ── Trip Summary helpers (from rec / selectedFamily / fare) ──────────
   const summary = useMemo(() => {
-    if (!rec?.legs?.length) return null;
-    const flat = rec.legs.flatMap((l) => l.segments || []);
-    if (!flat.length) return null;
-    const first = flat[0];
-    const last = flat[flat.length - 1];
-    const stops = flat.length - 1;
+    const legs = journeyLegs(rec);
+    if (!legs.length) return null;
+    const first = rec.legs.find((l) => l?.segments?.length).segments[0];
     const carrier = first.marketingCarrier || rec.validatingCarrier || "";
-    const airline = first.airLineName || carrier;
     return {
-      fromCity: first.departureCityName,
-      fromCode: first.departureAirportCode || first.from,
-      fromAirport: first.airportName, // if backend enriches later
-      fromTerminal: first.departureTerminal,
-      toCity: last.arrivalCityName,
-      toCode: last.arrivalAirportCode || last.to,
-      toTerminal: last.arrivalTerminal,
-      departure: first.departureDateTime,
-      arrival: last.arrivalDateTime,
-      duration: durationText(first.departureDateTime, last.arrivalDateTime),
-      stopsLabel: stops === 0 ? "Nonstop" : stops === 1 ? "1 stop" : `${stops} stops`,
-      airline,
-      carrier,
-      flightNumber: first.flightNumber,
+      legs,
+      tripType: tripTypeOf(rec),
+      departure: legs[0].departure,
+      airline: first.airLineName || carrier,
       equipment: first.aircraft,
-      cabinBaggage:
-        selectedFamily?.baggage?.cabin ||
-        fare?.baggageDetails?.cabinBaggage ||
-        "7 Kgs / Adult",
-      checkinBaggage:
-        selectedFamily?.baggage?.checkin ||
-        fare?.baggageDetails?.checkinBaggage ||
-        "As per airline",
-      refundable:
-        (fare?.refundable === false ||
-          /non-?refundable/i.test(fare?.fareType || "")) === true
-          ? false
-          : true,
-      allSegments: flat,
+      cabinBaggage: isNewFare
+        ? null
+        : selectedFamily?.baggage?.cabin || fare?.baggageDetails?.cabinBaggage || null,
+      checkinBaggage: isNewFare
+        ? null
+        : selectedFamily?.baggage?.checkin ||
+          fare?.baggageDetails?.checkinBaggage ||
+          checkedBaggageText(rec),
+      refund: refundInfo(
+        isNewFare ? null : selectedFamily?.refundStatus ? selectedFamily : rec?.pricing,
+      ),
     };
-  }, [rec, fare, selectedFamily]);
+  }, [rec, fare, selectedFamily, isNewFare]);
 
-  const currency = fare?.currency || selectedFamily?.currency || "AED";
-  // Sell price (marked-up) is what the agent is actually charged — matches
-  // the price shown as "Total Price" on Best Price Check. Falls back to the
-  // raw totalFare only if the backend didn't compute markup.
-  const total =
-    Number(
-      fare?.totalRateWithMarkup ?? fare?.totalFare ?? selectedFamily?.price ?? 0,
-    ) * (Number.isFinite(totalPax) && totalPax > 0 ? 1 : 1);
-  // Note: fare.totalFare is already the total for all passengers on TIPNR
-  // (Amadeus totals per recommendation), so we do NOT multiply by pax count.
+  const currency = chosenFamily?.currency || fare?.currency || "AED";
+  const fareFamily = isNewFare ? null : selectedFamily?.familyCode || fare?.fareFamily || null;
+  const netFare = selectedFamily?.netFare ?? fare?.totalFare ?? null;
+  // Sell price of the fare the agent clicked, for everyone travelling. The
+  // fare check already adds up the passengers, so it is not multiplied here.
+  const total = Number(
+    agreedTotal ??
+      selectedFamily?.price ??
+      fare?.totalRateWithMarkup ??
+      fare?.totalFare ??
+      0,
+  );
+  // What the agent's credit has to cover: the flight and the add-ons.
+  const grandTotal = sumAmounts(total, extras.addOnTotal);
 
-  // ── Agent balance + card-eligibility fetch (matches HotelBookingPage) ──
+  // ── Agent balance (matches HotelBookingPage) ──
   // Effective available credit = regular available balance + any Temporary
   // Credit currently active. Same endpoint the hotel booking page uses so
   // the two flows agree on the agent's spending power.
@@ -330,75 +344,28 @@ const FlightBookPage = () => {
           res?.data?.availableCreditLimit ??
           null;
         setAgentAvailableBalance(combined);
+        setBalanceUnknown(combined == null);
       })
       .catch(() => {
-        // 404 (no credit-limit row for the agent) → treat as Cash Agent
-        // by leaving the balance at null, which fails the sufficient-credit
-        // check and pushes the UI onto the Card path (if enabled).
-        if (!cancelled) setAgentAvailableBalance(null);
+        // No credit-limit row, or it could not be read: the reply is the same
+        // for both. The server checks the credit before it books anything.
+        if (cancelled) return;
+        setAgentAvailableBalance(null);
+        setBalanceUnknown(true);
       });
     return () => {
       cancelled = true;
     };
   }, [agentId]);
 
-  useEffect(() => {
-    if (!agentId) {
-      setAgentCardPaymentEnabled(false);
-      return;
-    }
-    let cancelled = false;
-    axiosInstance
-      .get(`/api/agent/${agentId}`)
-      .then((res) => {
-        if (!cancelled) {
-          setAgentCardPaymentEnabled(!!res?.data?.cardPaymentEnabled);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setAgentCardPaymentEnabled(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [agentId]);
-
-  // Sufficient credit = agent's available balance covers the fare total.
+  // Sufficient credit = agent's available balance covers the whole booking.
   // Null while loading so the UI doesn't flash the wrong scenario.
   const hasSufficientCredit = useMemo(() => {
     if (agentAvailableBalance == null) return null;
-    return Number(agentAvailableBalance) >= Number(total || 0);
-  }, [agentAvailableBalance, total]);
+    return Number(agentAvailableBalance) >= grandTotal;
+  }, [agentAvailableBalance, grandTotal]);
 
-  // Payment mode options — three scenarios per client spec (identical to
-  // HotelBookingPage): sufficient credit → Credit Limit only; insufficient
-  // + card enabled → Card only; insufficient + card disabled → no options
-  // (booking blocked). While balance is loading (null) fall back to Credit
-  // Limit so nothing flashes empty.
-  const paymentModeOptions = useMemo(() => {
-    if (hasSufficientCredit === true) {
-      return [{ value: "CREDITLIMIT", label: "Credit Limit" }];
-    }
-    if (hasSufficientCredit === false && agentCardPaymentEnabled) {
-      return [{ value: "CARD", label: "Card" }];
-    }
-    if (hasSufficientCredit === false && !agentCardPaymentEnabled) {
-      return [];
-    }
-    return [{ value: "CREDITLIMIT", label: "Credit Limit" }];
-  }, [hasSufficientCredit, agentCardPaymentEnabled]);
-
-  const noPaymentPathAvailable =
-    hasSufficientCredit === false && !agentCardPaymentEnabled;
-
-  // Keep the selected mode valid as the options change (e.g. balance
-  // loads and reveals the agent is on Card-only).
-  useEffect(() => {
-    if (paymentModeOptions.length === 0) return;
-    if (!paymentModeOptions.some((o) => o.value === payment.mode)) {
-      setPayment((p) => ({ ...p, mode: paymentModeOptions[0].value }));
-    }
-  }, [paymentModeOptions, payment.mode]);
+  const creditTooLow = hasSufficientCredit === false;
 
   // ── Handlers ─────────────────────────────────────────────────────────
   const setField = (idx, key, value) => {
@@ -471,6 +438,13 @@ const FlightBookPage = () => {
           }
         }
       }
+      const docErrors = travelDocErrors(p, { required: needsPassport, tripEnd });
+      Object.entries(docErrors).forEach(([key, message]) => {
+        errs[`${i}.${key}`] = message;
+      });
+    });
+    repeatedPassports(passengers).forEach((i) => {
+      errs[`${i}.passportNumber`] = "Already entered for another passenger";
     });
 
     // Customer section — only validate when NOT using primary passenger.
@@ -491,38 +465,10 @@ const FlightBookPage = () => {
       }
     }
 
-    // Payment section — always required; card fields required only for CARD mode.
-    if (!payment.mode) {
-      errs["payment.mode"] = "Select a payment mode";
-    } else if (payment.mode === "CARD") {
-      if (!payment.cardType) errs["payment.cardType"] = "Card type is required";
-      const pan = (payment.cardNumber || "").replace(/\D/g, "");
-      if (!pan) errs["payment.cardNumber"] = "Card number is required";
-      else if (pan.length < 13 || pan.length > 19) {
-        errs["payment.cardNumber"] = "Card number must be 13–19 digits";
-      }
-      if (!payment.securityId?.trim()) {
-        errs["payment.securityId"] = "CVV is required";
-      } else if (!/^\d{3,4}$/.test(payment.securityId.trim())) {
-        errs["payment.securityId"] = "CVV must be 3–4 digits";
-      }
-      if (!payment.cardholderName?.trim()) {
-        errs["payment.cardholderName"] = "Cardholder name is required";
-      }
-      const mm = parseInt(payment.expiryMonth, 10);
-      const yy = parseInt(payment.expiryYear, 10);
-      if (!mm || mm < 1 || mm > 12) errs["payment.expiryMonth"] = "MM 1–12";
-      if (!yy) errs["payment.expiryYear"] = "YYYY required";
-      else if (yy < new Date().getFullYear() || yy > new Date().getFullYear() + 20) {
-        errs["payment.expiryYear"] = "Expiry year out of range";
-      } else if (mm && yy === new Date().getFullYear() && mm < new Date().getMonth() + 1) {
-        errs["payment.expiryMonth"] = "Card is expired";
-      }
-    }
     return errs;
   };
 
-  const buildPayload = () => {
+  const buildPayload = (acceptedTotal) => {
     // The backend re-computes segments from rec.legs; we mirror the same
     // shape FlightBestPriceCheck used to build the pricing request, plus
     // the extra display/persistence fields (fromCity/toCity/arrival/cabin/
@@ -540,8 +486,8 @@ const FlightBookPage = () => {
         return {
           from: s.departureAirportCode || s.from,
           to: s.arrivalAirportCode || s.to,
-          fromCity: s.departureCity || s.fromCity || null,
-          toCity: s.arrivalCity || s.toCity || null,
+          fromCity: s.departureCityName || null,
+          toCity: s.arrivalCityName || null,
           departureDateTime: s.departureDateTime,
           arrivalDateTime: s.arrivalDateTime || null,
           marketingCarrier: s.marketingCarrier,
@@ -570,64 +516,30 @@ const FlightBookPage = () => {
       ? [customer.firstName, customer.lastName].filter(Boolean).join(" ")
       : [primary?.firstName, primary?.lastName].filter(Boolean).join(" ");
 
-    // Trip type inferred from leg count — matches how the search page
-    // classifies journeys so the persisted flight_booking.trip_type is
-    // consistent with the original search.
-    const tripType =
-      legs.length <= 1 ? "ONE_WAY" : legs.length === 2 ? "ROUND_TRIP" : "MULTI_CITY";
-
-    // Fare snapshot — the customer-facing amount the user agreed to on
-    // Best Price Check. The backend writes this verbatim onto
-    // flight_booking_fare so the agent view can show the quoted price
-    // until Fare_PricePNRWithBookingClass is wired for authoritative amounts.
+    // What the agent agreed to. The server compares it with Amadeus's live
+    // price and issues nothing when the two differ. It also saves the terms,
+    // so after a price change those of the earlier fare are left out.
+    const keepTerms = !isNewFare && acceptedTotal === total;
     const fareSnapshot = fare
       ? {
-          fareFamily:
-            selectedFamily?.name || fare.fareFamily || fare.fareBasis || null,
-          currency: fare.currency || selectedFamily?.currency || null,
-          baseFare:
-            fare.baseFare ?? fare.base ?? selectedFamily?.baseFare ?? null,
-          taxAmount:
-            fare.taxAmount ?? fare.tax ?? selectedFamily?.taxAmount ?? null,
-          // Sell price (marked-up) — the amount the customer actually
-          // agreed to pay, matching the "Total Price" shown on Best Price
-          // Check and the Trip Total on this page.
-          totalFare:
-            fare.totalRateWithMarkup ??
-            fare.totalFare ??
-            fare.total ??
-            selectedFamily?.price ??
-            null,
-          refundable:
-            selectedFamily?.refundable ??
-            fare.refundable ??
-            null,
-          fareBasis: fare.fareBasis || selectedFamily?.fareBasis || null,
+          fareFamily: keepTerms ? fareFamily : null,
+          currency,
+          baseFare: keepTerms ? selectedFamily?.baseFare ?? fare.baseFare ?? null : null,
+          taxAmount: keepTerms ? selectedFamily?.taxAmount ?? fare.totalTax ?? null : null,
+          totalFare: acceptedTotal,
+          refundable: keepTerms ? selectedFamily?.refundable ?? null : null,
+          fareBasis: keepTerms ? selectedFamily?.fareBasis || null : null,
         }
       : null;
 
-    // Payment — only include card fields when the mode is CARD, so we
-    // don't accidentally send PAN/CVV keys for cash/credit-limit bookings.
-    const paymentInfo =
-      payment.mode === "CARD"
-        ? {
-            mode: "CARD",
-            cardType: payment.cardType,
-            cardNumber: (payment.cardNumber || "").replace(/\s+/g, ""),
-            securityId: payment.securityId?.trim(),
-            cardholderName: payment.cardholderName?.trim(),
-            expiryMonth: payment.expiryMonth,
-            expiryYear: payment.expiryYear,
-          }
-        : {
-            mode: payment.mode,
-            transactionReference:
-              payment.transactionReference?.trim() || null,
-          };
+    const paymentInfo = {
+      mode: payment.mode,
+      transactionReference: payment.transactionReference?.trim() || null,
+    };
 
     return {
       agentId: agentId || null,
-      tripType,
+      tripType: tripTypeOf(rec),
       adult: adultCount,
       children: childrenCount,
       infant: infantCount,
@@ -643,20 +555,26 @@ const FlightBookPage = () => {
         address: p.address?.trim() || null,
         contactNumber: p.contactNumber?.trim() || null,
         email: p.email?.trim() || null,
+        ...travelDocPayload(p),
       })),
       contactEmail: contactEmail || null,
       contactPhone: contactPhone || null,
       receivedFrom: receivedFromRaw.trim().toUpperCase() || "PASSENGER",
+      customerCompany: (useCustomer && customer.company.trim()) || null,
+      customerTaxId: (useCustomer && customer.taxId.trim()) || null,
+      customerAddress: (useCustomer && customer.address.trim()) || null,
       fareSnapshot,
       paymentInfo,
+      ...extras.payload(),
     };
   };
 
   const onConfirm = async (e) => {
     e?.preventDefault();
     setServerError(null);
-    const errs = validate();
-    setErrors(errs);
+    const pageErrors = validate();
+    setErrors(pageErrors);
+    const errs = { ...pageErrors, ...extras.validate() };
     if (Object.keys(errs).length > 0) {
       toast.error("Please fill in the highlighted fields.");
       // Scroll to the first invalid field for accessibility.
@@ -665,9 +583,21 @@ const FlightBookPage = () => {
       if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
+    await submitBooking(total);
+  };
+
+  const acceptNewPrice = () => {
+    const newTotal = priceOffer.total;
+    setPriceOffer(null);
+    setAgreedTotal(newTotal);
+    submitBooking(newTotal);
+  };
+
+  const submitBooking = async (acceptedTotal) => {
+    setServerError(null);
     setSubmitting(true);
     try {
-      const payload = buildPayload();
+      const payload = buildPayload(acceptedTotal);
       // Override AxiosInstance's global 30s timeout — bookFlight chains 6
       // sequential Amadeus SOAP calls server-side (Sell, PNR Add, Price
       // PNR, Create TST, Issue Ticket, End Transact) behind one HTTP
@@ -679,17 +609,32 @@ const FlightBookPage = () => {
       );
       const data = res?.data || {};
       if (data.success && data.pnrRecordLocator) {
-        // Wipe sensitive card fields from local state as soon as the
-        // booking succeeds — no reason for the PAN/CVV to sit in React
-        // memory after the FOP call is done.
-        setPayment((p) => ({ ...p, cardNumber: "", securityId: "" }));
         setConfirmation({
           pnr: data.pnrRecordLocator,
           bookingId: data.bookingId || null,
           persistenceStatus: data.persistenceStatus || null,
           ticketNumbers: data.ticketNumbers || [],
           warnings: data.warnings || [],
+          deducted:
+            data.paymentStatus === "PAID"
+              ? Number(data.currentTotal ?? sumAmounts(acceptedTotal, extras.addOnTotal))
+              : null,
+          airlineRequests: (data.extras || []).filter((x) => x.kind !== "ADD_ON").length,
+          needsAttention:
+            (extras.wanted && !data.extras) ||
+            data.paymentStatus === "PENDING" ||
+            data.persistenceStatus === "PENDING_SAVE" ||
+            data.passportsConfirmed === false,
         });
+      } else if (data.availableCredit != null) {
+        // Refused before anything was sent to the airline.
+        const available = Number(data.availableCredit);
+        setAgentAvailableBalance(available);
+        setBalanceUnknown(false);
+        setCreditShortfall({ needed: sumAmounts(acceptedTotal, extras.addOnTotal), available });
+      } else if (data.priceChanged && data.currentTotal != null) {
+        // Nothing was booked. Book again only if the agent takes the new price.
+        setPriceOffer({ total: Number(data.currentTotal), currency: data.currency || currency });
       } else {
         // Business failure — server returned 200 with success=false.
         setServerError(
@@ -697,15 +642,22 @@ const FlightBookPage = () => {
             "Booking failed. Please try again or pick another fare.",
         );
         toast.error("Booking failed");
+        // It may have been an add-on whose price changed: show today's prices.
+        extras.reload();
       }
     } catch (err) {
-      const msg =
-        err?.response?.data?.message ||
-        err?.response?.data?.error ||
-        err?.message ||
-        "Booking failed — please try again.";
-      setServerError(msg);
-      toast.error("Booking failed");
+      // Our server explains a refusal in `message`. A 5xx without one, or no
+      // reply at all, is a timeout on the way: the booking may still have gone
+      // through, so a blind retry could book the trip twice.
+      const reply = err?.response;
+      const refusal =
+        reply?.data?.message ||
+        (reply?.status < 500 ? reply.data?.error || "Booking failed. Please try again." : null);
+      setServerError(
+        refusal ||
+          "No answer came back, so the booking may have gone through. Check the Flight Booking list before you try again.",
+      );
+      toast.error(refusal ? "Booking failed" : "Booking not confirmed");
     } finally {
       setSubmitting(false);
     }
@@ -718,24 +670,8 @@ const FlightBookPage = () => {
   const buildFlightQuotationPayload = () => {
     if (!rec || !fare) return null;
     const legs = Array.isArray(rec.legs) ? rec.legs : [];
-    const legEnds = legs
-      .map((leg) => {
-        const segs = Array.isArray(leg?.segments) ? leg.segments : [];
-        if (!segs.length) return null;
-        const first = segs[0];
-        const last = segs[segs.length - 1];
-        return {
-          from: first.departureAirportCode || first.from || "",
-          to: last.arrivalAirportCode || last.to || "",
-        };
-      })
-      .filter(Boolean);
-    const tripType =
-      legEnds.length <= 1
-        ? "One way"
-        : legEnds.length === 2 && legEnds[1].to === legEnds[0].from
-          ? "Return"
-          : "Multi-city";
+    const trip = summary?.legs || [];
+    const tripType = TRIP_LABELS[summary?.tripType] || "";
     const paxSummary = `${adultCount} Adult${adultCount !== 1 ? "s" : ""}${
       childrenCount
         ? `, ${childrenCount} Child${childrenCount !== 1 ? "ren" : ""}`
@@ -762,29 +698,20 @@ const FlightBookPage = () => {
     const segments = legs.flatMap((leg) =>
       Array.isArray(leg?.segments) ? leg.segments : [],
     );
-    const flexibility = selectedFamily?.flexibility || fare.flexibility || {};
+    const dateChange = isNewFare
+      ? null
+      : selectedFamily?.flexibility?.dateChange || fare.flexibility?.dateChange;
     const cancellationPolicy = [
-      typeof flexibility.cancellation === "string" && flexibility.cancellation
-        ? `Cancellation: ${flexibility.cancellation}`
-        : "",
-      typeof flexibility.dateChange === "string" && flexibility.dateChange
-        ? `Date change: ${flexibility.dateChange}`
-        : "",
+      summary ? `Cancellation: ${summary.refund.label}. ${summary.refund.note}` : "",
+      typeof dateChange === "string" && dateChange ? `Date change: ${dateChange}` : "",
     ].filter(Boolean);
-    if (!cancellationPolicy.length && summary) {
-      cancellationPolicy.push(
-        summary.refundable
-          ? "Refundable fare - cancellation charges as per the airline fare rules."
-          : "Non-refundable fare.",
-      );
-    }
 
     return {
       bookingType: "FLIGHT",
       agentId: Number(agentId) || null,
       currency,
       serviceName:
-        legEnds.map((l) => `${l.from} to ${l.to}`).join(", ") || "Flight",
+        trip.map((l) => `${l.fromCode} to ${l.toCode}`).join(", ") || "Flight",
       serviceSubtitle: [summary?.airline, tripType].filter(Boolean).join(", "),
       customerName: customerName || null,
       customerEmail: customerName
@@ -804,22 +731,24 @@ const FlightBookPage = () => {
             : "",
         },
         { label: "Passengers", value: paxSummary },
-        { label: "Cabin Baggage", value: summary?.cabinBaggage || "" },
-        { label: "Check-In Baggage", value: summary?.checkinBaggage || "" },
-        { label: "Fare Family", value: fare.fareFamily || "" },
-        {
-          label: "Fare Type",
-          value: summary ? (summary.refundable ? "Refundable" : "Non-Refundable") : "",
-        },
+        { label: "Cabin Baggage", value: summary?.cabinBaggage || "As per airline" },
+        { label: "Check-In Baggage", value: summary?.checkinBaggage || "As per airline" },
+        { label: "Fare Family", value: fareFamily || "" },
+        { label: "Fare Type", value: summary?.refund.label || "" },
       ],
       priceItems: [
         {
           description: "Airfare",
-          details: `${paxSummary}${fare.fareFamily ? `, ${fare.fareFamily} fare` : ""}`,
+          details: `${paxSummary}${fareFamily ? `, ${fareFamily} fare` : ""}`,
           amount: total,
         },
+        ...extras.addOnLines.map((l) => ({
+          description: l.name,
+          details: `${l.quantity} × ${currency} ${fmtAmount(l.unitPrice)}`,
+          amount: l.amount,
+        })),
       ],
-      totalAmount: total,
+      totalAmount: grandTotal,
       itineraryTitle: "Flight Itinerary",
       itineraryDayLabel: "#",
       itinerary: segments.map((seg, i) => ({
@@ -928,10 +857,31 @@ const FlightBookPage = () => {
                             .filter((q) => q.type === p.type).length
                         }
                         isPrimary={idx === 0}
+                        needsPassport={needsPassport}
+                        tripEnd={tripEnd}
+                        countries={countries}
                       />
                     ))}
                   </Card.Body>
                 </Card>
+
+                <div className="mt-4">
+                  <FlightExtrasCard
+                    extras={extras}
+                    passengers={passengers.map((p, idx) => ({
+                      type: p.type,
+                      label:
+                        [p.firstName, p.lastName].join(" ").trim() ||
+                        paxLabel(
+                          p.type,
+                          passengers.slice(0, idx + 1).filter((q) => q.type === p.type).length,
+                        ),
+                    }))}
+                    currency={currency}
+                    formatAmount={fmtAmount}
+                    disabled={submitting}
+                  />
+                </div>
 
                 {/* Customer Details — sits BELOW Passenger Details per
                     user preference. When "Same as Primary Passenger" is
@@ -947,17 +897,12 @@ const FlightBookPage = () => {
                   />
                 </div>
 
-                {/* Payment — mode picker + card fields. Rendered after
-                    Customer Details so the agent reviews traveller info
-                    before entering payment. Card fields autoComplete=off
-                    and never persist beyond this component. */}
+                {/* Payment, after Customer Details so the agent reviews the
+                    traveller info first. */}
                 <div className="mt-4">
                   <PaymentSection
                     payment={payment}
                     setPaymentField={setPaymentField}
-                    errors={errors}
-                    paymentModeOptions={paymentModeOptions}
-                    noPaymentPathAvailable={noPaymentPathAvailable}
                     agentAvailableBalance={agentAvailableBalance}
                     currency={currency}
                   />
@@ -983,65 +928,58 @@ const FlightBookPage = () => {
                       {summary && (
                         <div className="mb-3">
                           <div className="fw-bold text-primary mb-1">
-                            {summary.fromCity ? `${summary.fromCity} ` : ""}
-                            ({summary.fromCode}) → {summary.toCity ? `${summary.toCity} ` : ""}
-                            ({summary.toCode})
+                            {TRIP_LABELS[summary.tripType]}
+                            {summary.airline ? `, ${summary.airline}` : ""}
                           </div>
-                          <div className="text-muted small mb-2">
-                            {summary.airline}
-                            {summary.carrier
-                              ? ` · ${summary.carrier}${summary.flightNumber || ""}`
-                              : ""}
-                            {summary.equipment ? ` · ${summary.equipment}` : ""}
-                          </div>
-                          <div className="d-flex flex-wrap align-items-center gap-2">
-                            <span className="badge bg-light text-dark border">
-                              {summary.stopsLabel}
-                            </span>
-                            <span className="badge bg-light text-dark border">
-                              {summary.duration}
-                            </span>
-                            <span
-                              className={`badge ${summary.refundable ? "bg-success" : "bg-danger"}`}
-                            >
-                              {summary.refundable ? "Refundable" : "Non-Refundable"}
-                            </span>
-                          </div>
+                          {summary.equipment && (
+                            <div className="text-muted small mb-2">{summary.equipment}</div>
+                          )}
+                          <Badge
+                            bg={summary.refund.variant}
+                            text={refundBadgeText(summary.refund)}
+                            title={summary.refund.note}
+                          >
+                            {summary.refund.label}
+                          </Badge>
                         </div>
                       )}
 
-                      <div className="hbp-summary-row align-items-start">
-                        <div className="hbp-summary-label">
-                          <FaCalendarAlt className="me-2 text-primary" />
-                          Departure
-                        </div>
-                        <div className="hbp-summary-value text-end">
-                          {summary
-                            ? `${fmtWeekdayDate(summary.departure)}, ${fmtTime(summary.departure)}`
-                            : "—"}
-                          {summary?.fromTerminal && (
-                            <div className="text-muted" style={{ fontSize: 11, fontWeight: 400 }}>
-                              {summary.fromCode}, Terminal {summary.fromTerminal}
+                      {/* One block per direction: a return is two trips, each
+                          with its own times, stops and duration. */}
+                      {(summary?.legs || []).map((leg, i) => (
+                        <div key={i} className="border-top pt-2 mb-2">
+                          <div className="fw-semibold mb-1">
+                            {leg.fromCity ? `${leg.fromCity} ` : ""}({leg.fromCode}) →{" "}
+                            {leg.toCity ? `${leg.toCity} ` : ""}({leg.toCode})
+                          </div>
+                          <div className="d-flex flex-wrap align-items-center gap-2 mb-1">
+                            <span className="badge bg-light text-dark border">{leg.flights}</span>
+                            <span className="badge bg-light text-dark border">{leg.stopsLabel}</span>
+                            {leg.duration && (
+                              <span className="badge bg-light text-dark border">{leg.duration}</span>
+                            )}
+                          </div>
+                          {[
+                            ["Departure", leg.departure, leg.fromCode, leg.fromTerminal],
+                            ["Arrival", leg.arrival, leg.toCode, leg.toTerminal],
+                          ].map(([label, when, code, terminal]) => (
+                            <div className="hbp-summary-row align-items-start" key={label}>
+                              <div className="hbp-summary-label">
+                                <FaCalendarAlt className="me-2 text-primary" />
+                                {label}
+                              </div>
+                              <div className="hbp-summary-value text-end">
+                                {`${fmtWeekdayDate(when)}, ${fmtTime(when)}`}
+                                {terminal && (
+                                  <div className="text-muted small fw-normal">
+                                    {code}, Terminal {terminal}
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                          )}
+                          ))}
                         </div>
-                      </div>
-                      <div className="hbp-summary-row align-items-start">
-                        <div className="hbp-summary-label">
-                          <FaCalendarAlt className="me-2 text-primary" />
-                          Arrival
-                        </div>
-                        <div className="hbp-summary-value text-end">
-                          {summary
-                            ? `${fmtWeekdayDate(summary.arrival)}, ${fmtTime(summary.arrival)}`
-                            : "—"}
-                          {summary?.toTerminal && (
-                            <div className="text-muted" style={{ fontSize: 11, fontWeight: 400 }}>
-                              {summary.toCode}, Terminal {summary.toTerminal}
-                            </div>
-                          )}
-                        </div>
-                      </div>
+                      ))}
                       <div className="hbp-summary-row align-items-start">
                         <div className="hbp-summary-label">
                           <FaUsers className="me-2 text-primary" />
@@ -1083,25 +1021,46 @@ const FlightBookPage = () => {
                       <h6 className="mb-0 fw-bold">Price Details</h6>
                     </Card.Header>
                     <Card.Body className="p-3">
-                      {fare?.totalFare != null && (
+                      {netFare != null && agreedTotal == null && (
                         <div className="hbp-summary-row">
                           <div className="hbp-summary-label">Net Fare</div>
                           <div className="hbp-summary-value">
-                            {currency} {fmtAmount(fare.totalFare)}
+                            {currency} {fmtAmount(netFare)}
                           </div>
                         </div>
                       )}
-                      {fare?.fareFamily && (
+                      {fareFamily && (
                         <div className="hbp-summary-row">
                           <div className="hbp-summary-label">Fare Family</div>
-                          <div className="hbp-summary-value">{fare.fareFamily}</div>
+                          <div className="hbp-summary-value">{fareFamily}</div>
                         </div>
+                      )}
+                      {extras.addOnLines.length > 0 && (
+                        <>
+                          <div className="hbp-summary-row">
+                            <div className="hbp-summary-label">Flight</div>
+                            <div className="hbp-summary-value">
+                              {currency} {fmtAmount(total)}
+                            </div>
+                          </div>
+                          {extras.addOnLines.map((l) => (
+                            <div className="hbp-summary-row" key={l.addonId}>
+                              <div className="hbp-summary-label">
+                                {l.name}
+                                {l.quantity > 1 && ` × ${l.quantity}`}
+                              </div>
+                              <div className="hbp-summary-value">
+                                {currency} {fmtAmount(l.amount)}
+                              </div>
+                            </div>
+                          ))}
+                        </>
                       )}
                       <hr className="my-2" />
                       <div className="hbp-summary-row fw-bold">
                         <div className="hbp-summary-label text-danger">Total</div>
                         <div className="hbp-summary-value text-danger" style={{ fontSize: 20 }}>
-                          {currency} {fmtAmount(total)}
+                          {currency} {fmtAmount(grandTotal)}
                         </div>
                       </div>
                     </Card.Body>
@@ -1115,10 +1074,29 @@ const FlightBookPage = () => {
                     disabled={!rec || !fare || submitting}
                   />
 
+                  {/* Confirm stays active: the server checks the credit again,
+                      so a top-up made meanwhile counts without a reload. */}
+                  {(creditTooLow || balanceUnknown) && (
+                    <Alert variant="warning" className="mt-3 mb-0 small">
+                      {creditTooLow ? (
+                        <>
+                          <strong>Insufficient credit balance.</strong> This booking needs {currency}{" "}
+                          {fmtAmount(grandTotal)}, but the agent has {currency}{" "}
+                          {fmtAmount(agentAvailableBalance)}. Add credit before you confirm.
+                        </>
+                      ) : (
+                        <>
+                          <strong>This agent has no credit balance, or it could not be read.</strong>{" "}
+                          The booking will not go through unless their credit covers it.
+                        </>
+                      )}
+                    </Alert>
+                  )}
+
                   <div className="hbp-action-bar mt-3">
                     <Button
                       type="submit"
-                      disabled={submitting || noPaymentPathAvailable}
+                      disabled={submitting}
                       className="w-100"
                       style={{
                         background: "#e11d48",
@@ -1130,11 +1108,6 @@ const FlightBookPage = () => {
                         fontSize: 15,
                         boxShadow: "0 4px 12px rgba(225, 29, 72, 0.35)",
                       }}
-                      title={
-                        noPaymentPathAvailable
-                          ? "No payment path available for this agent"
-                          : undefined
-                      }
                     >
                       {submitting ? (
                         <>
@@ -1160,6 +1133,89 @@ const FlightBookPage = () => {
           </Form>
         </main>
       </div>
+
+      {/* The live price differs from the accepted one; nothing is booked yet. */}
+      <Modal show={!!priceOffer} onHide={() => setPriceOffer(null)} centered backdrop="static">
+        <Modal.Header closeButton>
+          <Modal.Title>The price has changed</Modal.Title>
+        </Modal.Header>
+        <Modal.Body>
+          <div className="hbp-summary-row">
+            <div className="hbp-summary-label">Flight price you accepted</div>
+            <div className="hbp-summary-value">
+              {currency} {fmtAmount(total)}
+            </div>
+          </div>
+          <div className="hbp-summary-row fw-bold">
+            <div className="hbp-summary-label">Flight price now</div>
+            <div className="hbp-summary-value">
+              {priceOffer?.currency} {fmtAmount(priceOffer?.total)}
+            </div>
+          </div>
+          {extras.addOnTotal > 0 && (
+            <>
+              <div className="hbp-summary-row">
+                <div className="hbp-summary-label">Add-ons</div>
+                <div className="hbp-summary-value">
+                  {currency} {fmtAmount(extras.addOnTotal)}
+                </div>
+              </div>
+              <div className="hbp-summary-row fw-bold">
+                <div className="hbp-summary-label">Total now</div>
+                <div className="hbp-summary-value">
+                  {currency} {fmtAmount(sumAmounts(priceOffer?.total, extras.addOnTotal))}
+                </div>
+              </div>
+            </>
+          )}
+          <p className="text-muted small mt-3 mb-0">
+            Nothing has been booked. The new price can come with different refund, change and
+            baggage terms. To see them, go back to the search and check the fare again.
+          </p>
+        </Modal.Body>
+        <Modal.Footer>
+          <Button variant="outline-secondary" onClick={() => setPriceOffer(null)}>
+            Do not book
+          </Button>
+          <Button variant="primary" onClick={acceptNewPrice}>
+            Book at {priceOffer?.currency}{" "}
+            {fmtAmount(sumAmounts(priceOffer?.total, extras.addOnTotal))}
+          </Button>
+        </Modal.Footer>
+      </Modal>
+
+      {/* Too little credit; the server refused before contacting the airline. */}
+      <Modal show={!!creditShortfall} onHide={() => setCreditShortfall(null)} centered>
+        <Modal.Header closeButton>
+          <Modal.Title>
+            <FaExclamationTriangle className="me-2 text-warning" />
+            Insufficient credit balance
+          </Modal.Title>
+        </Modal.Header>
+        <Modal.Body>
+          <div className="hbp-summary-row fw-bold">
+            <div className="hbp-summary-label">This booking</div>
+            <div className="hbp-summary-value">
+              {currency} {fmtAmount(creditShortfall?.needed)}
+            </div>
+          </div>
+          <div className="hbp-summary-row">
+            <div className="hbp-summary-label">Agent's available balance</div>
+            <div className="hbp-summary-value">
+              {currency} {fmtAmount(creditShortfall?.available)}
+            </div>
+          </div>
+          <p className="text-muted small mt-3 mb-0">
+            The flight was not booked and nothing was deducted. Add credit to this agent, then press
+            Confirm Booking again. The passenger details stay filled in.
+          </p>
+        </Modal.Body>
+        <Modal.Footer>
+          <Button variant="primary" onClick={() => setCreditShortfall(null)}>
+            OK
+          </Button>
+        </Modal.Footer>
+      </Modal>
 
       {/* Success modal — shows the PNR record locator */}
       <Modal
@@ -1219,6 +1275,20 @@ const FlightBookPage = () => {
               <strong style={{ color: "#111" }}>
                 #{confirmation.bookingId}
               </strong>
+            </div>
+          )}
+          {confirmation?.deducted != null && (
+            <div className="text-muted small mt-2" style={{ textAlign: "center" }}>
+              Deducted from the agent's credit:{" "}
+              <strong className="text-dark">
+                {currency} {fmtAmount(confirmation.deducted)}
+              </strong>
+            </div>
+          )}
+          {confirmation?.airlineRequests > 0 && (
+            <div className="text-muted small mt-2" style={{ textAlign: "center" }}>
+              Your seat, meal and assistance requests are on their way to the airline. Its answer
+              will be in the booking&apos;s details.
             </div>
           )}
           {confirmation?.ticketNumbers?.length > 0 && (
@@ -1431,6 +1501,7 @@ const CustomerDetailsCard = ({ customer, setCustomerField, errors }) => {
                 <Form.Control
                   as="textarea"
                   rows={1}
+                  maxLength={500}
                   placeholder="Customer full address (optional)"
                   value={customer.address}
                   onChange={(e) =>
@@ -1448,6 +1519,7 @@ const CustomerDetailsCard = ({ customer, setCustomerField, errors }) => {
                 </Form.Label>
                 <Form.Control
                   type="text"
+                  maxLength={150}
                   placeholder="Company / organisation name"
                   value={customer.company}
                   onChange={(e) =>
@@ -1462,6 +1534,7 @@ const CustomerDetailsCard = ({ customer, setCustomerField, errors }) => {
                 </Form.Label>
                 <Form.Control
                   type="text"
+                  maxLength={50}
                   placeholder="For invoice — GSTIN, VAT, etc."
                   value={customer.taxId}
                   onChange={(e) =>
@@ -1478,7 +1551,17 @@ const CustomerDetailsCard = ({ customer, setCustomerField, errors }) => {
 };
 
 /* ── PassengerCard — one card per traveller ─────────────────────────── */
-const PassengerCard = ({ idx, p, errors, setField, ordinal, isPrimary }) => {
+const PassengerCard = ({
+  idx,
+  p,
+  errors,
+  setField,
+  ordinal,
+  isPrimary,
+  needsPassport,
+  tripEnd,
+  countries,
+}) => {
   const isAdult = p.type === "ADT";
   const showContact = isPrimary; // primary guest carries booking contact
   const err = (key) => errors[`${idx}.${key}`];
@@ -1684,316 +1767,63 @@ const PassengerCard = ({ idx, p, errors, setField, ordinal, isPrimary }) => {
             />
           </Col>
         </Row>
+
+        <FlightTravelDocFields
+          idx={idx}
+          p={p}
+          err={err}
+          setField={setField}
+          required={needsPassport}
+          tripEnd={tripEnd}
+          countries={countries}
+        />
       </Card.Body>
     </Card>
   );
 };
 
-/* ── PaymentSection — payment mode picker + card fields ─────────────
- * PCI note: this component is the ONLY place PAN + CVV live client-side.
- * They're sent to the backend on submit and wiped from state right after
- * a successful booking (see onConfirm). Nothing sensitive is persisted
- * in this file or the DTO chain.
- *
- * The available modes are computed on the parent from the agent's
- * credit balance + cardPaymentEnabled flag and injected as
- * paymentModeOptions — matches the HotelBookingPage rule set exactly
- * (sufficient credit → Credit Limit only, insufficient + card enabled
- * → Card only, otherwise no options / booking blocked).
+/* ── PaymentSection — the agent's credit limit, the only way to pay for a
+ * flight today. Card payment returns with a payment gateway that really
+ * charges the card; until then the page must not ask for card details.
  */
-
-const CARD_TYPES = [
-  { code: "VI", label: "Visa" },
-  { code: "CA", label: "MasterCard" },
-  { code: "AX", label: "American Express" },
-  { code: "DC", label: "Diners Club" },
-  { code: "JC", label: "JCB" },
-];
-
 const PaymentSection = ({
   payment,
   setPaymentField,
-  errors,
-  paymentModeOptions = [],
-  noPaymentPathAvailable = false,
   agentAvailableBalance = null,
   currency = "AED",
-}) => {
-  const err = (k) => errors[`payment.${k}`];
-  const isCard = payment.mode === "CARD";
-
-  // Group digits for readability without touching the underlying value's
-  // spacing — the backend strips whitespace before sending to Amadeus.
-  const formatCardNumber = (raw) =>
-    (raw || "").replace(/\D/g, "").replace(/(.{4})/g, "$1 ").trim();
-
-  return (
-    <Card className="shadow-sm" style={{ borderRadius: 10 }}>
-      <Card.Body>
-        <div className="d-flex align-items-center justify-content-between mb-3 flex-wrap">
-          <h5 className="mb-0">Payment</h5>
-          {agentAvailableBalance != null && (
-            <div className="text-muted small">
-              Available Balance:{" "}
-              <strong style={{ color: "#111" }}>
-                {currency} {Number(agentAvailableBalance).toFixed(2)}
-              </strong>
-            </div>
-          )}
-        </div>
-
-        {/* Blocking banner — insufficient credit AND card disabled means
-            the agent has no way to pay for this booking. */}
-        {noPaymentPathAvailable && (
-          <Alert variant="danger" className="mb-3" style={{ fontSize: 13 }}>
-            <strong>Booking cannot be completed:</strong> the selected agent
-            has insufficient credit for this fare and Card payment is not
-            enabled on their profile. Contact administration to top up the
-            credit limit or enable Card payment.
-          </Alert>
-        )}
-
-        {/* Mode picker — options are agent-scoped and injected by the
-            parent (see paymentModeOptions computation on FlightBookPage). */}
-        <div className="mb-3" data-field="payment.mode">
-          <Form.Label className="small fw-semibold">
-            Payment Mode <span className="text-danger">*</span>
-          </Form.Label>
-          <div
-            className="d-flex flex-wrap"
-            style={{ gap: 10, marginTop: 4 }}
-          >
-            {paymentModeOptions.length === 0 && (
-              <div
-                className="text-muted small fst-italic"
-                style={{ paddingTop: 8 }}
-              >
-                No payment options available for this agent.
-              </div>
-            )}
-            {paymentModeOptions.map((m) => {
-              const active = payment.mode === m.value;
-              return (
-                <label
-                  key={m.value}
-                  style={{
-                    cursor: "pointer",
-                    padding: "8px 14px",
-                    borderRadius: 8,
-                    border: active
-                      ? "2px solid #e11d48"
-                      : "1px solid #d1d5db",
-                    background: active ? "#fff1f2" : "#fff",
-                    fontSize: 13,
-                    fontWeight: active ? 600 : 500,
-                    color: active ? "#e11d48" : "#374151",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    userSelect: "none",
-                  }}
-                >
-                  <input
-                    type="radio"
-                    name="paymentMode"
-                    value={m.value}
-                    checked={active}
-                    onChange={(e) => setPaymentField("mode", e.target.value)}
-                    style={{ display: "none" }}
-                  />
-                  {m.label}
-                </label>
-              );
-            })}
+}) => (
+  <Card className="shadow-sm" style={{ borderRadius: 10 }}>
+    <Card.Body>
+      <div className="d-flex align-items-center justify-content-between mb-3 flex-wrap">
+        <h5 className="mb-0">Payment</h5>
+        {agentAvailableBalance != null && (
+          <div className="text-muted small">
+            Available Balance:{" "}
+            <strong className="text-dark">
+              {currency} {Number(agentAvailableBalance).toFixed(2)}
+            </strong>
           </div>
-          {err("mode") && (
-            <div className="text-danger small mt-1">{err("mode")}</div>
-          )}
-        </div>
-
-        {/* Card fields — only when mode = CARD */}
-        {isCard && (
-          <>
-            <Row className="g-3 mb-2">
-              <Col md={4}>
-                <Form.Label className="small fw-semibold">
-                  Card Type <span className="text-danger">*</span>
-                </Form.Label>
-                <Form.Select
-                  data-field="payment.cardType"
-                  value={payment.cardType}
-                  onChange={(e) => setPaymentField("cardType", e.target.value)}
-                  isInvalid={!!err("cardType")}
-                  autoComplete="off"
-                >
-                  <option value="">Select</option>
-                  {CARD_TYPES.map((c) => (
-                    <option key={c.code} value={c.code}>
-                      {c.label}
-                    </option>
-                  ))}
-                </Form.Select>
-                <Form.Control.Feedback type="invalid">
-                  {err("cardType")}
-                </Form.Control.Feedback>
-              </Col>
-              <Col md={8}>
-                <Form.Label className="small fw-semibold">
-                  Card Number <span className="text-danger">*</span>
-                </Form.Label>
-                <Form.Control
-                  data-field="payment.cardNumber"
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="off"
-                  placeholder="1234 5678 9012 3456"
-                  value={formatCardNumber(payment.cardNumber)}
-                  onChange={(e) =>
-                    setPaymentField(
-                      "cardNumber",
-                      e.target.value.replace(/\D/g, "").slice(0, 19),
-                    )
-                  }
-                  isInvalid={!!err("cardNumber")}
-                  maxLength={23} /* 19 digits + 4 spaces */
-                />
-                <Form.Control.Feedback type="invalid">
-                  {err("cardNumber")}
-                </Form.Control.Feedback>
-              </Col>
-            </Row>
-
-            <Row className="g-3 mb-2">
-              <Col md={6}>
-                <Form.Label className="small fw-semibold">
-                  Cardholder Name <span className="text-danger">*</span>
-                </Form.Label>
-                <Form.Control
-                  data-field="payment.cardholderName"
-                  type="text"
-                  autoComplete="off"
-                  placeholder="Name as on card"
-                  value={payment.cardholderName}
-                  onChange={(e) =>
-                    setPaymentField("cardholderName", e.target.value)
-                  }
-                  isInvalid={!!err("cardholderName")}
-                />
-                <Form.Control.Feedback type="invalid">
-                  {err("cardholderName")}
-                </Form.Control.Feedback>
-              </Col>
-              <Col md={3}>
-                <Form.Label className="small fw-semibold">
-                  Expiry <span className="text-danger">*</span>
-                </Form.Label>
-                <div className="d-flex" style={{ gap: 6 }}>
-                  <Form.Control
-                    data-field="payment.expiryMonth"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="off"
-                    placeholder="MM"
-                    value={payment.expiryMonth}
-                    onChange={(e) =>
-                      setPaymentField(
-                        "expiryMonth",
-                        e.target.value.replace(/\D/g, "").slice(0, 2),
-                      )
-                    }
-                    isInvalid={!!err("expiryMonth")}
-                    style={{ maxWidth: 60 }}
-                    maxLength={2}
-                  />
-                  <span style={{ alignSelf: "center", color: "#6b7280" }}>
-                    /
-                  </span>
-                  <Form.Control
-                    data-field="payment.expiryYear"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="off"
-                    placeholder="YYYY"
-                    value={payment.expiryYear}
-                    onChange={(e) =>
-                      setPaymentField(
-                        "expiryYear",
-                        e.target.value.replace(/\D/g, "").slice(0, 4),
-                      )
-                    }
-                    isInvalid={!!err("expiryYear")}
-                    style={{ maxWidth: 80 }}
-                    maxLength={4}
-                  />
-                </div>
-                {(err("expiryMonth") || err("expiryYear")) && (
-                  <div className="text-danger small mt-1">
-                    {err("expiryMonth") || err("expiryYear")}
-                  </div>
-                )}
-              </Col>
-              <Col md={3}>
-                <Form.Label className="small fw-semibold">
-                  CVV <span className="text-danger">*</span>
-                </Form.Label>
-                <Form.Control
-                  data-field="payment.securityId"
-                  type="password" /* mask CVV visually */
-                  inputMode="numeric"
-                  autoComplete="off"
-                  placeholder="•••"
-                  value={payment.securityId}
-                  onChange={(e) =>
-                    setPaymentField(
-                      "securityId",
-                      e.target.value.replace(/\D/g, "").slice(0, 4),
-                    )
-                  }
-                  isInvalid={!!err("securityId")}
-                  maxLength={4}
-                />
-                <Form.Control.Feedback type="invalid">
-                  {err("securityId")}
-                </Form.Control.Feedback>
-              </Col>
-            </Row>
-
-            <div
-              className="text-muted small mt-2"
-              style={{ fontSize: 11 }}
-            >
-              Card details are transmitted directly to Amadeus for ticket
-              issuance. We store only the card type + last 4 digits + expiry
-              for your records.
-            </div>
-          </>
         )}
+      </div>
 
-        {/* Non-card modes — optional transaction reference */}
-        {!isCard && (
-          <Row className="g-3">
-            <Col md={12}>
-              <Form.Label className="small fw-semibold">
-                Transaction Reference
-              </Form.Label>
-              <Form.Control
-                type="text"
-                placeholder="Receipt number, transfer id, credit limit draw reference…"
-                value={payment.transactionReference}
-                onChange={(e) =>
-                  setPaymentField("transactionReference", e.target.value)
-                }
-              />
-              <div className="text-muted small mt-1" style={{ fontSize: 11 }}>
-                Optional. Used for reconciliation once the payment is
-                confirmed out-of-band.
-              </div>
-            </Col>
-          </Row>
-        )}
-      </Card.Body>
-    </Card>
-  );
-};
+      <p className="mb-3">
+        Payment mode: <strong>Credit Limit</strong>
+        <span className="d-block text-muted small">
+          The total is taken from the agent's credit when the ticket is issued.
+        </span>
+      </p>
+
+      <Form.Label className="small fw-semibold">Transaction Reference</Form.Label>
+      <Form.Control
+        type="text"
+        maxLength={100}
+        placeholder="Your own reference for this payment"
+        value={payment.transactionReference}
+        onChange={(e) => setPaymentField("transactionReference", e.target.value)}
+      />
+      <div className="text-muted small mt-1">Optional.</div>
+    </Card.Body>
+  </Card>
+);
 
 export default FlightBookPage;

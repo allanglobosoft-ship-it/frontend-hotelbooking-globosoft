@@ -95,6 +95,7 @@ const MODULES = [
   { value: "LAST_MINUTE", label: "Last Minute" },
   { value: "PACKAGE", label: "Package" },
   { value: "CAB", label: "Cab" },
+  { value: "FLIGHT", label: "Flight" },
   { value: "DAYSTAY", label: "Day Stay" },
   { value: "HONEYMOON", label: "Honeymoon" },
   { value: "MEETING_SPACE", label: "Meeting Space" },

@@ -20,6 +20,7 @@ import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
 import { getCurrentActiveRole, getUserRole } from "../../../utils/authSession";
+import { fetchCountryOptions } from "../../../utils/countryOptions";
 import { isSupplierLogin } from "../../../utils/supplierBookingAccess";
 import AgentCreditBalance from "../../../components/AgentCreditBalance";
 import AgentSelect from "../../../components/AgentSelect";
@@ -78,24 +79,6 @@ const toDdMmYyyy = (isoDate) => {
   return `${d}/${m}/${y}`;
 };
 
-// Nationality options — same source and shape as the Nationality dropdown on
-// /new-booking/hotel: the country master, the first 50 rows when the page
-// opens and a name search once the user types 2+ characters. Each option is
-// { value: id, label: name, code: 2-letter country code }; the search payload
-// sends `code` as nativeCountry.
-const fetchCountryOptions = async (search = "") => {
-  const response = await axiosInstance.get(
-    search ? `/api/country?search=${encodeURIComponent(search)}` : "/api/country?limit=50"
-  );
-  return Array.isArray(response.data)
-    ? response.data.map((country) => ({
-        value: country.id,
-        label: country.name,
-        code: country.countryCode,
-      }))
-    : [];
-};
-
 // Each leg keeps the picked suggestion object so the display line survives
 // re-renders (and a swap correctly moves the full object across).
 const emptyLeg = () => ({ fromLoc: null, toLoc: null, departure: "" });
@@ -111,7 +94,8 @@ const FlightSearch = () => {
   // The user can still narrow via the Class dropdown when they want to.
   const [classOfService, setClassOfService] = useState("");
   // Nationality: the picked react-select option (see fetchCountryOptions);
-  // its code is sent as the request payload's nativeCountry value.
+  // its code is sent as the request payload's nativeCountry value, and the
+  // booking page starts every passenger with it.
   const [nativeCountry, setNativeCountry] = useState(null);
   const [nationalityList, setNationalityList] = useState([]);
   const [isNationalityLoading, setIsNationalityLoading] = useState(false);
@@ -803,6 +787,7 @@ const FlightSearch = () => {
                   infant: Number(infant) || 0,
                 },
                 fareCurrency: rec?.pricing?.currency || null,
+                nationality: nativeCountry,
               };
               try {
                 localStorage.setItem(

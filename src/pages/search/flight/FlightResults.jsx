@@ -12,6 +12,14 @@ import {
   FaSearch,
 } from "react-icons/fa";
 import axiosInstance from "../../../components/AxiosInstance";
+import {
+  REFUND_FILTER_OPTIONS,
+  airportChanges,
+  checkedBaggageText,
+  legDuration,
+  refundInfo,
+  refundStatusOf,
+} from "../../../utils/flightDisplay";
 
 // Same rows-per-page choices as the Hotel Booking list so the two pages
 // behave identically for the user; 10 is the initial page size to match
@@ -29,9 +37,8 @@ const PER_PAGE_OPTIONS = [10, 20, 50];
  * The panel is pure presentation — the parent owns the loading / error /
  * results state and passes them in as props. A left-hand filter sidebar
  * (currency, price sort, stops, refund type, airline) mirrors the
- * /new-booking/hotel filtersection styling, but — per requirement — filters
- * only take effect once the user clicks "Apply Filters"; adjusting a filter
- * control alone does not change the displayed results.
+ * /new-booking/hotel filtersection styling. Every control updates the results
+ * as soon as it changes; there is no apply step.
  */
 
 const STOP_OPTIONS = [
@@ -40,16 +47,11 @@ const STOP_OPTIONS = [
   { value: "2", label: "2+ Stops" },
 ];
 
-const REFUND_OPTIONS = [
-  { value: "refundable", label: "Refundable" },
-  { value: "nonrefundable", label: "Non-Refundable" },
-];
-
 const emptyFilters = () => ({
   currency: null, // { code, rate } | null = show each row's native currency
   priceSort: "", // "" | "lowToHigh" | "highToLow"
   stops: [], // subset of STOP_OPTIONS values
-  refundType: [], // subset of REFUND_OPTIONS values
+  refundType: [], // subset of REFUND_FILTER_OPTIONS values
   airlines: [], // subset of carrier codes
 });
 
@@ -247,23 +249,6 @@ const fmtDate = (iso) => {
   return d.toLocaleDateString([], { day: "2-digit", month: "short", year: "numeric" });
 };
 
-const durationBetween = (fromIso, toIso) => {
-  const a = parseDt(fromIso);
-  const b = parseDt(toIso);
-  if (!a || !b) return null;
-  const mins = Math.max(0, Math.round((b - a) / 60000));
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return `${h}h ${m.toString().padStart(2, "0")}m`;
-};
-
-const legDuration = (leg) => {
-  if (!leg?.segments?.length) return null;
-  const first = leg.segments[0];
-  const last = leg.segments[leg.segments.length - 1];
-  return durationBetween(first.departureDateTime, last.arrivalDateTime);
-};
-
 const stopsLabel = (leg) => {
   const n = Math.max(0, (leg?.segments?.length || 0) - 1);
   if (n === 0) return "Non-stop";
@@ -330,8 +315,7 @@ const FlightCard = ({ rec, onSelect, convert }) => {
   // have no meaningful name so the header doesn't render "RJ RJ".
   const airlineName = resolveAirlineName(firstSeg?.airLineName, carrier);
   const cabin = firstSeg?.cabin;
-  const pax0 = rec.passengers?.[0];
-  const fd = pax0?.fareDetails;
+  const refund = refundInfo(rec.pricing);
   const conv = convert || ((amount, code) => ({ amount, code }));
   const totalConv = conv(rec.pricing?.totalRateWithMarkup ?? rec.pricing?.total, rec.pricing?.currency);
   const taxConv = conv(rec.pricing?.totalTax, rec.pricing?.currency);
@@ -452,8 +436,7 @@ const FlightCard = ({ rec, onSelect, convert }) => {
             <div className="mt-3">
               <span className="text-muted" style={{ fontSize: 12 }}>
                 <FaSuitcase style={{ marginRight: 4 }} />
-                Baggage: {fd?.baggageDetails?.checkInBaggage ||
-                  (fd?.baggage ? `${fd.baggage.allowance ?? ""} ${fd.baggage.unit ?? ""}`.trim() : "As per airline")}
+                Baggage: {checkedBaggageText(rec) || "As per airline"}
               </span>
             </div>
           </Col>
@@ -472,14 +455,10 @@ const FlightCard = ({ rec, onSelect, convert }) => {
                   tax {fmtAmount(taxConv.amount, taxConv.code)}
                 </div>
                 <div
-                  className="mt-1"
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 600,
-                    color: rec.pricing?.refundable ? "#15803d" : "#6b7280",
-                  }}
+                  className={`mt-1 text-${refund.variant}-emphasis`}
+                  style={{ fontSize: 12, fontWeight: 600 }}
                 >
-                  {rec.pricing?.fareType || (rec.pricing?.refundable ? "Refundable" : "Non-refundable")}
+                  {refund.label}
                 </div>
               </div>
               {/* Circular chevron toggle — uses the storefront brand red
@@ -597,9 +576,11 @@ const FlightCard = ({ rec, onSelect, convert }) => {
                             minWidth: 90,
                           }}
                         >
-                          <div style={{ fontSize: 13, fontWeight: 700 }}>
-                            {durationBetween(s.departureDateTime, s.arrivalDateTime)}
-                          </div>
+                          {/* Amadeus times the whole direction, not each
+                              flight, so only a direct flight has its own. */}
+                          {leg.segments.length === 1 && legDuration(leg) && (
+                            <div style={{ fontSize: 13, fontWeight: 700 }}>{legDuration(leg)}</div>
+                          )}
                           <div style={{ fontSize: 10, fontWeight: 600, letterSpacing: 0.5 }}>
                             NON STOP
                           </div>
@@ -682,6 +663,14 @@ const FlightCard = ({ rec, onSelect, convert }) => {
                         </Button>
                       </Col>
                     </Row>
+                    {airportChanges(leg)
+                      .filter((c) => c.index === j)
+                      .map((c) => (
+                        <Alert variant="warning" className="mt-2 mb-0 py-2 small" key={c.index}>
+                          <strong>Change of airport:</strong> this flight lands at {c.from}, the next
+                          one leaves from {c.to}.
+                        </Alert>
+                      ))}
                   </div>
                 ))}
               </div>
@@ -708,20 +697,9 @@ const FlightCard = ({ rec, onSelect, convert }) => {
               </Badge>
               <div style={{ fontSize: 13 }}>
                 <strong>Cancellation Policy:</strong>{" "}
-                <span
-                  style={{
-                    color: rec.pricing?.refundable ? "#15803d" : "#b91c1c",
-                    fontWeight: 600,
-                  }}
-                >
-                  {rec.pricing?.refundable
-                    ? "Refundable"
-                    : "Non-Refundable After Departure"}
-                </span>
+                <span className={`text-${refund.variant}-emphasis fw-semibold`}>{refund.label}</span>
                 <div className="text-muted" style={{ fontSize: 11, marginTop: 2 }}>
-                  {rec.pricing?.refundable
-                    ? "Ticket refund allowed per airline rules"
-                    : "Tickets are non-refundable after departure"}
+                  {refund.note}
                 </div>
               </div>
             </div>
@@ -732,7 +710,12 @@ const FlightCard = ({ rec, onSelect, convert }) => {
                 <FaInfoCircle style={{ marginRight: 6 }} /> Fare & baggage
               </div>
               {rec.passengers?.map((p, i) => {
-                const baseConv = conv(p.fareDetails?.totalFare, p.fareDetails?.currency);
+                // totalFare includes the taxes; amounts are for one passenger.
+                const { totalFare, totalTax } = p.fareDetails || {};
+                const baseConv = conv(
+                  totalFare == null ? null : totalFare - (totalTax || 0),
+                  p.fareDetails?.currency,
+                );
                 const paxTaxConv = conv(p.fareDetails?.totalTax, p.fareDetails?.currency);
                 return (
                   <Row key={i} className="g-2" style={{ fontSize: 13 }}>
@@ -746,9 +729,7 @@ const FlightCard = ({ rec, onSelect, convert }) => {
                       Tax: {fmtAmount(paxTaxConv.amount, paxTaxConv.code)}
                     </Col>
                     <Col md={3}>
-                      {p.fareDetails?.baggage
-                        ? `${p.fareDetails.baggage.allowance ?? ""} ${p.fareDetails.baggage.unit ?? ""}`.trim()
-                        : "As per airline"}
+                      {p.fareDetails?.baggageDetails?.checkInBaggage || "As per airline"}
                     </Col>
                   </Row>
                 );
@@ -769,6 +750,29 @@ const FlightCard = ({ rec, onSelect, convert }) => {
         onClose={() => setInfoTarget(null)}
       />
     </Card>
+  );
+};
+
+/* Meals of the booked class and what the airline offers on board. Amadeus has
+   this for some airlines only, and the modal then says so. */
+const OnBoardServices = ({ data, bookingClass }) => {
+  const meals = data.bookingClasses?.find((bc) => bc.designator === bookingClass)?.meals || [];
+  const facilities = data.facilities || [];
+  return (
+    <div className="mb-3">
+      <div className="text-muted small mb-1">Meals and amenities</div>
+      {meals.length || facilities.length ? (
+        <div className="d-flex flex-wrap gap-2">
+          {[...meals, ...facilities].map((label) => (
+            <span key={label} className="badge bg-light text-dark border">
+              {label}
+            </span>
+          ))}
+        </div>
+      ) : (
+        <div className="small">The airline has not published these for this flight.</div>
+      )}
+    </div>
   );
 };
 
@@ -906,6 +910,8 @@ const FlightInfoModal = ({ target, loading, error, data, onClose }) => {
               </div>
             )}
 
+            <OnBoardServices data={data} bookingClass={s.bookingClass} />
+
             {data.bookingClasses && data.bookingClasses.length > 0 && (
               <div className="mb-3">
                 <div className="text-muted small mb-1">
@@ -952,12 +958,8 @@ const FlightInfoModal = ({ target, loading, error, data, onClose }) => {
 const FlightResults = ({ loading, error, searched, results, onSelect }) => {
   const rows = useMemo(() => (Array.isArray(results) ? results : []), [results]);
 
-  // draftFilters = what the sidebar controls currently show; appliedFilters =
-  // what actually filters/sorts `rows` below. They only sync when the user
-  // clicks "Apply Filters" (or "Reset") — adjusting a control alone must not
-  // change the displayed results, per requirement.
-  const [draftFilters, setDraftFilters] = useState(emptyFilters());
-  const [appliedFilters, setAppliedFilters] = useState(emptyFilters());
+  // What the sidebar shows and what filters/sorts `rows` below.
+  const [filters, setFilters] = useState(emptyFilters());
   const [currencyOptions, setCurrencyOptions] = useState([]);
   // Client-side pagination — same shape as the Hotel Booking list. Amadeus
   // already returns the full recommendation list in one call, so paging
@@ -991,17 +993,16 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
   // A fresh search should not carry over the previous search's filter
   // selections — and must reset back to the first page.
   useEffect(() => {
-    setDraftFilters(emptyFilters());
-    setAppliedFilters(emptyFilters());
+    setFilters(emptyFilters());
     setCurrentPage(1);
   }, [results]);
 
-  // Any filter/sort change (applied via the Apply Filters button) or a
-  // page-size change should snap the user back to page 1 so they don't
-  // end up on a page that no longer has any rows for the new set.
+  // Any filter/sort change or a page-size change should snap the user back
+  // to page 1 so they don't end up on a page that no longer has any rows
+  // for the new set.
   useEffect(() => {
     setCurrentPage(1);
-  }, [appliedFilters, currentPerPage]);
+  }, [filters, currentPerPage]);
 
   // Airline checklist is derived from the full (unfiltered) result set so
   // unchecking an airline doesn't make its own checkbox disappear.
@@ -1020,48 +1021,45 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
   // generalised to whichever currency a row's pricing actually came back in
   // (rather than hardcoding AED), since it never alters the search payload.
   const convert = (amount, nativeCode) => {
-    if (amount == null || !appliedFilters.currency) return { amount, code: nativeCode };
+    if (amount == null || !filters.currency) return { amount, code: nativeCode };
     const nativeOpt = currencyOptions.find((o) => o.code === nativeCode);
     // master_currency.value is "AED per 1 unit", so native → target through AED
     // is `amount * nativeRate / targetRate`, not `amount * targetRate / nativeRate`.
     const nativeRate = nativeOpt && Number.isFinite(nativeOpt.rate) && nativeOpt.rate > 0 ? nativeOpt.rate : 1;
     const targetRate =
-      Number.isFinite(appliedFilters.currency.rate) && appliedFilters.currency.rate > 0
-        ? appliedFilters.currency.rate
+      Number.isFinite(filters.currency.rate) && filters.currency.rate > 0
+        ? filters.currency.rate
         : nativeRate;
-    return { amount: Number(amount) * (nativeRate / targetRate), code: appliedFilters.currency.code };
+    return { amount: Number(amount) * (nativeRate / targetRate), code: filters.currency.code };
   };
 
   const visibleRows = useMemo(() => {
     let list = rows.slice();
 
-    if (appliedFilters.stops.length) {
+    if (filters.stops.length) {
       list = list.filter((r) => {
         const s = maxStopsOf(r);
         const bucket = s === 0 ? "0" : s === 1 ? "1" : "2";
-        return appliedFilters.stops.includes(bucket);
+        return filters.stops.includes(bucket);
       });
     }
 
-    if (appliedFilters.refundType.length) {
-      list = list.filter((r) => {
-        const key = r.pricing?.refundable ? "refundable" : "nonrefundable";
-        return appliedFilters.refundType.includes(key);
-      });
+    if (filters.refundType.length) {
+      list = list.filter((r) => filters.refundType.includes(refundStatusOf(r.pricing)));
     }
 
-    if (appliedFilters.airlines.length) {
-      list = list.filter((r) => appliedFilters.airlines.includes(carrierOf(r)));
+    if (filters.airlines.length) {
+      list = list.filter((r) => filters.airlines.includes(carrierOf(r)));
     }
 
-    if (appliedFilters.priceSort === "lowToHigh") {
+    if (filters.priceSort === "lowToHigh") {
       list.sort((a, b) => priceOf(a) - priceOf(b));
-    } else if (appliedFilters.priceSort === "highToLow") {
+    } else if (filters.priceSort === "highToLow") {
       list.sort((a, b) => priceOf(b) - priceOf(a));
     }
 
     return list;
-  }, [rows, appliedFilters]);
+  }, [rows, filters]);
 
   // Total pages after filters — always at least 1 so the pager still
   // renders (disabled) even when there are no visible rows.
@@ -1081,8 +1079,8 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
     }
   };
 
-  const toggleDraft = (key, value) => {
-    setDraftFilters((f) => {
+  const toggleFilter = (key, value) => {
+    setFilters((f) => {
       const set = f[key].includes(value)
         ? f[key].filter((v) => v !== value)
         : [...f[key], value];
@@ -1090,10 +1088,7 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
     });
   };
 
-  const resetFilters = () => {
-    setDraftFilters(emptyFilters());
-    setAppliedFilters(emptyFilters());
-  };
+  const resetFilters = () => setFilters(emptyFilters());
 
   if (loading) {
     return (
@@ -1150,10 +1145,10 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
                 <Form.Label className="fw-semibold small">Change Currency</Form.Label>
                 <Form.Select
                   size="sm"
-                  value={draftFilters.currency?.code || ""}
+                  value={filters.currency?.code || ""}
                   onChange={(e) => {
                     const opt = currencyOptions.find((o) => o.code === e.target.value) || null;
-                    setDraftFilters((f) => ({ ...f, currency: opt }));
+                    setFilters((f) => ({ ...f, currency: opt }));
                   }}
                 >
                   <option value="">Native (as returned)</option>
@@ -1170,9 +1165,9 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
                 <div className="d-flex gap-2 flex-wrap">
                   <Button
                     size="sm"
-                    className={`sort-pill ${draftFilters.priceSort === "lowToHigh" ? "active" : ""}`}
+                    className={`sort-pill ${filters.priceSort === "lowToHigh" ? "active" : ""}`}
                     onClick={() =>
-                      setDraftFilters((f) => ({
+                      setFilters((f) => ({
                         ...f,
                         priceSort: f.priceSort === "lowToHigh" ? "" : "lowToHigh",
                       }))
@@ -1182,9 +1177,9 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
                   </Button>
                   <Button
                     size="sm"
-                    className={`sort-pill ${draftFilters.priceSort === "highToLow" ? "active" : ""}`}
+                    className={`sort-pill ${filters.priceSort === "highToLow" ? "active" : ""}`}
                     onClick={() =>
-                      setDraftFilters((f) => ({
+                      setFilters((f) => ({
                         ...f,
                         priceSort: f.priceSort === "highToLow" ? "" : "highToLow",
                       }))
@@ -1206,8 +1201,8 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
                       type="checkbox"
                       id={`stops-${item.value}`}
                       label={item.label}
-                      checked={draftFilters.stops.includes(item.value)}
-                      onChange={() => toggleDraft("stops", item.value)}
+                      checked={filters.stops.includes(item.value)}
+                      onChange={() => toggleFilter("stops", item.value)}
                     />
                   ))}
                 </div>
@@ -1218,14 +1213,14 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
               <Form.Group className="mb-2">
                 <Form.Label className="fw-semibold small">Refund Type</Form.Label>
                 <div className="filter-checkbox-list">
-                  {REFUND_OPTIONS.map((item) => (
+                  {REFUND_FILTER_OPTIONS.map((item) => (
                     <Form.Check
                       key={item.value}
                       type="checkbox"
                       id={`refund-${item.value}`}
                       label={item.label}
-                      checked={draftFilters.refundType.includes(item.value)}
-                      onChange={() => toggleDraft("refundType", item.value)}
+                      checked={filters.refundType.includes(item.value)}
+                      onChange={() => toggleFilter("refundType", item.value)}
                     />
                   ))}
                 </div>
@@ -1243,22 +1238,14 @@ const FlightResults = ({ loading, error, searched, results, onSelect }) => {
                           type="checkbox"
                           id={`airline-${item.code}`}
                           label={item.name !== item.code ? `${item.name} (${item.code})` : item.code}
-                          checked={draftFilters.airlines.includes(item.code)}
-                          onChange={() => toggleDraft("airlines", item.code)}
+                          checked={filters.airlines.includes(item.code)}
+                          onChange={() => toggleFilter("airlines", item.code)}
                         />
                       ))}
                     </div>
                   </Form.Group>
                 </>
               )}
-
-              <Button
-                variant="primary"
-                className="w-100 mt-2"
-                onClick={() => setAppliedFilters(draftFilters)}
-              >
-                Apply Filters
-              </Button>
             </Card.Body>
           </Card>
         </Col>

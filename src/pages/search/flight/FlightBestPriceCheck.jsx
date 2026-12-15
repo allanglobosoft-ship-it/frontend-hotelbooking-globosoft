@@ -33,8 +33,7 @@ import { toast } from "react-hot-toast";
 import Sidebar from "../../../components/Sidebar";
 import TopBar from "../../../components/TopBar";
 import axiosInstance from "../../../components/AxiosInstance";
-import RefundBadge from "../../../components/RefundBadge";
-import { REFUND_FLEXIBLE, REFUND_NON_REFUNDABLE } from "../../../utils/refundLabel";
+import { refundBadgeText, refundInfo } from "../../../utils/flightDisplay";
 // Same stylesheet as the hotel room list (/room-list): page shell, header
 // card, Booking Summary, rate cards, Book Now button and page heading.
 import "../../../styles/RoomList.css";
@@ -220,20 +219,21 @@ const FareFamilyCard = ({ family, paxLabel, onFareRule, onBookNow }) => {
     flexibility,
     seatsAndMeals,
   } = family;
+  const refund = refundInfo(family);
 
   return (
     <Card className="rate-card h-100 shadow-sm">
       <Card.Body className="p-2 pb-0 d-flex flex-column gap-2">
         {/* Header — fare family on the left (the hotel card's meal plan
-            spot), refund status on the right with the shared RefundBadge. */}
+            spot), refund status on the right. */}
         <div className="rate-header d-flex justify-content-between align-items-start">
           <div className="d-flex align-items-center gap-2">
             <FaTicketAlt className="text-primary" />
             <span className="fw-semibold small">{familyCode || "FARE"}</span>
           </div>
-          <RefundBadge
-            label={flexibility?.refundable ? REFUND_FLEXIBLE : REFUND_NON_REFUNDABLE}
-          />
+          <Badge bg={refund.variant} text={refundBadgeText(refund)} title={refund.note}>
+            {refund.label}
+          </Badge>
         </div>
 
         {/* Pricing */}
@@ -256,21 +256,23 @@ const FareFamilyCard = ({ family, paxLabel, onFareRule, onBookNow }) => {
         {/* Features — baggage, flexibility, seats & meals. The tick / cross /
             dash says whether each is included. */}
         <div className="rate-features small">
-          <FeatureLine ok label={baggage?.cabin || "7 Kgs Cabin Baggage"} />
+          <FeatureLine {...featureOf(baggage?.cabin, /^no\b/i, "Cabin baggage as per airline")} />
+          <FeatureLine {...featureOf(baggage?.checkin, /^no\b/i, "Check-in baggage as per airline")} />
           <FeatureLine
-            ok={Boolean(baggage?.checkinIncluded)}
-            label={baggage?.checkin || "No check-in baggage included"}
+            ok={refund.variant === "success"}
+            neutral={refund.variant === "warning" || refund.variant === "secondary"}
+            label={refund.label}
           />
           <FeatureLine
-            ok={flexibility?.refundable === true}
-            label={flexibility?.cancellation || "Non-refundable"}
+            neutral={!/not permitted/i.test(flexibility?.dateChange || "")}
+            label={
+              /date change/i.test(flexibility?.dateChange || "")
+                ? flexibility.dateChange
+                : "Date change: check fare rules"
+            }
           />
-          <FeatureLine
-            ok={flexibility?.dateChangeAllowed === true}
-            label={flexibility?.dateChange || "Date change not permitted"}
-          />
-          <FeatureLine neutral label={seatsAndMeals?.seats || "Chargeable Seats"} />
-          <FeatureLine ok={false} label={seatsAndMeals?.meals || "Meal as per airline policy"} />
+          <FeatureLine neutral label={seatsAndMeals?.seats || "Seats as per airline policy"} />
+          <FeatureLine neutral label={seatsAndMeals?.meals || "Meal as per airline policy"} />
           <div className="feature-item mt-1">
             <Button
               variant="link"
@@ -297,8 +299,12 @@ const FareFamilyCard = ({ family, paxLabel, onFareRule, onBookNow }) => {
   );
 };
 
-/* Feature line with a leading tick (included) / cross (not included) /
-   dash (chargeable), laid out like the hotel card's feature items. */
+/** Tick when stated, cross when stated as not included, dash when not stated. */
+const featureOf = (text, excluded, fallback) =>
+  text ? { ok: !excluded.test(text), label: text } : { neutral: true, label: fallback };
+
+/* Feature line with a leading tick (included) / cross (not included) / dash
+   (conditions apply or not stated), laid out like the hotel card's items. */
 const FeatureLine = ({ ok, neutral, label }) => {
   let icon;
   if (neutral) icon = <FaMinus className="me-2 mt-1 flex-shrink-0" style={{ color: "#f59e0b" }} />;
@@ -348,6 +354,7 @@ const FlightBestPriceCheck = () => {
   const rec = location.state?.rec || storedPayload?.rec || null;
   const pax = location.state?.pax || storedPayload?.pax || { adult: 1, children: 0, infant: 0 };
   const fareCurrency = location.state?.fareCurrency || storedPayload?.fareCurrency || null;
+  const nationality = location.state?.nationality || storedPayload?.nationality || null;
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -569,21 +576,16 @@ const FlightBestPriceCheck = () => {
   // support lands and the response starts returning `fareFamilies[]`, this
   // memo just reads that array directly — no other UI change needed.
   //
-  // Currency shown here MUST match what the search results page showed for
-  // the same recommendation — the agent picked a flight labelled "AED N"
-  // there, so displaying "EUR N" here would look like a bait-and-switch.
-  // We pass `fareCurrency` (captured from rec.pricing.currency at search
-  // time) as the display currency; normaliseFamily prefers it over the
-  // TIPNR-returned currency so the label carries through consistently.
+  // Amounts keep the currency the fare check returned. The search currency
+  // was sent with that request, so the two normally match.
   const families = useMemo(() => {
     if (!fare) return [];
-    const displayCurrency = fareCurrency || fare.currency;
     // Future shape: fare.fareFamilies is an array. Prefer it when present.
     if (Array.isArray(fare.fareFamilies) && fare.fareFamilies.length > 0) {
-      return fare.fareFamilies.map((f) => normaliseFamily(f, displayCurrency));
+      return fare.fareFamilies.map((f) => normaliseFamily(f, fare.currency));
     }
-    return [normaliseFamily(fare, displayCurrency)];
-  }, [fare, fareCurrency]);
+    return [normaliseFamily(fare, fare.currency)];
+  }, [fare]);
 
   // Rules are pre-fetched at page load (see the pricing useEffect) while
   // the Amadeus session is still alive — this button just opens the modal
@@ -597,7 +599,7 @@ const FlightBestPriceCheck = () => {
     // in localStorage under a fixed key (FBP_PAYLOAD_STORAGE_KEY) — the
     // destination reads it once on mount, removes it, and the URL stays
     // short (agentId query only, no dataKey).
-    const payload = { rec, pax, fare, fareCurrency, selectedFamily: family, agentId };
+    const payload = { rec, pax, fare, fareCurrency, selectedFamily: family, agentId, nationality };
     try {
       localStorage.setItem(FBP_PAYLOAD_STORAGE_KEY, JSON.stringify(payload));
     } catch (e) {
@@ -1136,8 +1138,6 @@ const FlightBestPriceCheck = () => {
  * memo produce identical objects.
  */
 function normaliseFamily(f, currencyFallback) {
-  const cancellationRaw = f.flexibility?.cancellation || f.fareType || "";
-  const dateChangeRaw = f.flexibility?.dateChange || "";
   return {
     familyCode: f.fareFamily || f.familyCode || "FARE",
     // Sell price (what the customer pays) — matches the search-results
@@ -1148,27 +1148,26 @@ function normaliseFamily(f, currencyFallback) {
     // Raw Amadeus fare-informative price, pre-markup — shown alongside the
     // sell price so the agent can see both figures on this page.
     netFare: f.totalFare ?? null,
-    // Prefer the caller-provided currency (the search page's display
-    // currency for this recommendation) over the TIPNR-returned fare
-    // currency, so the label stays consistent with what the agent picked.
-    currency: currencyFallback || f.currency || "AED",
+    // The currency of the amounts above. Never the search page's display
+    // currency: a label from elsewhere would misstate the price.
+    currency: f.currency || currencyFallback || "AED",
+    baseFare: f.baseFare ?? null,
+    taxAmount: f.totalTax ?? null,
+    refundStatus: f.refundStatus || null,
+    refundable: f.refundable ?? null,
+    fareBasis: f.fareBasisCodes?.[0] || null,
+    // Null when Amadeus does not say; the card then shows "as per airline".
     baggage: {
-      cabin: f.baggageDetails?.cabinBaggage || "7 Kgs Cabin Baggage",
-      checkin: f.baggageDetails?.checkinBaggage || "No check-in baggage included",
-      checkinIncluded: Boolean(f.baggageDetails?.checkinBaggage),
+      cabin: f.baggageDetails?.cabinBaggage || null,
+      checkin: f.baggageDetails?.checkinBaggage || null,
     },
     flexibility: {
-      cancellation: cancellationRaw || "Non-refundable",
-      dateChange: dateChangeRaw || "Date change not permitted",
-      // We keep the boolean flags in sync with the human strings so the
-      // tick/cross icons render correctly even when the backend enriches
-      // the shape later with structured booleans.
-      refundable: /refundable/i.test(cancellationRaw) && !/non-?refundable/i.test(cancellationRaw),
-      dateChangeAllowed: /permitted|allowed|free/i.test(dateChangeRaw),
+      cancellation: refundInfo(f).label,
+      dateChange: f.flexibility?.dateChange || null,
     },
     seatsAndMeals: {
-      seats: f.seatsAndMeals?.seats || "Chargeable Seats",
-      meals: f.seatsAndMeals?.meals || "Meal as per airline policy",
+      seats: f.seatsAndMeals?.seats || null,
+      meals: f.seatsAndMeals?.meals || null,
     },
   };
 }
